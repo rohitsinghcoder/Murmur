@@ -42,6 +42,29 @@
             </intent-filter>
         </activity>
 
+        <!-- Transparent 1-frame trampoline for starting Murmur from the Quick Settings tile -->
+        <activity
+            android:name=".QuickStartActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Quick Settings tile for 1-tap toggle from the notification shade -->
+        <service
+            android:name=".MurmurTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_mic"
+            android:label="Murmur"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.ACTIVE_TILE"
+                android:value="true" />
+        </service>
+
         <!-- Holds the microphone and the speech model while Murmur is on -->
         <service
             android:name=".DictationService"

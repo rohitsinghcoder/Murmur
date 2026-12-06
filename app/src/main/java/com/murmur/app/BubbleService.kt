@@ -84,6 +84,8 @@ class BubbleService : AccessibilityService() {
 
     private var handoffGen = 0
     private var pillWindowShown = false
+    /** True while user is holding the dot for push-to-talk; keeps dotRoot touchable until finger lifts. */
+    private var holdActive = false
 
     /** Collapsed bubble's distance from the right screen edge, in px (compatible with Prefs). */
     private var baseX = 0
@@ -151,9 +153,11 @@ class BubbleService : AccessibilityService() {
         pillSessionGen.intValue = gen
         pillActive.value = true
 
-        // Disable touches on dot immediately; pill takes over once visible.
-        dLp.flags = dLp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        updateDotLayout(dLp)
+        // Disable touches on dot unless hold-to-talk owns the active finger gesture.
+        if (!holdActive) {
+            dLp.flags = dLp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            updateDotLayout(dLp)
+        }
 
         pLp.flags = pLp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
         updatePillLayout(pLp)
@@ -163,7 +167,7 @@ class BubbleService : AccessibilityService() {
 
     private fun onPillPainted(gen: Int) {
         if (gen != handoffGen || !pillActive.value || !pillWindowShown) return
-        dotRoot?.visibility = View.INVISIBLE
+        if (!holdActive) dotRoot?.visibility = View.INVISIBLE
     }
 
     private fun beginCollapse() {
@@ -480,6 +484,9 @@ class BubbleService : AccessibilityService() {
                     insertedTick = insertedTick.intValue,
                     errorTick = errorTick.intValue,
                     onTap = ::onTap,
+                    onHoldStart = ::onHoldStart,
+                    onHoldEnd = ::onHoldEnd,
+                    onHoldCancel = ::onHoldCancel,
                     onDragStart = { dragStart(fromPill = false) },
                     onDrag = ::drag,
                     onDragEnd = ::dragEnd,
@@ -789,29 +796,84 @@ class BubbleService : AccessibilityService() {
         }
     }
 
+    private fun onHoldStart() {
+        holdActive = true
+        haptic(HapticFeedbackConstants.LONG_PRESS)
+        if (!startListeningFromField()) {
+            holdActive = false
+        }
+    }
+
+    private fun onHoldEnd() {
+        if (!holdActive) return
+        holdActive = false
+        if (pillWindowShown && pillActive.value) {
+            dotLp?.let { lp ->
+                lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                updateDotLayout(lp)
+            }
+            dotRoot?.visibility = View.INVISIBLE
+        }
+        DictationService.instance?.finish()
+    }
+
+    private fun onHoldCancel() {
+        if (!holdActive) return
+        holdActive = false
+        haptic(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.REJECT else HapticFeedbackConstants.LONG_PRESS)
+        DictationService.instance?.cancel()
+    }
+
     private fun onTap() {
         val service = DictationService.instance
         when (Murmur.state.value.phase) {
             Phase.Off -> openApp("Open Murmur and tap Start to use the bubble")
             Phase.Loading, Phase.Finishing -> Unit
             Phase.Busy -> Toast.makeText(this, "Murmur is running its speed test", Toast.LENGTH_SHORT).show()
-            Phase.Ready -> {
-                if (service == null) return openApp("Open Murmur and tap Start to use the bubble")
-                val field = focusedEditable() ?: lastFocused
-                if (field != null && isPassword(field)) {
-                    Toast.makeText(this, "Murmur doesn't type passwords", Toast.LENGTH_SHORT).show()
-                    hide()
-                    return
-                }
-                target = field
-                val beforeCursor = field?.let(::extractBeforeCursor)
-                if (!service.listen(field?.packageName?.toString(), beforeCursor) { text -> insert(text) }) {
-                    target = null
-                    Toast.makeText(this, "Murmur isn't ready yet", Toast.LENGTH_SHORT).show()
-                }
-            }
+            Phase.Ready -> startListeningFromField()
             Phase.Listening -> service?.finish()
         }
+    }
+
+    private fun startListeningFromField(): Boolean {
+        val service = DictationService.instance
+        if (service == null) {
+            openApp("Open Murmur and tap Start to use the bubble")
+            return false
+        }
+        val field = focusedEditable() ?: lastFocused
+        if (field != null && isPassword(field)) {
+            Toast.makeText(this, "Murmur doesn't type passwords", Toast.LENGTH_SHORT).show()
+            hide()
+            return false
+        }
+        target = field
+        val beforeCursor = field?.let(::extractBeforeCursor)
+        val selectedText = field?.let(::extractSelection)
+        val isVoiceEdit = !selectedText.isNullOrBlank() && Prefs.useCloud(this)
+        if (!service.listen(field?.packageName?.toString(), beforeCursor, selectedText) { text ->
+                insert(text, replaceSelection = isVoiceEdit)
+            }
+        ) {
+            target = null
+            Toast.makeText(this, "Murmur isn't ready yet", Toast.LENGTH_SHORT).show()
+            return false
+        }
+        return true
+    }
+
+    /** Extracts highlighted text (up to 2,000 chars, never from passwords) for in-place Voice-Edit. */
+    private fun extractSelection(node: AccessibilityNodeInfo): String? {
+        if (isPassword(node)) return null
+        val raw = node.text?.toString().orEmpty()
+        if (raw.isEmpty() || node.isShowingHintText || raw == node.hintText?.toString()) return null
+        val s = node.textSelectionStart
+        val e = node.textSelectionEnd
+        if (s < 0 || e < 0 || s == e) return null
+        val lo = minOf(s, e).coerceIn(0, raw.length)
+        val hi = maxOf(s, e).coerceIn(0, raw.length)
+        val sel = raw.substring(lo, hi)
+        return sel.takeIf { it.isNotBlank() && it.length <= 2_000 }
     }
 
     /** Safely grabs up to 120 chars before the cursor (never from password fields) for AI context. */
@@ -849,8 +911,8 @@ class BubbleService : AccessibilityService() {
         return lastFocused?.takeIf { it.refresh() && it.isEditable && it.isFocused }
     }
 
-    /** Inserts [text] at the cursor of the field that was focused when dictation started. */
-    private fun insert(text: String) {
+    /** Inserts [text] at the cursor (or replaces highlighted selection in Voice-Edit mode). */
+    private fun insert(text: String, replaceSelection: Boolean = false) {
         if (destroyed) return
         val node = target?.takeIf { it.refresh() && it.isEditable } ?: focusedEditable()
         target = null
@@ -880,7 +942,7 @@ class BubbleService : AccessibilityService() {
         }
         val before = current.substring(0, start)
         val after = current.substring(end)
-        val insertion = Insertion.fit(before, text, after)
+        val insertion = if (replaceSelection && start != end) text else Insertion.fit(before, text, after)
 
         val ok = if (textKnown && setText(node, before + insertion + after, before.length + insertion.length)) {
             true
@@ -890,7 +952,7 @@ class BubbleService : AccessibilityService() {
         if (ok) {
             insertedTick.intValue++
             haptic(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK)
-            if (textKnown && Prefs.autoLearn(this)) {
+            if (textKnown && !replaceSelection && Prefs.autoLearn(this)) {
                 recentInsert = RecentInsert(
                     pkg = node.packageName?.toString(),
                     before = before,

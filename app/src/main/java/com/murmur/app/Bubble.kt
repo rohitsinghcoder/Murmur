@@ -1,5 +1,6 @@
 package com.murmur.app
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
@@ -14,6 +15,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -63,6 +66,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
@@ -84,6 +88,9 @@ const val BUBBLE_MARGIN_DP = 8
 
 private val Ink = Color(0xF7161619)
 private val Edge = Color(0x26FFFFFF)
+private val VoiceEditEdge = Color(0xAA8B7BFF)
+private val VoiceEditAccent = Color(0xFF8B7BFF)
+private val VoiceEditBar = Color(0xFFE0D9FF)
 private val SubtleBtn = Color(0x1CFFFFFF)
 private val Soft = Color(0xCCFFFFFF)
 private val Warn = Color(0xFFFFB4AB)
@@ -92,7 +99,11 @@ private enum class Mark { Done, Error, Loading, Idle }
 
 /**
  * Window 1: Fixed-size collapsed dot (`60dp x 60dp`, NEVER resized).
- * Eliminates SurfaceFlinger resize glitches on cancel/accept completely.
+ *
+ * Supports three zero-conflict gestures:
+ * - Quick tap (<300 ms): tap-to-toggle dictation
+ * - Hold (>=300 ms): push-to-talk (release to insert, slide >68 dp sideways to cancel)
+ * - Drag (move immediately): reposition bubble or drop onto close target
  */
 @Composable
 fun BubbleDot(
@@ -100,6 +111,9 @@ fun BubbleDot(
     insertedTick: Int,
     errorTick: Int,
     onTap: () -> Unit,
+    onHoldStart: () -> Unit,
+    onHoldEnd: () -> Unit,
+    onHoldCancel: () -> Unit,
     onDragStart: () -> Unit,
     onDrag: () -> Unit,
     onDragEnd: () -> Unit,
@@ -112,11 +126,12 @@ fun BubbleDot(
     val showError = rememberTransientTick(errorTick, 1600L)
 
     val shape = CircleShape
-    val touches = remember { MutableInteractionSource() }
+    val density = LocalDensity.current
+    val cancelSlidePx = with(density) { 68.dp.toPx() }
     val label = when (phase) {
         Phase.Off -> "Murmur is off. Open Murmur"
         Phase.Loading, Phase.Busy -> "Murmur is loading"
-        else -> "Dictate"
+        else -> "Dictate. Tap to toggle, or hold to speak"
     }
 
     Box(
@@ -124,29 +139,86 @@ fun BubbleDot(
             .fillMaxSize()
             .then(
                 if (!visible) Modifier.clearAndSetSemantics {} else Modifier
-                    .pointerInput(Unit) {
-                        detectDragGestures(
-                            onDragStart = { onDragStart() },
-                            onDragEnd = onDragEnd,
-                            onDragCancel = onDragEnd,
-                        ) { change, _ ->
-                            change.consume()
-                            onDrag()
+                    .pointerInput(cancelSlidePx) {
+                        val slop = viewConfiguration.touchSlop
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = down.position
+                            var mode = 0 // 0=pending, 1=drag, 2=hold-to-talk
+                            var holdCancelled = false
+                            val holdDeadline = SystemClock.uptimeMillis() + 300L
+
+                            while (mode == 0) {
+                                val waitMs = (holdDeadline - SystemClock.uptimeMillis()).coerceAtLeast(1L)
+                                val event = withTimeoutOrNull(waitMs) { awaitPointerEvent() }
+                                if (event == null) {
+                                    if (Murmur.state.value.phase == Phase.Ready) {
+                                        mode = 2
+                                        onHoldStart()
+                                    } else {
+                                        break
+                                    }
+                                } else {
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: continue
+                                    if (!change.pressed) {
+                                        change.consume()
+                                        onTap()
+                                        return@awaitEachGesture
+                                    }
+                                    if ((change.position - downPos).getDistance() > slop) {
+                                        mode = 1
+                                        change.consume()
+                                        onDragStart()
+                                        onDrag()
+                                    }
+                                }
+                            }
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: continue
+                                if (!change.pressed) {
+                                    change.consume()
+                                    when (mode) {
+                                        1 -> onDragEnd()
+                                        2 -> if (!holdCancelled) onHoldEnd()
+                                        else -> onTap()
+                                    }
+                                    return@awaitEachGesture
+                                }
+                                when (mode) {
+                                    1 -> {
+                                        change.consume()
+                                        onDrag()
+                                    }
+                                    2 -> {
+                                        change.consume()
+                                        if (!holdCancelled && abs(change.position.x - downPos.x) > cancelSlidePx) {
+                                            holdCancelled = true
+                                            onHoldCancel()
+                                        }
+                                    }
+                                    else -> {
+                                        if ((change.position - downPos).getDistance() > slop) {
+                                            mode = 1
+                                            change.consume()
+                                            onDragStart()
+                                            onDrag()
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     .semantics {
                         contentDescription = label
                         role = Role.Button
+                        onClick(label = label) { onTap(); true }
                         customActions = listOf(
                             CustomAccessibilityAction("Move to the other side") { onSwitchSide(); true },
                             CustomAccessibilityAction("Close bubble") { onClose(); true },
                         )
                     }
-                    .clickable(
-                        interactionSource = touches,
-                        indication = null,
-                        onClick = onTap,
-                    )
             )
             .padding(BUBBLE_MARGIN_DP.dp),
         contentAlignment = Alignment.Center,
@@ -162,8 +234,7 @@ fun BubbleDot(
                     .shadow(6.dp, shape)
                     .clip(shape)
                     .background(Ink)
-                    .border(1.dp, Edge, shape)
-                    .indication(touches, ripple(color = Color.White)),
+                    .border(1.dp, Edge, shape),
                 contentAlignment = Alignment.Center,
             ) {
                 DotMark(phase, showDone, showError)
@@ -177,6 +248,7 @@ fun BubbleDot(
  *
  * Smoothly expands from the exact screen pixel of [BubbleDot] (`dotOffsetPx`) to the compact
  * capsule width and shrinks right back to `dotOffsetPx` before handing off cleanly to [BubbleDot].
+ * Shows a subtle violet accent when operating in Voice-Edit mode over highlighted text.
  */
 @Composable
 fun BubblePill(
@@ -196,6 +268,11 @@ fun BubblePill(
 ) {
     val phase by remember { Murmur.state.map { it.phase }.distinctUntilChanged() }
         .collectAsState(Murmur.state.value.phase)
+    val isVoiceEdit by remember { Murmur.state.map { it.isVoiceEdit }.distinctUntilChanged() }
+        .collectAsState(Murmur.state.value.isVoiceEdit)
+    var shownVoiceEdit by remember { mutableStateOf(false) }
+    if (active) shownVoiceEdit = isVoiceEdit
+
     val showDone = rememberTransientTick(insertedTick, 1000L)
     val showError = rememberTransientTick(errorTick, 1600L)
 
@@ -243,6 +320,7 @@ fun BubblePill(
 
     val shape = RoundedCornerShape(BUBBLE_HEIGHT_DP.dp / 2)
     val touches = remember { MutableInteractionSource() }
+    val borderColor = if (shownVoiceEdit && t > 0.05f) VoiceEditEdge else Edge
 
     Box(
         Modifier
@@ -258,7 +336,7 @@ fun BubblePill(
                 .shadow(6.dp, shape)
                 .clip(shape)
                 .background(Ink)
-                .border(1.dp, Edge, shape)
+                .border(1.dp, borderColor, shape)
                 .pointerInput(Unit) {
                     detectDragGestures(
                         onDragStart = { onDragStart() },
@@ -283,6 +361,7 @@ fun BubblePill(
                     CompactListeningPill(
                         active = active,
                         finishing = phase == Phase.Finishing,
+                        voiceEdit = shownVoiceEdit,
                         stopFirst = growRight,
                         onCancel = { if (Murmur.state.value.phase.isActive) onCancel() },
                         onStop = { if (Murmur.state.value.phase.isActive) onStop() },
@@ -347,14 +426,11 @@ private fun DotMark(phase: Phase, showDone: Boolean, showError: Boolean) {
     }
 }
 
-/**
- * Compact Wispr-Flow-style capsule interior: Cancel button, centered 9-bar fluid equalizer,
- * and Stop button (under the user's thumb on whichever screen side the bubble sits).
- */
 @Composable
 private fun CompactListeningPill(
     active: Boolean,
     finishing: Boolean,
+    voiceEdit: Boolean,
     stopFirst: Boolean,
     onCancel: () -> Unit,
     onStop: () -> Unit,
@@ -363,16 +439,17 @@ private fun CompactListeningPill(
         Modifier.fillMaxSize(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (stopFirst) StopButton(finishing, onStop) else CancelButton(onCancel)
+        if (stopFirst) StopButton(finishing, voiceEdit, onStop) else CancelButton(onCancel)
         VoiceEqualizer(
             active = active,
             finishing = finishing,
+            barColor = if (voiceEdit) VoiceEditBar else Color.White,
             modifier = Modifier
                 .weight(1f)
                 .height(22.dp)
                 .padding(horizontal = 3.dp),
         )
-        if (stopFirst) CancelButton(onCancel) else StopButton(finishing, onStop)
+        if (stopFirst) CancelButton(onCancel) else StopButton(finishing, voiceEdit, onStop)
     }
 }
 
@@ -395,44 +472,48 @@ private fun CancelButton(onCancel: () -> Unit) {
 }
 
 @Composable
-private fun StopButton(finishing: Boolean, onStop: () -> Unit) {
+private fun StopButton(finishing: Boolean, voiceEdit: Boolean, onStop: () -> Unit) {
+    val circleBg = if (voiceEdit) VoiceEditAccent else Color.White
+    val innerTint = if (voiceEdit) Color.White else Ink
     Box(
         Modifier
             .size(BUBBLE_HEIGHT_DP.dp)
             .clip(CircleShape)
             .semantics {
-                contentDescription = if (finishing) "Polishing what you said" else "Stop and type"
+                contentDescription = when {
+                    finishing && voiceEdit -> "Applying voice edit"
+                    finishing -> "Polishing what you said"
+                    voiceEdit -> "Stop and apply voice edit"
+                    else -> "Stop and type"
+                }
             }
             .clickable(enabled = !finishing, onClick = onStop),
         contentAlignment = Alignment.Center,
     ) {
         Box(
-            Modifier.size(30.dp).clip(CircleShape).background(Color.White),
+            Modifier.size(30.dp).clip(CircleShape).background(circleBg),
             contentAlignment = Alignment.Center,
         ) {
             if (finishing) {
-                CircularProgressIndicator(color = Ink, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
+                CircularProgressIndicator(color = innerTint, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
             } else {
-                Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.5.dp)).background(Ink))
+                Box(Modifier.size(10.dp).clip(RoundedCornerShape(2.5.dp)).background(innerTint))
             }
         }
     }
 }
 
 /**
- * 9-bar symmetric, 60 fps fluid voice equalizer inspired by Wispr Flow & Murmur's 5-bar mark:
- * - While listening: symmetric bell-tapered bars react smoothly to real-time voice loudness with
- *   fast attack and liquid release, plus a gentle breathing idle pulse between words.
- * - While finishing: smoothly shifts into a calm travelling shimmer wave.
+ * 9-bar symmetric, 60 fps fluid voice equalizer inspired by Wispr Flow & Murmur's 5-bar mark.
  */
 @Composable
 private fun VoiceEqualizer(
     active: Boolean,
     finishing: Boolean,
+    barColor: Color,
     modifier: Modifier,
 ) {
     val barCount = 9
-    // Bell-shaped envelope so center bars rise tallest and edges taper gracefully.
     val envelope = remember { floatArrayOf(0.32f, 0.52f, 0.76f, 0.94f, 1.0f, 0.94f, 0.76f, 0.52f, 0.32f) }
     val heights = remember { FloatArray(barCount) { 0.16f } }
     var animSec by remember { mutableFloatStateOf(0f) }
@@ -449,11 +530,9 @@ private fun VoiceEqualizer(
 
             for (i in 0 until barCount) {
                 val target = if (isFinishing) {
-                    // Calm travelling shimmer while cloud transcription & AI cleanup run.
                     val wave = (sin((sec * 6.5f - i * 0.65f).toDouble()).toFloat() + 1f) * 0.5f
                     (0.18f + 0.52f * wave) * (0.55f + 0.45f * envelope[i])
                 } else {
-                    // Energy ripples smoothly outward from the center bar, with organic harmonic variation.
                     val dist = abs(i - barCount / 2)
                     val sampleIdx = (levels.size - 1 - dist).coerceIn(0, maxOf(0, levels.size - 1))
                     val raw = if (levels.isNotEmpty()) (levels[sampleIdx] * 0.65f + latest * 0.35f) else 0f
@@ -464,7 +543,6 @@ private fun VoiceEqualizer(
                 }.coerceIn(0.12f, 1f)
 
                 val cur = heights[i]
-                // Fast attack for crisp syllable response, smooth liquid decay.
                 val k = if (target > cur) 0.36f else 0.14f
                 heights[i] = cur + (target - cur) * k
             }
@@ -473,7 +551,6 @@ private fun VoiceEqualizer(
     }
 
     Canvas(modifier) {
-        // Read animSec inside draw scope so only the canvas invalidates at 60 fps.
         val sec = animSec
         val stroke = 2.4.dp.toPx()
         val usableW = (size.width - stroke).coerceAtLeast(1f)
@@ -491,7 +568,7 @@ private fun VoiceEqualizer(
                 (0.50f + 0.50f * h) * (0.72f + 0.28f * envelope[i])
             }
             drawLine(
-                color = Color.White.copy(alpha = baseAlpha.coerceIn(0.35f, 1f)),
+                color = barColor.copy(alpha = baseAlpha.coerceIn(0.35f, 1f)),
                 start = Offset(x, size.height / 2f - half),
                 end = Offset(x, size.height / 2f + half),
                 strokeWidth = stroke,
@@ -547,10 +624,8 @@ fun MurmurMark(color: Color, modifier: Modifier) {
     }
 }
 
-/** Size of the close target's window; the circle inside grows when the bubble is over it. */
 const val CLOSE_TARGET_DP = 112
 
-/** Drop zone at the bottom of the screen, shown while the bubble is dragged. */
 @Composable
 fun CloseTarget(visible: Boolean, armed: Boolean) {
     val scale by animateFloatAsState(if (armed) 1.25f else 1f, tween(140), label = "armed")

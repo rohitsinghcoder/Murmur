@@ -36,6 +36,10 @@ data class DictationState(
     val lastAudioMs: Long? = null,
     /** Time from tapping stop to having the final text. */
     val lastLatencyMs: Long? = null,
+    /** True while dictating a voice-edit instruction over highlighted text. */
+    val isVoiceEdit: Boolean = false,
+    /** Audio duration (ms) of a saved failed dictation available for 1-tap retry, or null. */
+    val pendingRetryAudioMs: Long? = null,
 )
 
 /** App-wide dictation state shared by the service, the bubble and the main screen. */

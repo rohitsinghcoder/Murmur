@@ -11,12 +11,18 @@ is typed straight into the active text field.
     `whisper-large-v3-turbo` (~0.25 s) — up to **4,000 free dictations/day** — followed by
     sub-second context-aware AI cleanup (`qwen/qwen3.8-27b` with `openai/gpt-oss-20b` failover).
   - **Smart AI cleanup:** Fixes fast-speech & homophone errors from context, resolves spoken
-    self-corrections (*"Tuesday, no Wednesday"* → *"Wednesday"*), strips fillers/stutters, and
-    adapts to the active app and text before the cursor. Switch between **Smart**, **Polish**,
+    self-corrections (*"Tuesday, no Wednesday"* → *"Wednesday"*), handles spoken formatting cues
+    (*"new line"*, *"new paragraph"*), strips fillers/stutters, and adapts tone per app (casual
+    in chat, crisp in email, verbatim tech terms in Termux). Switch between **Smart**, **Polish**,
     and **Exact** anytime.
-  - **Fast audio pipeline:** Instant 0 ms startup in Cloud mode, TLS connection pre-warming,
-    silence trimming, quiet-speech normalization, hardware AAC `.m4a` compression (~8× smaller)
-    for clips over 8 s, and progressive background chunking for long (>18 s) dictations.
+  - **Voice-Edit selected text:** Highlight text in any app and tap/hold the bubble (it glows
+    violet) to speak an edit instruction (*"make this more polite"*, *"fix grammar"*, *"turn into
+    bullet points"*) and replace the selection in-place (~0.3 s).
+  - **Fast & resilient audio pipeline:** Instant 0 ms startup in Cloud mode, TLS connection
+    pre-warming, per-model 429 cooldown failover + live remaining quota display, silence trimming,
+    quiet-speech normalization, hardware AAC `.m4a` compression (~8× smaller) for clips over 8 s,
+    progressive chunking for long (>18 s) dictations, and **failed-recording recovery** so you
+    never lose a long dictation if both cloud and offline fail.
   - **Automatic offline fallback:** If internet drops or the API errors, Murmur automatically
     transcribes the exact recorded audio on-device via NVIDIA Nemotron (Snapdragon NPU or CPU) so
     no words are lost — or switch to **Offline only** for 100% local privacy.
@@ -26,11 +32,15 @@ is typed straight into the active text field.
     false positives).
   - Feeds your vocabulary into Whisper `prompt` biasing, AI cleanup context, and offline
     replacements.
-- **Zero-glitch compact floating bubble:**
+- **Zero-glitch compact floating bubble + Quick Settings tile:**
   - Two fixed-size non-resizing overlay windows (`60 dp` collapsed dot + `168 dp` compact capsule)
     eliminate Android SurfaceFlinger resize glitches on cancel and accept.
   - Compact `152 dp` capsule with a 60 fps 9-bar symmetric voice equalizer, draggable anywhere,
     with Stop always placed under your thumb on both left and right sides.
+  - **Tap-to-toggle OR Hold-to-talk:** Quick tap toggles recording; press-and-hold speaks and
+    inserts on release (slide sideways to cancel).
+  - **Quick Settings tile:** Toggle Murmur on/off from the notification shade in 1 tap via a
+    transparent 1-frame trampoline activity (works on Android 14+ without switching apps).
   - Cursor-aware spacing, mid-sentence capitalization, and trailing-period handling (`Insertion.kt`),
     plus clipboard-preserving paste fallback.
 - **Searchable History** stored privately on-device with tap-to-copy, undoable delete, and
@@ -110,10 +120,11 @@ insert, drag to reposition, or drop onto the **X** at the bottom to dismiss unti
 
 ## Good to know
 
-- **Privacy:** Password fields (including visible-password fields) are never read, observed for
-  auto-learning, or dictated into. In **Offline only** mode nothing leaves your phone; in **Cloud +
-  Offline** mode audio clips and brief cursor/dictionary context are sent to Groq's API for
-  transcription and cleanup.
+- **Privacy & Security:** Password fields (including visible-password fields) are never read,
+  observed for auto-learning, or dictated into. Your Groq API key is encrypted at rest using
+  hardware-backed Android Keystore (AES-256-GCM). In **Offline only** mode nothing leaves your
+  phone; in **Cloud + Offline** mode audio clips and brief cursor/dictionary context are sent to
+  Groq's API for transcription and cleanup.
 - **Why the "Start" button?** Android 14+ only allows an app to access the microphone from the
   background if its foreground mic service was started from a visible activity.
 - **"Restricted setting" when enabling Accessibility:** On Android 13+, go to Settings → Apps →
@@ -139,17 +150,19 @@ Everything lives in `app/src/main/java/com/murmur/app/`:
 
 | File | What it does |
 |---|---|
-| `GroqClient.kt` | Groq Whisper v3/Turbo STT + Smart AI cleanup (`qwen/qwen3.8-27b` / `gpt-oss-20b` failover) |
+| `GroqClient.kt` | Groq Whisper v3/Turbo STT, Smart AI cleanup, Voice-Edit, 429 cooldowns & quota tracking |
+| `SecurePrefs.kt` | Android Keystore AES-256-GCM encryption for API keys at rest |
 | `AudioEncoder.kt` | Silence trimming, quiet-voice normalization, WAV & hardware AAC M4A upload encoding |
 | `PersonalMemory.kt` | Personal vocabulary, `wrong → right` corrections & automatic word-diff learning |
 | `Engine.kt` | Loads the offline Nemotron model (NPU or CPU); `Transcriber` streams audio in and text out |
-| `DictationService.kt` | Microphone foreground service: hybrid cloud, progressive chunking & offline fallback |
-| `BubbleService.kt` | Accessibility service: glitch-free two-window bubble, text insertion, passive auto-learn |
-| `Bubble.kt` | Collapsed dot, compact `152 dp` capsule, 60 fps 9-bar voice equalizer, and close target |
+| `DictationService.kt` | Foreground mic service: hybrid cloud, progressive chunking, Voice-Edit, offline fallback & failed-clip retry |
+| `BubbleService.kt` | Accessibility service: two-window bubble, hold-to-talk, selection Voice-Edit, insertion & passive auto-learn |
+| `Bubble.kt` | Collapsed dot, compact `152 dp` capsule (with violet Voice-Edit accent), 60 fps 9-bar equalizer, close target |
+| `MurmurTileService.kt`, `QuickStartActivity.kt` | Quick Settings tile + 1-frame transparent launcher for Android 14+ |
 | `Cleanup.kt`, `Numbers.kt` | Deterministic filler/stutter removal and spoken numbers to digits |
 | `Insertion.kt` | Fits text to the cursor: spacing, mid-sentence capitalization, trailing period |
 | `SpeedTest.kt` | Benchmarks the offline model on a sample recording |
-| `MainActivity.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` | Engine & AI settings, personal dictionary, searchable history with Fix & learn, try-it box |
+| `MainActivity.kt`, `HomeCards.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` | Collapsible setup, Engine & AI settings, personal dictionary, searchable history with Fix & learn, try-it box |
 | `History.kt` | Dictation history as fsynced JSON lines in app-private storage |
 | `State.kt`, `Theme.kt` | Shared state, Material 3 / AMOLED theme, and preferences |
 

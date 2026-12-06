@@ -38,19 +38,21 @@ Snapdragon NPU or CPU. Built and run on the phone (OnePlus 15, Termux).
 - `scripts/benchmark.sh [runs] [wav]` (debug builds) compares both backends via logcat.
 
 ## Layout (`app/src/main/java/com/murmur/app/`)
-- `GroqClient.kt` — Groq Cloud STT (`whisper-large-v3` ↔ `whisper-large-v3-turbo` failover) + Smart AI cleanup (`qwen/qwen3.8-27b` `reasoning_effort=none` ↔ `openai/gpt-oss-20b` failover), TLS warm-up, hallucination & assistant-reply guards.
+- `GroqClient.kt` — Groq Cloud STT (`whisper-large-v3` ↔ `whisper-large-v3-turbo`), Smart AI cleanup (`qwen/qwen3.8-27b` `reasoning_effort=none` ↔ `openai/gpt-oss-20b`), in-place Voice-Edit, per-model 429 cooldown caching, live quota `StateFlow`, TLS warm-up, hallucination & assistant-reply guards.
+- `SecurePrefs.kt` — Android Keystore AES-256-GCM encryption for `groq_api_key` at rest (auto-migrates legacy plaintext).
 - `AudioEncoder.kt` — RMS silence trimming, quiet-speech normalization, WAV (<=8 s) & hardware AAC M4A (>8 s) upload packing.
 - `PersonalMemory.kt` — personal vocabulary & `wrong → right` correction rules (`files/memory.json`), Whisper prompt biasing, LLM memory context, deterministic replacement, and word-diff edit learning.
 - `Engine.kt` — loads the offline Nemotron model once; `Transcriber` streams audio and returns running text.
-- `DictationService.kt` — microphone foreground service: instant Ready in Hybrid Cloud mode, progressive chunking for long dictations, automatic offline fallback on the recorded buffer, saves to history.
-- `BubbleService.kt` — accessibility service: two fixed-size non-resizing overlay windows (`dotRoot` 60dp + `pillRoot` 168dp, eliminating SurfaceFlinger resize glitches), universal text insertion, cursor context extraction, passive post-dictation edit auto-learning.
-- `Bubble.kt` — `BubbleDot`, compact `152dp` `BubblePill` (single normalized `Animatable` progress from exact `dotOffsetPx`), 60 fps 9-bar `VoiceEqualizer`, `Waveform`, `CloseTarget`.
-- `MainActivity.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` — Engine & AI settings, Groq key setup/test, personal dictionary, fix-and-learn history, try-it box, speed test.
+- `DictationService.kt` — foreground mic service: instant Ready in Hybrid Cloud mode, progressive chunking, Voice-Edit mode, per-app tone adaptation, automatic offline fallback, failed-recording WAV retry cache (`cacheDir/last_failed.wav`).
+- `BubbleService.kt` — accessibility service: two fixed-size non-resizing overlay windows (`dotRoot` 60dp + `pillRoot` 168dp), tap-to-toggle + hold-to-talk (slide to cancel), highlighted-selection Voice-Edit, universal text insertion, cursor context extraction, passive post-dictation edit auto-learning.
+- `Bubble.kt` — `BubbleDot` (unified tap/hold/drag gesture handler), compact `152dp` `BubblePill` (violet Voice-Edit accent), 60 fps 9-bar `VoiceEqualizer`, `Waveform`, `CloseTarget`.
+- `MurmurTileService.kt`, `QuickStartActivity.kt` — Quick Settings tile + transparent 1-frame activity to start `DictationService` on Android 14+.
+- `MainActivity.kt`, `HomeCards.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` — collapsible setup, Engine & AI settings, retry banner, personal dictionary, fix-and-learn history, try-it box, speed test.
 - `Cleanup.kt`, `Numbers.kt` — deterministic filler/stutter removal and spoken numbers to digits.
 - `Insertion.kt` — fits the transcript to the text around the cursor (spacing, capitals, period).
 - Unit tests (`Cleanup`, `Numbers`, `Insertion`, `AudioEncoder`, `PersonalMemory`, `GroqClient`) are plain JVM; `./gradlew testDebugUnitTest`.
 - `History.kt` — dictation history as JSON lines in app-private storage (fsynced atomic rewrites).
-- `State.kt`, `Theme.kt` — shared dictation state, theme and preferences (`EngineMode`, `CleanupStyle`, `CloudModel`, Groq API key via Settings or gitignored `local.properties` `murmur.groqApiKey`).
+- `State.kt`, `Theme.kt` — shared dictation state, theme and preferences (`EngineMode`, `CleanupStyle`, `CloudModel`, `autoAdaptTone`, encrypted Groq API key via Settings or gitignored `local.properties` `murmur.groqApiKey`).
 
 ## Device quirks (OnePlus)
 - adb `pm grant` and `screenrecord` are blocked; `run-as` works for debug builds.

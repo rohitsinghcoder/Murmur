@@ -50,18 +50,36 @@ object Prefs {
     fun setTheme(ctx: Context, mode: ThemeMode) =
         prefs(ctx).edit().putString("theme", mode.name).apply()
 
-    /** Groq API key for cloud transcription + Smart AI cleanup; falls back to local build seed. */
+    /**
+     * Groq API key stored encrypted via Android Keystore AES-GCM (transparently migrates
+     * any legacy plaintext entry and falls back to the gitignored local build seed).
+     */
     fun groqApiKey(ctx: Context): String {
         val p = prefs(ctx)
-        return if (p.contains("groq_api_key")) {
-            p.getString("groq_api_key", "") ?: ""
-        } else {
-            BuildConfig.DEFAULT_GROQ_API_KEY
+        if (p.contains("groq_api_key_enc")) {
+            val enc = p.getString("groq_api_key_enc", "") ?: ""
+            return SecurePrefs.decrypt(enc) ?: ""
         }
+        if (p.contains("groq_api_key")) {
+            val legacy = p.getString("groq_api_key", "") ?: ""
+            // Migrate transparently to hardware-backed encrypted storage.
+            setGroqApiKey(ctx, legacy)
+            return legacy
+        }
+        return BuildConfig.DEFAULT_GROQ_API_KEY
     }
 
-    fun setGroqApiKey(ctx: Context, key: String) =
-        prefs(ctx).edit().putString("groq_api_key", key.trim()).apply()
+    fun setGroqApiKey(ctx: Context, key: String) {
+        val clean = key.trim()
+        val encrypted = SecurePrefs.encrypt(clean)
+        val ed = prefs(ctx).edit().remove("groq_api_key")
+        if (encrypted != null) {
+            ed.putString("groq_api_key_enc", encrypted)
+        } else {
+            ed.putString("groq_api_key", clean)
+        }
+        ed.apply()
+    }
 
     fun hasCloudKey(ctx: Context): Boolean = groqApiKey(ctx).isNotBlank()
 
@@ -97,11 +115,11 @@ object Prefs {
     fun setAutoLearn(ctx: Context, enabled: Boolean) =
         prefs(ctx).edit().putBoolean("auto_learn", enabled).apply()
 
-    /** Optional local streaming preview inside the pill while Cloud mode records. */
-    fun liveLocalPreview(ctx: Context): Boolean = prefs(ctx).getBoolean("live_local_preview", false)
+    /** Automatically adapts dictation tone by app (casual in chat, crisp in email, verbatim tech in terminals). */
+    fun autoAdaptTone(ctx: Context): Boolean = prefs(ctx).getBoolean("auto_adapt_tone", true)
 
-    fun setLiveLocalPreview(ctx: Context, enabled: Boolean) =
-        prefs(ctx).edit().putBoolean("live_local_preview", enabled).apply()
+    fun setAutoAdaptTone(ctx: Context, enabled: Boolean) =
+        prefs(ctx).edit().putBoolean("auto_adapt_tone", enabled).apply()
 
     /** Bubble distance from the right edge, in px, once the user has dragged it. */
     fun bubbleX(ctx: Context): Int? = prefs(ctx).getInt("bubble_x", -1).takeIf { it >= 0 }

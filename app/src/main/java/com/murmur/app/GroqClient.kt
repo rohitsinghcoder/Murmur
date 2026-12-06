@@ -1,6 +1,9 @@
 package com.murmur.app
 
 import android.os.SystemClock
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedOutputStream
@@ -8,14 +11,22 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+data class QuotaStatus(
+    val sttRemaining: Int? = null,
+    val llmRemaining: Int? = null,
+    val updatedAtMs: Long = 0L,
+)
 
 /**
  * Groq Cloud client for ultra-fast speech-to-text (`whisper-large-v3` with automatic
- * `whisper-large-v3-turbo` failover) and context-aware Smart LLM Cleanup (`qwen/qwen3.8-27b`
- * with `reasoning_effort = "none"`, failing over to `openai/gpt-oss-20b`).
+ * `whisper-large-v3-turbo` failover), context-aware Smart LLM Cleanup (`qwen/qwen3.8-27b`
+ * with `reasoning_effort = "none"`, failing over to `openai/gpt-oss-20b`), and in-place
+ * Voice-Edit rewriting for highlighted text.
  *
- * Uses Android's built-in `HttpsURLConnection` (backed by Conscrypt/OkHttp connection pooling
- * and TLS 1.3) with zero external library overhead.
+ * Includes per-model 429 cooldown caching so rate-limited models are skipped immediately
+ * without wasting latency on repeated failures.
  */
 object GroqClient {
     private const val BASE_URL = "https://api.groq.com/openai/v1"
@@ -26,10 +37,15 @@ object GroqClient {
 
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val STT_READ_TIMEOUT_MS = 14_000
-    private const val LLM_READ_TIMEOUT_MS = 8_000
+    private const val LLM_READ_TIMEOUT_MS = 8_500
     private const val WARMUP_COOLDOWN_MS = 45_000L
+    private const val DEFAULT_429_COOLDOWN_MS = 60_000L
 
     @Volatile private var lastNetworkTouchMs = 0L
+    private val cooldownUntilMs = ConcurrentHashMap<String, Long>()
+
+    private val _quota = MutableStateFlow(QuotaStatus())
+    val quota: StateFlow<QuotaStatus> = _quota
 
     /** Lets a dictation cancel abort an in-flight HTTP call immediately. */
     class CancelHandle {
@@ -72,13 +88,30 @@ object GroqClient {
         val ms: Long,
     )
 
-    /**
-     * Pre-warms DNS + TLS 1.3 + HTTP keep-alive socket while the user starts speaking,
-     * removing ~150-250 ms from stop-to-text latency. Safe to call from any background thread.
-     */
+    /** Orders candidate models so any cooling (429'd) model is tried last instead of wasting latency. */
+    internal fun <T> prioritizeHealthy(
+        items: List<T>,
+        modelOf: (T) -> String,
+        nowMs: Long = safeNowMs(),
+    ): List<T> {
+        val healthy = items.filter { (cooldownUntilMs[modelOf(it)] ?: 0L) <= nowMs }
+        val cooling = items.filter { (cooldownUntilMs[modelOf(it)] ?: 0L) > nowMs }
+        return if (healthy.isNotEmpty()) healthy + cooling else items
+    }
+
+    internal fun markRateLimited(model: String, retryAfterSec: Long?, nowMs: Long = safeNowMs()) {
+        val waitMs = ((retryAfterSec ?: 0L) * 1000L).coerceIn(15_000L, 10 * 60_000L)
+        cooldownUntilMs[model] = nowMs + if (retryAfterSec != null && retryAfterSec > 0) waitMs else DEFAULT_429_COOLDOWN_MS
+    }
+
+    internal fun clearCooldowns() = cooldownUntilMs.clear()
+
+    private fun safeNowMs(): Long = runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.currentTimeMillis() }
+
+    /** Pre-warms DNS + TLS 1.3 + HTTP keep-alive socket while the user starts speaking. */
     fun warmUp(apiKey: String) {
         if (apiKey.isBlank()) return
-        val now = SystemClock.elapsedRealtime()
+        val now = safeNowMs()
         if (now - lastNetworkTouchMs < WARMUP_COOLDOWN_MS) return
         lastNetworkTouchMs = now
         var conn: HttpURLConnection? = null
@@ -88,7 +121,7 @@ object GroqClient {
                 connectTimeout = 2_500
                 readTimeout = 2_500
                 setRequestProperty("Authorization", "Bearer $apiKey")
-                setRequestProperty("User-Agent", "Murmur/2.0")
+                setRequestProperty("User-Agent", "Murmur/2.1")
             }
             conn.responseCode
             drainQuietly(conn.inputStream)
@@ -104,13 +137,13 @@ object GroqClient {
         if (apiKey.isBlank()) return Result.failure(IllegalArgumentException("Enter a Groq API key first"))
         var conn: HttpURLConnection? = null
         return try {
-            val t0 = SystemClock.elapsedRealtime()
+            val t0 = safeNowMs()
             conn = (URL("$BASE_URL/models").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = 6_000
                 setRequestProperty("Authorization", "Bearer $apiKey")
-                setRequestProperty("User-Agent", "Murmur/2.0")
+                setRequestProperty("User-Agent", "Murmur/2.1")
             }
             val code = conn.responseCode
             val body = readBody(conn, code)
@@ -118,7 +151,7 @@ object GroqClient {
                 val msg = extractErrorMessage(body) ?: "HTTP $code"
                 return Result.failure(Exception(msg))
             }
-            lastNetworkTouchMs = SystemClock.elapsedRealtime()
+            lastNetworkTouchMs = safeNowMs()
             val ms = lastNetworkTouchMs - t0
             val ids = HashSet<String>()
             val arr = JSONObject(body).optJSONArray("data")
@@ -144,8 +177,8 @@ object GroqClient {
     }
 
     /**
-     * Transcribes audio via Groq Whisper with automatic primary → fallback failover across
-     * `whisper-large-v3` and `whisper-large-v3-turbo` (separate 2,000 RPD pools each!).
+     * Transcribes audio via Groq Whisper with smart 429 cooldown awareness and automatic
+     * failover across `whisper-large-v3` and `whisper-large-v3-turbo` (4,000 RPD combined).
      */
     fun transcribeAudio(
         audio: EncodedAudio,
@@ -155,11 +188,12 @@ object GroqClient {
         preferFast: Boolean,
         cancel: CancelHandle = CancelHandle(),
     ): SttResult {
-        val models = if (preferFast) {
+        val base = if (preferFast) {
             listOf(STT_MODEL_FAST, STT_MODEL_ACCURATE)
         } else {
             listOf(STT_MODEL_ACCURATE, STT_MODEL_FAST)
         }
+        val models = prioritizeHealthy(base, { it })
         var lastError: Throwable? = null
         for ((idx, model) in models.withIndex()) {
             if (cancel.cancelled) throw CancelledException()
@@ -169,7 +203,7 @@ object GroqClient {
                 throw e
             } catch (e: HttpException) {
                 lastError = e
-                // Don't retry auth/client errors; retry 429 rate-limit and 5xx server errors on fallback model.
+                if (e.code == 429) markRateLimited(model, e.retryAfterSec)
                 if (e.code in 400..499 && e.code != 429 && e.code != 408) throw e
                 if (idx == models.lastIndex) throw e
             } catch (e: Throwable) {
@@ -189,7 +223,7 @@ object GroqClient {
         cancel: CancelHandle,
     ): SttResult {
         val boundary = "----MurmurBoundary${UUID.randomUUID().toString().replace("-", "")}"
-        val t0 = SystemClock.elapsedRealtime()
+        val t0 = safeNowMs()
         var conn: HttpURLConnection? = null
         try {
             conn = (URL("$BASE_URL/audio/transcriptions").openConnection() as HttpURLConnection).apply {
@@ -199,7 +233,7 @@ object GroqClient {
                 readTimeout = STT_READ_TIMEOUT_MS
                 setRequestProperty("Authorization", "Bearer $apiKey")
                 setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
-                setRequestProperty("User-Agent", "Murmur/2.0")
+                setRequestProperty("User-Agent", "Murmur/2.1")
             }
             cancel.attach(conn)
 
@@ -210,13 +244,18 @@ object GroqClient {
             val code = conn.responseCode
             val body = readBody(conn, code)
             if (code !in 200..299) {
-                throw HttpException(code, extractErrorMessage(body) ?: "Groq STT HTTP $code")
+                val retryAfter = conn.getHeaderField("retry-after")?.toLongOrNull()
+                throw HttpException(code, extractErrorMessage(body) ?: "Groq STT HTTP $code", retryAfter)
             }
-            val now = SystemClock.elapsedRealtime()
+            val now = safeNowMs()
             lastNetworkTouchMs = now
+            cooldownUntilMs.remove(model)
             val rawText = JSONObject(body).optString("text", "").trim()
             val text = if (isLikelyHallucination(rawText, audio.durationMs, audio.peakRms)) "" else rawText
             val remaining = conn.getHeaderField("x-ratelimit-remaining-requests")?.toIntOrNull()
+            if (remaining != null) {
+                _quota.update { it.copy(sttRemaining = remaining, updatedAtMs = System.currentTimeMillis()) }
+            }
             return SttResult(
                 text = text,
                 model = model,
@@ -230,8 +269,8 @@ object GroqClient {
     }
 
     /**
-     * Context-aware Wispr-Flow-style cleanup using `qwen/qwen3.8-27b` (`reasoning_effort=none`,
-     * ~250-500 ms) with automatic failover to `openai/gpt-oss-20b`.
+     * Context-aware Wispr-Flow-style cleanup using `qwen/qwen3.8-27b` (`reasoning_effort=none`)
+     * with automatic failover to `openai/gpt-oss-20b`.
      */
     fun cleanTranscript(
         raw: String,
@@ -241,38 +280,48 @@ object GroqClient {
         appName: String?,
         beforeCursor: String?,
         memoryContext: String,
+        autoAdaptTone: Boolean = true,
         cancel: CancelHandle = CancelHandle(),
     ): CleanupResult {
-        val systemPrompt = buildCleanupSystemPrompt(style, language, appName, beforeCursor, memoryContext)
+        val systemPrompt = buildCleanupSystemPrompt(style, language, appName, beforeCursor, memoryContext, autoAdaptTone)
         val wordCount = raw.split(WHITESPACE).count { it.isNotBlank() }
         val maxTokens = (wordCount * 3 + 96).coerceIn(192, 1024)
-
-        val attempts = listOf(
-            LlmSpec(LLM_MODEL_PRIMARY, reasoningEffort = "none", includeReasoning = null, maxTokens = maxTokens),
-            LlmSpec(
-                LLM_MODEL_FALLBACK,
-                reasoningEffort = "low",
-                includeReasoning = false,
-                maxTokens = (maxTokens + 320).coerceAtMost(1536),
-            ),
+        val userContent = "<transcript>\n$raw\n</transcript>"
+        return runLlmWithFailover(
+            apiKey = apiKey,
+            systemPrompt = systemPrompt,
+            userContent = userContent,
+            maxTokens = maxTokens,
+            cancel = cancel,
+            validator = { out -> sanitizeLlmOutput(raw, out) },
         )
-        var lastError: Throwable? = null
-        for ((idx, spec) in attempts.withIndex()) {
-            if (cancel.cancelled) throw CancelledException()
-            try {
-                return runLlmCleanup(raw, apiKey, systemPrompt, spec, cancel)
-            } catch (e: CancelledException) {
-                throw e
-            } catch (e: HttpException) {
-                lastError = e
-                if (e.code in 400..499 && e.code != 429 && e.code != 408) throw e
-                if (idx == attempts.lastIndex) throw e
-            } catch (e: Throwable) {
-                lastError = e
-                if (idx == attempts.lastIndex) throw e
-            }
-        }
-        throw lastError ?: IllegalStateException("Cleanup failed")
+    }
+
+    /**
+     * In-place Voice-Edit: applies the user's spoken editing instruction to highlighted
+     * [selectedText] (e.g., "make this more concise", "fix grammar", "turn into bullet points").
+     */
+    fun applyVoiceEdit(
+        selectedText: String,
+        instruction: String,
+        apiKey: String,
+        language: Language,
+        appName: String?,
+        memoryContext: String,
+        cancel: CancelHandle = CancelHandle(),
+    ): CleanupResult {
+        val systemPrompt = buildVoiceEditSystemPrompt(language, appName, memoryContext)
+        val wordCount = selectedText.split(WHITESPACE).count { it.isNotBlank() }
+        val maxTokens = (wordCount * 3 + 160).coerceIn(256, 1536)
+        val userContent = "<selected_text>\n$selectedText\n</selected_text>\n\n<instruction>\n$instruction\n</instruction>"
+        return runLlmWithFailover(
+            apiKey = apiKey,
+            systemPrompt = systemPrompt,
+            userContent = userContent,
+            maxTokens = maxTokens,
+            cancel = cancel,
+            validator = { out -> sanitizeVoiceEditOutput(selectedText, out) },
+        )
     }
 
     private data class LlmSpec(
@@ -282,14 +331,53 @@ object GroqClient {
         val maxTokens: Int,
     )
 
-    private fun runLlmCleanup(
-        raw: String,
+    private fun runLlmWithFailover(
         apiKey: String,
         systemPrompt: String,
+        userContent: String,
+        maxTokens: Int,
+        cancel: CancelHandle,
+        validator: (String) -> String?,
+    ): CleanupResult {
+        val base = listOf(
+            LlmSpec(LLM_MODEL_PRIMARY, reasoningEffort = "none", includeReasoning = null, maxTokens = maxTokens),
+            LlmSpec(
+                LLM_MODEL_FALLBACK,
+                reasoningEffort = "low",
+                includeReasoning = false,
+                maxTokens = (maxTokens + 320).coerceAtMost(1536),
+            ),
+        )
+        val attempts = prioritizeHealthy(base, { it.model })
+        var lastError: Throwable? = null
+        for ((idx, spec) in attempts.withIndex()) {
+            if (cancel.cancelled) throw CancelledException()
+            try {
+                return callChatCompletion(apiKey, systemPrompt, userContent, spec, cancel, validator)
+            } catch (e: CancelledException) {
+                throw e
+            } catch (e: HttpException) {
+                lastError = e
+                if (e.code == 429) markRateLimited(spec.model, e.retryAfterSec)
+                if (e.code in 400..499 && e.code != 429 && e.code != 408) throw e
+                if (idx == attempts.lastIndex) throw e
+            } catch (e: Throwable) {
+                lastError = e
+                if (idx == attempts.lastIndex) throw e
+            }
+        }
+        throw lastError ?: IllegalStateException("LLM request failed")
+    }
+
+    private fun callChatCompletion(
+        apiKey: String,
+        systemPrompt: String,
+        userContent: String,
         spec: LlmSpec,
         cancel: CancelHandle,
+        validator: (String) -> String?,
     ): CleanupResult {
-        val t0 = SystemClock.elapsedRealtime()
+        val t0 = safeNowMs()
         var conn: HttpURLConnection? = null
         try {
             val payload = JSONObject().apply {
@@ -302,7 +390,7 @@ object GroqClient {
                     "messages",
                     JSONArray()
                         .put(JSONObject().put("role", "system").put("content", systemPrompt))
-                        .put(JSONObject().put("role", "user").put("content", "<transcript>\n$raw\n</transcript>")),
+                        .put(JSONObject().put("role", "user").put("content", userContent)),
                 )
             }.toString().toByteArray(Charsets.UTF_8)
 
@@ -313,7 +401,7 @@ object GroqClient {
                 readTimeout = LLM_READ_TIMEOUT_MS
                 setRequestProperty("Authorization", "Bearer $apiKey")
                 setRequestProperty("Content-Type", "application/json")
-                setRequestProperty("User-Agent", "Murmur/2.0")
+                setRequestProperty("User-Agent", "Murmur/2.1")
                 setFixedLengthStreamingMode(payload.size)
             }
             cancel.attach(conn)
@@ -322,18 +410,24 @@ object GroqClient {
             val code = conn.responseCode
             val body = readBody(conn, code)
             if (code !in 200..299) {
-                throw HttpException(code, extractErrorMessage(body) ?: "Groq LLM HTTP $code")
+                val retryAfter = conn.getHeaderField("retry-after")?.toLongOrNull()
+                throw HttpException(code, extractErrorMessage(body) ?: "Groq LLM HTTP $code", retryAfter)
             }
-            val now = SystemClock.elapsedRealtime()
+            val now = safeNowMs()
             lastNetworkTouchMs = now
+            cooldownUntilMs.remove(spec.model)
+            val remaining = conn.getHeaderField("x-ratelimit-remaining-requests")?.toIntOrNull()
+            if (remaining != null) {
+                _quota.update { it.copy(llmRemaining = remaining, updatedAtMs = System.currentTimeMillis()) }
+            }
             val content = JSONObject(body)
                 .optJSONArray("choices")
                 ?.optJSONObject(0)
                 ?.optJSONObject("message")
                 ?.optString("content", "")
                 .orEmpty()
-            val cleaned = sanitizeLlmOutput(raw, content)
-                ?: throw IllegalStateException("Invalid cleanup output from ${spec.model}")
+            val cleaned = validator(content)
+                ?: throw IllegalStateException("Invalid output from ${spec.model}")
             return CleanupResult(text = cleaned, model = spec.model, ms = now - t0)
         } finally {
             conn?.let { cancel.detach(it) }
@@ -349,6 +443,7 @@ object GroqClient {
         appName: String?,
         beforeCursor: String?,
         memoryContext: String,
+        autoAdaptTone: Boolean = true,
     ): String {
         val sb = StringBuilder()
         sb.append(
@@ -357,7 +452,8 @@ object GroqClient {
                 "never add commentary, prefixes, explanations, or surrounding quotes.\n\n" +
                 "Rules:\n" +
                 "- Fix speech-recognition and fast-speech errors using full-sentence context (homophones, misheard names/tech terms).\n" +
-                "- Resolve spoken self-corrections cleanly, keeping only the speaker's final intended wording.\n" +
+                "- Resolve spoken self-corrections cleanly, keeping only the speaker's final intended wording (e.g. \"scratch that\", \"no wait\").\n" +
+                "- Apply explicit dictation formatting cues: \"new line\" -> newline, \"new paragraph\" -> blank line.\n" +
                 "- Remove verbal fillers (um, uh, filler \"like\", \"you know\"), false starts, and accidental word/phrase stutters.\n" +
                 "- Add natural punctuation, capitalization, and format numbers/times/prices naturally ($5, 3:30 PM, 10x).\n"
         )
@@ -378,15 +474,21 @@ object GroqClient {
 
         val ctxLines = ArrayList<String>()
         if (!appName.isNullOrBlank()) {
-            val toneHint = when {
-                appName.contains("Termux", true) || appName.contains("Code", true) || appName.contains("GitHub", true) ->
-                    " (preserve technical/CLI terms accurately)"
-                appName.contains("WhatsApp", true) || appName.contains("Telegram", true) || appName.contains("Messages", true) ->
-                    " (keep natural conversational tone)"
-                appName.contains("Gmail", true) || appName.contains("Mail", true) || appName.contains("Docs", true) ->
-                    " (clean readable prose)"
-                else -> ""
-            }
+            val toneHint = if (autoAdaptTone) {
+                when {
+                    appName.contains("Termux", true) || appName.contains("Code", true) || appName.contains("GitHub", true) ->
+                        " (preserve technical/CLI terms, paths, and identifiers accurately)"
+                    appName.contains("WhatsApp", true) || appName.contains("Telegram", true) ||
+                        appName.contains("Messages", true) || appName.contains("Discord", true) ||
+                        appName.contains("Instagram", true) ->
+                        " (keep natural, relaxed conversational chat tone)"
+                    appName.contains("Gmail", true) || appName.contains("Mail", true) ||
+                        appName.contains("Docs", true) || appName.contains("Notion", true) ||
+                        appName.contains("LinkedIn", true) ->
+                        " (use clean, well-structured prose)"
+                    else -> ""
+                }
+            } else ""
             ctxLines += "Active app: $appName$toneHint"
         }
         val snippet = beforeCursor?.trim()?.takeLast(120).orEmpty()
@@ -403,31 +505,65 @@ object GroqClient {
         return sb.toString()
     }
 
-    /**
-     * Validates and strips formatting artifacts from LLM cleanup output.
-     * Returns null if the model hallucinated an answer, returned empty, or went off-rails.
-     */
-    fun sanitizeLlmOutput(raw: String, modelOutput: String): String? {
-        var text = modelOutput
-            .replace(THINK_TAG, "")
-            .replace(TRANSCRIPT_TAG, "")
-            .trim()
-        if (text.isEmpty()) return null
-
-        // Strip accidental wrapping quotes that weren't in the raw transcript.
-        if (text.length >= 2 &&
-            ((text.startsWith('"') && text.endsWith('"')) ||
-                (text.startsWith('“') && text.endsWith('”'))) &&
-            !raw.trim().startsWith('"')
-        ) {
-            text = text.substring(1, text.length - 1).trim()
+    fun buildVoiceEditSystemPrompt(
+        language: Language,
+        appName: String?,
+        memoryContext: String,
+    ): String {
+        val sb = StringBuilder()
+        sb.append(
+            "You are an invisible in-place text editor for Android.\n" +
+                "Apply the user's spoken <instruction> to <selected_text>.\n" +
+                "Output ONLY the final revised text that will directly replace the selection—never add commentary, " +
+                "explanations, preambles, or surrounding quotes.\n" +
+                "If the instruction is just replacement dictation rather than an edit command, output the cleaned dictation.\n"
+        )
+        if (language == Language.Hindi) {
+            sb.append("Keep Hindi/Hinglish unless the instruction explicitly asks to translate.\n")
         }
+        if (!appName.isNullOrBlank()) sb.append("Active app: $appName\n")
+        if (memoryContext.isNotBlank()) sb.append(memoryContext).append('\n')
+        return sb.toString().trim()
+    }
+
+    /** Validates and strips formatting artifacts from LLM cleanup output. */
+    fun sanitizeLlmOutput(raw: String, modelOutput: String): String? {
+        var text = stripArtifacts(modelOutput)
+        if (text.isEmpty()) return null
+        text = stripAccidentalQuotes(raw, text)
         if (text.isEmpty()) return null
 
-        // Reject runaway assistant replies (e.g., answering a dictated question instead of cleaning it).
         val rawLen = raw.trim().length
         if (text.length > rawLen * 2 + 80) return null
         if (ASSISTANT_REFUSAL.containsMatchIn(text) && !ASSISTANT_REFUSAL.containsMatchIn(raw)) return null
+        return text
+    }
+
+    /** Validates LLM output for in-place Voice-Edit (allows reasonable expansion like formatting/lists). */
+    fun sanitizeVoiceEditOutput(selectedText: String, modelOutput: String): String? {
+        var text = stripArtifacts(modelOutput)
+        if (text.isEmpty()) return null
+        text = stripAccidentalQuotes(selectedText, text)
+        if (text.isEmpty()) return null
+        if (ASSISTANT_REFUSAL.containsMatchIn(text)) return null
+        if (text.length > selectedText.length * 4 + 400) return null
+        return text
+    }
+
+    private fun stripArtifacts(s: String): String = s
+        .replace(THINK_TAG, "")
+        .replace(WRAPPER_TAG, "")
+        .trim()
+
+    private fun stripAccidentalQuotes(reference: String, text: String): String {
+        if (text.length >= 2 &&
+            ((text.startsWith('"') && text.endsWith('"')) ||
+                (text.startsWith('“') && text.endsWith('”'))) &&
+            !reference.trim().startsWith('"') &&
+            !reference.trim().startsWith('“')
+        ) {
+            return text.substring(1, text.length - 1).trim()
+        }
         return text
     }
 
@@ -491,13 +627,17 @@ object GroqClient {
             JSONObject(body).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
-    private class HttpException(val code: Int, message: String) : Exception(message)
+    private class HttpException(
+        val code: Int,
+        message: String,
+        val retryAfterSec: Long? = null,
+    ) : Exception(message)
 
     private val WHITESPACE = Regex("\\s+")
     private val THINK_TAG = Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE)
-    private val TRANSCRIPT_TAG = Regex("</?transcript>", RegexOption.IGNORE_CASE)
+    private val WRAPPER_TAG = Regex("</?(?:transcript|selected_text|instruction)>", RegexOption.IGNORE_CASE)
     private val ASSISTANT_REFUSAL = Regex(
-        "^(?:Sure,|Here(?:'s| is) the cleaned|I(?:'m| am) sorry, I can't|As an AI)",
+        "^(?:Sure,|Here(?:'s| is) the (?:cleaned|revised|updated)|I(?:'m| am) sorry, I can't|As an AI)",
         RegexOption.IGNORE_CASE,
     )
     private val QUIET_HALLUCINATIONS = setOf(

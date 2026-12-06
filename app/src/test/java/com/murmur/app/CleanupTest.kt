@@ -93,6 +93,7 @@ class CleanupTest {
         tidy("Um, i paid twenty five dollars.", "I paid $25.")
         tidy("So, uh, meet at three thirty pm.", "So meet at 3:30 PM.")
         tidy("Uh, one thing.", "One thing.")
+        tidy("Um, iPhone works.  And i’m happy.", "iPhone works. And I’m happy.")
     }
 
     @Test fun tidyIsIdempotent() {

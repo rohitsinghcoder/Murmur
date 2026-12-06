@@ -36,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
@@ -116,6 +117,7 @@ fun metaLine(time: java.text.DateFormat, d: Dictation): String = listOfNotNull(
     time.format(Date(d.at)),
     d.app,
     if (d.audioMs > 0) String.format(Locale.US, "%.0f s", d.audioMs / 1000f) else null,
+    d.source,
 ).joinToString(" · ")
 
 @Composable
@@ -125,6 +127,7 @@ fun HistoryScreen(
     timeFormat: java.text.DateFormat,
     onBack: () -> Unit,
     onCopy: (Dictation) -> Unit,
+    onEdit: (Dictation, String) -> Unit,
     onDelete: (Dictation) -> Unit,
     onClearAll: () -> Unit,
 ) {
@@ -253,6 +256,7 @@ fun HistoryScreen(
                         modifier = Modifier.animateItem(),
                         timeFormat = timeFormat,
                         onCopy = { onCopy(d) },
+                        onEdit = { edited -> onEdit(d, edited) },
                         onDelete = { onDelete(d) },
                     )
                 }
@@ -336,11 +340,13 @@ fun DictationRow(
     modifier: Modifier,
     timeFormat: java.text.DateFormat,
     onCopy: () -> Unit,
+    onEdit: ((String) -> Unit)? = null,
     onDelete: (() -> Unit)?,
 ) {
     val ctx = LocalContext.current
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
     val meta = remember(d, timeFormat) { metaLine(timeFormat, d) }
     Box(modifier) {
         Surface(
@@ -356,6 +362,7 @@ fun DictationRow(
                 },
             ).semantics {
                 customActions = listOfNotNull(
+                    onEdit?.let { CustomAccessibilityAction("Fix and learn") { editing = true; true } },
                     CustomAccessibilityAction("Share") { shareText(ctx, d.text); true },
                     onDelete?.let { delete -> CustomAccessibilityAction("Delete") { delete(); true } },
                 )
@@ -369,11 +376,27 @@ fun DictationRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    meta,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        meta,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (onEdit != null) {
+                        IconButton(
+                            onClick = { editing = true },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                Icons.Rounded.Edit,
+                                contentDescription = "Fix and learn",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
         DropdownMenu(
@@ -382,6 +405,13 @@ fun DictationRow(
             shape = RoundedCornerShape(20.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         ) {
+            if (onEdit != null) {
+                DropdownMenuItem(
+                    text = { Text("Fix & learn") },
+                    leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
+                    onClick = { menu = false; editing = true },
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Share") },
                 leadingIcon = { Icon(Icons.Rounded.Share, contentDescription = null) },
@@ -396,4 +426,60 @@ fun DictationRow(
             }
         }
     }
+    if (editing && onEdit != null) {
+        EditAndLearnDialog(
+            initial = d.text,
+            onSave = { updated ->
+                editing = false
+                onEdit(updated)
+            },
+            onDismiss = { editing = false },
+        )
+    }
+}
+
+@Composable
+private fun EditAndLearnDialog(
+    initial: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var edited by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Fix & teach Murmur") },
+        text = {
+            Column {
+                Text(
+                    "Correct any misheard words — Murmur will remember them for future dictations.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(12.dp))
+                val style = MaterialTheme.typography.bodyLarge
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    BasicTextField(
+                        value = edited,
+                        onValueChange = { edited = it },
+                        textStyle = style.copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(edited) },
+                enabled = edited.isNotBlank() && edited.trim() != initial.trim(),
+            ) { Text("Save & learn") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+        shape = RoundedCornerShape(28.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    )
 }

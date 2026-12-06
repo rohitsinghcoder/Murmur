@@ -38,18 +38,19 @@ phone (OnePlus 15, Termux).
 - `scripts/benchmark.sh [runs] [wav]` (debug builds) compares both backends via logcat.
 
 ## Layout (`app/src/main/java/com/murmur/app/`)
-- `Engine.kt` — loads the model once; `Transcriber` streams audio and returns running text.
-- `DictationService.kt` — microphone foreground service: records, transcribes, saves to history.
-- `BubbleService.kt` — accessibility service: shows the bubble above the keyboard, finds the
-  focused field across windows and inserts text (SET_TEXT, falling back to paste).
-- `Bubble.kt` — bubble/pill UI. The overlay window has fixed sizes; only Compose animates.
-- `MainActivity.kt`, `HistoryScreen.kt` — setup checklist, try-it box, speed test, history.
-- `Cleanup.kt`, `Numbers.kt` — filler-word removal and spoken numbers to digits, applied to
-  the live and final transcript (English only; skipped for other NPU languages).
+- `GroqClient.kt` — Groq Cloud STT (`whisper-large-v3` ↔ `whisper-large-v3-turbo` failover) + Smart AI cleanup (`qwen/qwen3.8-27b` `reasoning_effort=none` ↔ `openai/gpt-oss-20b` failover), TLS warm-up, hallucination & assistant-reply guards.
+- `AudioEncoder.kt` — RMS silence trimming, quiet-speech normalization, WAV (<=8 s) & hardware AAC M4A (>8 s) upload packing.
+- `PersonalMemory.kt` — personal vocabulary & `wrong → right` correction rules (`files/memory.json`), Whisper prompt biasing, LLM memory context, deterministic replacement, and word-diff edit learning.
+- `Engine.kt` — loads the offline Nemotron model once; `Transcriber` streams audio and returns running text.
+- `DictationService.kt` — microphone foreground service: instant Ready in Hybrid Cloud mode, progressive chunking for long dictations, automatic offline fallback on the recorded buffer, saves to history.
+- `BubbleService.kt` — accessibility service: two fixed-size non-resizing overlay windows (`dotRoot` 60dp + `pillRoot` 280dp, eliminating SurfaceFlinger resize glitches), universal text insertion, cursor context extraction, passive post-dictation edit auto-learning.
+- `Bubble.kt` — `BubbleDot`, `BubblePill` (single normalized `Animatable` progress from exact `dotOffsetPx`), `Waveform`, `CloseTarget`.
+- `MainActivity.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` — Engine & AI settings, Groq key setup/test, personal dictionary, fix-and-learn history, try-it box, speed test.
+- `Cleanup.kt`, `Numbers.kt` — deterministic filler/stutter removal and spoken numbers to digits.
 - `Insertion.kt` — fits the transcript to the text around the cursor (spacing, capitals, period).
-- Unit tests (`Cleanup`, `Numbers`, `Insertion`) are plain JVM; `./gradlew testDebugUnitTest`.
-- `History.kt` — dictation history as JSON lines in app-private storage.
-- `State.kt`, `Theme.kt` — shared dictation state, theme and bubble-position prefs.
+- Unit tests (`Cleanup`, `Numbers`, `Insertion`, `AudioEncoder`, `PersonalMemory`, `GroqClient`) are plain JVM; `./gradlew testDebugUnitTest`.
+- `History.kt` — dictation history as JSON lines in app-private storage (fsynced atomic rewrites).
+- `State.kt`, `Theme.kt` — shared dictation state, theme and preferences (`EngineMode`, `CleanupStyle`, `CloudModel`, Groq API key via Settings or gitignored `local.properties` `murmur.groqApiKey`).
 
 ## Device quirks (OnePlus)
 - adb `pm grant` and `screenrecord` are blocked; `run-as` works for debug builds.

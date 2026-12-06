@@ -17,6 +17,8 @@ data class Dictation(
     val audioMs: Long,
     /** Name of the app the text went into, or null for Murmur's own test box. */
     val app: String?,
+    /** Short engine tag (e.g. "Cloud", "Offline"), or null for legacy entries. */
+    val source: String? = null,
 ) {
     /** Worked out on first use; history totals read it for every entry. */
     val words by lazy(LazyThreadSafetyMode.NONE) { text.split(WHITESPACE).count { it.isNotBlank() } }
@@ -73,6 +75,7 @@ object History {
                     at = o.getLong("at"),
                     audioMs = o.optLong("audioMs"),
                     app = o.optString("app").ifBlank { null },
+                    source = o.optString("source").ifBlank { null },
                 )
             }.getOrNull()
         }
@@ -84,12 +87,12 @@ object History {
     }
 
     @Synchronized
-    fun add(ctx: Context, text: String, audioMs: Long, appPackage: String?) {
+    fun add(ctx: Context, text: String, audioMs: Long, appPackage: String?, source: String? = null) {
         load(ctx)
         val now = System.currentTimeMillis()
         // Ids must be unique ([delete] goes by id), even for two entries in the same millisecond.
         val id = maxOf(now, (_items.value.firstOrNull()?.id ?: 0) + 1)
-        val entry = Dictation(id, text, now, audioMs, appPackage?.let { appLabel(ctx, it) })
+        val entry = Dictation(id, text, now, audioMs, appPackage?.let { appLabel(ctx, it) }, source)
         _items.update { listOf(entry) + it }
         if (_items.value.size > MAX_ITEMS * 11 / 10) {
             _items.update { it.take(MAX_ITEMS) }
@@ -98,6 +101,16 @@ object History {
             val line = toJson(entry) + "\n"
             write { file(ctx).appendText(line) }
         }
+    }
+
+    /** Updates an entry's text after the user fixes a misheard word in History. */
+    @Synchronized
+    fun updateText(ctx: Context, id: Long, newText: String) {
+        load(ctx)
+        val cleaned = newText.trim()
+        if (cleaned.isEmpty()) return
+        _items.update { list -> list.map { if (it.id == id) it.copy(text = cleaned) else it } }
+        rewrite(ctx)
     }
 
     @Synchronized
@@ -150,7 +163,10 @@ object History {
         .put("at", d.at)
         .put("audioMs", d.audioMs)
         .put("app", d.app ?: "")
+        .apply { if (!d.source.isNullOrBlank()) put("source", d.source) }
         .toString()
+
+    fun resolveAppLabel(ctx: Context, pkg: String?): String? = pkg?.let { appLabel(ctx, it) }
 
     private fun appLabel(ctx: Context, pkg: String): String? {
         if (pkg == ctx.packageName) return null

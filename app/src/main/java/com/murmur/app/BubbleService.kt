@@ -1,6 +1,7 @@
 package com.murmur.app
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -16,11 +17,12 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
-import android.animation.ValueAnimator
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -42,21 +44,19 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Shows the dictation bubble above the keyboard in any app and types the transcript into
- * the focused text field. Android offers no other way for an app to find and fill text
- * fields in other apps; this is the same approach Wispr Flow uses.
+ * Floating voice bubble + universal text insertion + passive auto-learning from edits.
  *
- * Kept deliberately light: most events are dropped without touching the node tree, the
- * window list is read at most once per burst of window changes, and password fields are
- * never offered dictation or typed into.
+ * Uses TWO fixed-size overlay windows (`dotRoot` 60dp x 60dp, `pillRoot` 280dp x 60dp) that
+ * NEVER change width or height after creation. Handing off between them on Choreographer frames
+ * at exact matching screen pixels eliminates Android SurfaceFlinger's window-resize glitch
+ * completely (no left-right jump on cancel or accept).
  */
 class BubbleService : AccessibilityService() {
 
@@ -65,73 +65,162 @@ class BubbleService : AccessibilityService() {
     private val owner = OverlayOwner()
     private lateinit var wm: WindowManager
 
-    private var root: TouchFrame? = null
-    private var params: WindowManager.LayoutParams? = null
+    // Window 1: collapsed 60dp dot (middle z-order, never resized).
+    private var dotRoot: TouchFrame? = null
+    private var dotLp: WindowManager.LayoutParams? = null
 
-    /** Where the keyboard's keys started last time; used to show the bubble before it opens. */
+    // Window 2: expanded 280dp pill (top z-order, never resized).
+    private var pillRoot: TouchFrame? = null
+    private var pillLp: WindowManager.LayoutParams? = null
+
     private var lastImeTop: Int? = null
     private val imeTopByApp = HashMap<String?, Int>()
 
     private val visible = mutableStateOf(false)
-
-    /** Grow the pill to the right: the bubble sits on the left half of the screen. */
+    private val pillActive = mutableStateOf(false)
+    private val pillSessionGen = mutableIntStateOf(0)
     private val growRight = mutableStateOf(false)
-    private var expanded = false
+    private val dotOffsetPx = mutableIntStateOf(0)
 
-    /** Collapsed bubble window's distance from the right screen edge, in px. */
+    private var handoffGen = 0
+    private var pillWindowShown = false
+
+    /** Collapsed bubble's distance from the right screen edge, in px (compatible with Prefs). */
     private var baseX = 0
 
     /** The text field dictation will go into, captured when listening starts. */
     private var target: AccessibilityNodeInfo? = null
     private var lastFocused: AccessibilityNodeInfo? = null
 
-    /** Bumped after a successful insert so the bubble can flash a check mark. */
     private val insertedTick = mutableIntStateOf(0)
-
-    /** Bumped when a dictation ends with an error, so the bubble can flash a warning. */
     private val errorTick = mutableIntStateOf(0)
-
-    /** Set in [onDestroy]: a dictation finishing afterwards must not type or toast. */
     private var destroyed = false
-
-    /** Screen size the keyboard positions were measured for. */
     private var configKey: Triple<Int, Int, Int>? = null
+
+    // ---- Passive auto-learning from post-dictation user edits ----
+    private data class RecentInsert(
+        val pkg: String?,
+        val before: String,
+        val inserted: String,
+        val after: String,
+        val atMs: Long,
+    )
+    private var recentInsert: RecentInsert? = null
+    private var pendingObservedText: String? = null
+    private val learnDebounce = Runnable { processObservedEdit() }
 
     private val density get() = resources.displayMetrics.density
     private fun dp(v: Int) = (v * density).roundToInt()
+    private fun dotWinW() = dp(BUBBLE_HEIGHT_DP + 2 * BUBBLE_MARGIN_DP)
+    private fun pillWinW() = dp(PILL_WIDTH_DP + 2 * BUBBLE_MARGIN_DP)
+    private fun winH() = dp(BUBBLE_HEIGHT_DP + 2 * BUBBLE_MARGIN_DP)
 
     override fun onServiceConnected() {
         wm = getSystemService(WindowManager::class.java)
         baseX = Prefs.bubbleX(this) ?: dp(12)
         owner.start()
         configKey = configKey(resources.configuration)
-        // Keep the bubble up while dictation finishes, even if the keyboard closes.
+
         scope.launch {
             var wasActive = false
-            // collectLatest: a dictation started again while the pill is closing must not
-            // have the window shrunk under it once the delay below runs out.
-            Murmur.state.map { it.phase.isActive }.distinctUntilChanged().collectLatest { active ->
-                // A long dictation must not lock the phone before its text is typed.
-                root?.keepScreenOn = active
+            Murmur.state.map { it.phase.isActive }.distinctUntilChanged().collect { active ->
+                pillRoot?.keepScreenOn = active
+                dotRoot?.keepScreenOn = active
                 if (active) {
                     if (!wasActive) haptic(HapticFeedbackConstants.CONTEXT_CLICK)
-                    setExpanded(true)
-                } else {
-                    if (wasActive) onDictationEnded()
+                    beginExpand()
+                } else if (wasActive) {
+                    onDictationEnded()
+                    beginCollapse()
                 }
-                // Before the delay: a new dictation cancels this block while it waits.
                 wasActive = active
-                if (!active) {
-                    // Let the pill finish shrinking before the window gets small again.
-                    delay(COLLAPSE_MS + 80)
-                    if (!Murmur.state.value.phase.isActive) setExpanded(false)
-                }
-                refresh()
             }
         }
     }
 
-    /** Says why a dictation typed nothing: the pill closes either way. */
+    private fun beginExpand() {
+        val pRoot = pillRoot ?: return
+        val pLp = pillLp ?: return
+        val dLp = dotLp ?: return
+        main.removeCallbacks(collapseFailsafe)
+        settle?.cancel()
+
+        handoffGen++
+        val gen = handoffGen
+        syncPillGeometry(dLp.y)
+        pillSessionGen.intValue = gen
+        pillActive.value = true
+
+        // Disable touches on dot immediately; pill takes over once visible.
+        dLp.flags = dLp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        updateDotLayout(dLp)
+
+        pLp.flags = pLp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        updatePillLayout(pLp)
+        pRoot.visibility = View.VISIBLE
+        pillWindowShown = true
+    }
+
+    private fun onPillPainted(gen: Int) {
+        if (gen != handoffGen || !pillActive.value || !pillWindowShown) return
+        dotRoot?.visibility = View.INVISIBLE
+    }
+
+    private fun beginCollapse() {
+        pillActive.value = false
+        val gen = handoffGen
+        main.removeCallbacks(collapseFailsafe)
+        // Backup in case Compose is throttled (e.g., screen locks mid-collapse).
+        main.postDelayed(collapseFailsafe, 650)
+        if (!pillWindowShown) {
+            onPillCollapsed(gen)
+        }
+    }
+
+    private val collapseFailsafe = Runnable { onPillCollapsed(handoffGen) }
+
+    private fun onPillCollapsed(gen: Int) {
+        if (gen != handoffGen || Murmur.state.value.phase.isActive) return
+        main.removeCallbacks(collapseFailsafe)
+        val dRoot = dotRoot
+        val dLp = dotLp
+        val pRoot = pillRoot
+        val pLp = pillLp
+        if (dRoot == null || dLp == null || pRoot == null || pLp == null) return
+
+        // Keep dot at exact matching screen position before showing it underneath the pill.
+        val screenW = screenSize().x
+        dLp.x = dotScreenX(screenW)
+        dLp.y = pLp.y
+        if (visible.value) {
+            dLp.flags = dLp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+            updateDotLayout(dLp)
+            dRoot.visibility = View.VISIBLE
+            // Wait two animation frames so dotRoot is 100% composited beneath pillRoot before hiding pillRoot.
+            dRoot.postOnAnimation {
+                dRoot.postOnAnimation {
+                    if (gen != handoffGen || Murmur.state.value.phase.isActive) return@postOnAnimation
+                    hidePillWindow()
+                    refresh()
+                }
+            }
+        } else {
+            hidePillWindow()
+            dRoot.visibility = View.INVISIBLE
+            dLp.flags = dLp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            updateDotLayout(dLp)
+        }
+    }
+
+    private fun hidePillWindow() {
+        pillWindowShown = false
+        pillRoot?.visibility = View.INVISIBLE
+        pillLp?.let { lp ->
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            updatePillLayout(lp)
+        }
+    }
+
     private fun onDictationEnded() {
         val error = Murmur.state.value.error ?: return
         if (!visible.value) return
@@ -141,75 +230,110 @@ class BubbleService : AccessibilityService() {
     }
 
     private fun haptic(type: Int) {
-        root?.performHapticFeedback(type)
+        (if (pillWindowShown) pillRoot else dotRoot)?.performHapticFeedback(type)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
-        // Moving the overlay fires window changes; acting on them mid-drag snapped the
-        // bubble back to its old spot. Everything is re-checked when the drag ends.
         if (dragging) return
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_VIEW_CLICKED -> onFieldEvent(event)
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> onTextChangedEvent(event)
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
+                if (event.windowChanges and WINDOW_CHANGES == 0) return
+                main.removeCallbacks(refreshNow)
+                main.post(refreshNow)
+            }
             else -> {
-                // Most window changes are titles, layers or child windows of the app, none of
-                // which move or show the keyboard; each refresh is a call into the system.
-                val changes = event.windowChanges
-                if (changes != 0 && changes and WINDOW_CHANGES == 0) return
-                // Window changes come in bursts (keyboard animating in, pop-ups): handle once per burst.
                 main.removeCallbacks(refreshNow)
                 main.post(refreshNow)
             }
         }
     }
 
-    /**
-     * A tap or focus on a text field. Anything else is ignored here without fetching its
-     * node: clicks happen constantly in every app, and the keyboard opening or closing
-     * arrives separately as a window change.
-     */
     private fun onFieldEvent(event: AccessibilityEvent) {
-        // Clicks: only text fields matter; checking the class name costs nothing.
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED &&
             event.className?.contains("EditText") != true
         ) return
         val field = event.source?.takeIf { it.isEditable } ?: return
         if (event.isPassword || isPassword(field)) {
-            // Never offer dictation into a password field.
             lastFocused = null
+            recentInsert = null
             main.removeCallbacks(confirmKeyboard)
-            if (!Murmur.state.value.phase.isActive) hide()
+            if (!Murmur.state.value.phase.isActive && !pillWindowShown) hide()
             return
         }
         lastFocused = field
-        // Don't wait for the keyboard window: show at its last known position so
-        // the bubble arrives together with the keyboard.
         val pkg = event.packageName?.toString()
         if (!visible.value) (imeTopByApp[pkg] ?: lastImeTop)?.let { show(it) }
         main.removeCallbacks(confirmKeyboard)
         main.postDelayed(confirmKeyboard, 800)
     }
 
-    private val refreshNow = Runnable { refresh() }
+    /**
+     * Passively detects quick manual fixes right after dictation (within 20 s in the same
+     * non-password field) so Murmur learns names, technical terms, and repeated mishearings
+     * automatically. Drops all unrelated text events in O(1) without touching nodes.
+     */
+    private fun onTextChangedEvent(event: AccessibilityEvent) {
+        val recent = recentInsert ?: return
+        if (event.isPassword || !Prefs.autoLearn(this)) return
+        val age = SystemClock.elapsedRealtime() - recent.atMs
+        if (age > AUTO_LEARN_WINDOW_MS) {
+            recentInsert = null
+            return
+        }
+        if (age < 400L) return // Ignore the event fired by Murmur's own SET_TEXT / PASTE.
+        val pkg = event.packageName?.toString()
+        if (recent.pkg != null && pkg != null && recent.pkg != pkg) return
+        val fullText = event.text?.joinToString("")?.takeIf { it.isNotEmpty() } ?: return
+        if (fullText.length > recent.before.length + recent.inserted.length + recent.after.length + 120) return
+        pendingObservedText = fullText
+        main.removeCallbacks(learnDebounce)
+        main.postDelayed(learnDebounce, 1_800)
+    }
 
-    /** Hides a bubble shown early on a field tap if no keyboard actually appeared. */
+    private fun processObservedEdit() {
+        val recent = recentInsert ?: return
+        val observed = pendingObservedText ?: return
+        pendingObservedText = null
+        if (!Prefs.autoLearn(this)) return
+
+        // Extract the edited portion corresponding to what Murmur inserted.
+        val start = if (recent.before.isEmpty() || observed.startsWith(recent.before)) recent.before.length else return
+        val end = if (recent.after.isEmpty()) {
+            observed.length
+        } else if (observed.endsWith(recent.after) && observed.length - recent.after.length >= start) {
+            observed.length - recent.after.length
+        } else {
+            return
+        }
+        val editedSpan = observed.substring(start, end).trim()
+        val origSpan = recent.inserted.trim()
+        if (editedSpan.isEmpty() || editedSpan == origSpan) return
+
+        // Learn once per insertion window so incremental edits don't double-count.
+        recentInsert = null
+        PersonalMemory.learnFromEdit(applicationContext, origSpan, editedSpan, autoLearned = true)
+    }
+
+    private val refreshNow = Runnable { refresh() }
     private val confirmKeyboard = Runnable { refresh() }
 
     override fun onInterrupt() {}
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Theme or font changes also land here; only a new screen size moves the keyboard.
         val key = configKey(newConfig)
         if (key == configKey) return
         configKey = key
-        // Keyboard positions from the old orientation would put the bubble in the wrong place.
         lastImeTop = null
         imeTopByApp.clear()
-        val lp = params ?: return
-        if (!expanded) growRight.value = baseX + windowWidth(false) / 2 > screenSize().x / 2
-        placeX(lp)
-        lp.y = lp.y.coerceIn(0, maxOf(0, screenSize().y - lp.height))
-        updateLayout(lp)
+        val dLp = dotLp ?: return
+        val screen = screenSize()
+        dLp.x = dotScreenX(screen.x)
+        dLp.y = dLp.y.coerceIn(0, maxOf(0, screen.y - winH()))
+        updateDotLayout(dLp)
+        syncPillGeometry(dLp.y)
     }
 
     private fun configKey(c: Configuration) = Triple(c.orientation, c.screenWidthDp, c.screenHeightDp)
@@ -218,13 +342,17 @@ class BubbleService : AccessibilityService() {
         destroyed = true
         main.removeCallbacksAndMessages(null)
         settle?.cancel()
-        root?.let { runCatching { wm.removeViewImmediate(it) } }
+        pillRoot?.let { runCatching { wm.removeViewImmediate(it) } }
+        dotRoot?.let { runCatching { wm.removeViewImmediate(it) } }
         closeRoot?.let { runCatching { wm.removeViewImmediate(it) } }
-        root = null
+        pillRoot = null
+        dotRoot = null
         closeRoot = null
-        params = null
+        pillLp = null
+        dotLp = null
         target = null
         lastFocused = null
+        recentInsert = null
         owner.stop()
         scope.cancel()
         super.onDestroy()
@@ -237,32 +365,22 @@ class BubbleService : AccessibilityService() {
         } catch (_: Exception) {
             null
         }
-        val busy = Murmur.state.value.phase.isActive
+        val busy = Murmur.state.value.phase.isActive || pillWindowShown
         if (ime == null) {
             if (!busy) hide()
             return
         }
-        // Remember the field now, while the app (not the bubble) is the active window. Only
-        // needed when the keyboard first appears; later field changes arrive as focus events.
-        // Also drops a field left behind in another app, so dictation can't land there.
         if (!busy && (!visible.value || lastFocused == null)) lastFocused = focusedEditable()
         val top = keyboardTop(ime)
         lastImeTop = top
-        // Keyboards differ per app (toolbars, suggestion strips); remember each one.
         lastFocused?.packageName?.toString()?.let { imeTopByApp[it] = top }
-        if (!busy && lastFocused?.let { isPassword(it) } == true) hide() else show(top)
+        if (!busy && lastFocused?.let(::isPassword) == true) hide() else show(top)
     }
 
-    /**
-     * Top of the visible keys. The keyboard's window often covers far more of the screen
-     * (Gboard reserves room for pop-ups), so use its touchable region where available.
-     */
     private fun keyboardTop(ime: AccessibilityWindowInfo): Int {
         if (Build.VERSION.SDK_INT >= 33) {
             val region = Region()
             ime.getRegionInScreen(region)
-            // Only full-width parts count: key-press pop-ups are narrow and come and go
-            // while typing, and following them made the bubble shake.
             val minWidth = screenSize().x * 0.9f
             var top = Int.MAX_VALUE
             val rect = Rect()
@@ -278,148 +396,209 @@ class BubbleService : AccessibilityService() {
     }
 
     private val reanchor = Runnable {
-        val lp = params ?: return@Runnable
         val y = pendingY ?: return@Runnable
-        if (dragging) return@Runnable
-        lp.y = y
-        updateLayout(lp)
+        if (dragging || pillWindowShown) return@Runnable
+        moveVertical(y)
     }
     private var pendingY: Int? = null
 
     private fun show(imeTop: Int) {
         if (!visible.value && Prefs.bubbleClosed(this)) return
-        val lp = params ?: createView(imeTop)
+        if (dotLp == null && !createViews(imeTop)) return
+        val dLp = dotLp ?: return
+        val dRoot = dotRoot ?: return
+
         if (!visible.value) {
             main.removeCallbacks(reanchor)
-            lp.y = anchorY(imeTop)
-            placeX(lp)
-            lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-            updateLayout(lp)
+            val y = anchorY(imeTop)
+            val screenW = screenSize().x
+            dLp.x = dotScreenX(screenW)
+            dLp.y = y
+            if (!pillWindowShown) {
+                dLp.flags = dLp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                dRoot.visibility = View.VISIBLE
+            }
+            updateDotLayout(dLp)
+            syncPillGeometry(y)
             visible.value = true
             return
         }
+        // Never fight the settle animation or a collapsing pill.
+        if (settle?.isRunning == true || pillWindowShown) return
         val y = anchorY(imeTop)
         main.removeCallbacks(reanchor)
-        if (y < lp.y - dp(6)) {
-            // The keyboard grew (emoji panel, toolbar): move now, before it covers the bubble.
-            lp.y = y
-            updateLayout(lp)
-        } else if (kotlin.math.abs(y - lp.y) > dp(6)) {
-            // Moving down waits until the keyboard has settled; tiny changes are ignored.
+        if (y < dLp.y - dp(6)) {
+            moveVertical(y)
+        } else if (abs(y - dLp.y) > dp(6)) {
             pendingY = y
             main.postDelayed(reanchor, 250)
         }
     }
 
-    /**
-     * The overlay is created once and then only shown or hidden: building a Compose view
-     * from scratch each time the keyboard opened is what made the bubble appear late.
-     */
-    private fun createView(imeTop: Int): WindowManager.LayoutParams {
-        expanded = Murmur.state.value.phase.isActive
-        growRight.value = baseX + windowWidth(false) / 2 > screenSize().x / 2
-        val lp = WindowManager.LayoutParams(
-            windowWidth(expanded),
-            dp(BUBBLE_HEIGHT_DP + 2 * BUBBLE_MARGIN_DP),
+    private fun moveVertical(y: Int) {
+        val dLp = dotLp ?: return
+        if (dLp.y != y) {
+            dLp.y = y
+            updateDotLayout(dLp)
+        }
+        pillLp?.let { pLp ->
+            if (pLp.y != y) {
+                pLp.y = y
+                updatePillLayout(pLp)
+            }
+        }
+    }
+
+    private fun createViews(imeTop: Int): Boolean {
+        val screen = screenSize()
+        val y = anchorY(imeTop)
+        val dotX = dotScreenX(screen.x)
+
+        createCloseTarget()
+
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+
+        // 1. Collapsed dot window (fixed 60dp x 60dp, Gravity.TOP|START).
+        val dLp = WindowManager.LayoutParams(
+            dotWinW(),
+            winH(),
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            // Never take focus, so the keyboard and text field stay active underneath.
-            // LAYOUT_IN_SCREEN: measure y from the top of the screen, like the keyboard bounds.
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            baseFlags,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            y = anchorY(imeTop)
+            gravity = Gravity.TOP or Gravity.START
+            x = dotX
+            this.y = y
         }
-        placeX(lp)
-        val compose = ComposeView(this).apply {
+        val dCompose = ComposeView(this).apply {
             setContent {
-                Bubble(
+                BubbleDot(
                     visible = visible.value,
-                    growRight = growRight.value,
                     insertedTick = insertedTick.intValue,
                     errorTick = errorTick.intValue,
                     onTap = ::onTap,
-                    onCancel = { DictationService.instance?.cancel() },
-                    onDragStart = ::dragStart,
+                    onDragStart = { dragStart(fromPill = false) },
                     onDrag = ::drag,
                     onDragEnd = ::dragEnd,
-                    onClose = { params?.let { closeBubble(it, restore = false) } },
                     onSwitchSide = ::switchSide,
+                    onClose = { dotLp?.let { closeBubble(it, restore = false) } },
                 )
             }
         }
-        val frame = TouchFrame(this).apply {
+        val dFrame = TouchFrame(this).apply {
             setViewTreeLifecycleOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
-            addView(compose)
+            addView(dCompose)
         }
-        createCloseTarget()
-        wm.addView(frame, lp)
-        root = frame
-        params = lp
-        return lp
+
+        // 2. Expanded pill window (fixed 280dp x 60dp, added AFTER dot so it always z-orders on top).
+        val pLp = WindowManager.LayoutParams(
+            pillWinW(),
+            winH(),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            baseFlags,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = computePillX(dotX, screen.x)
+            this.y = y
+        }
+        val pCompose = ComposeView(this).apply {
+            setContent {
+                BubblePill(
+                    active = pillActive.value,
+                    sessionGen = pillSessionGen.intValue,
+                    growRight = growRight.value,
+                    dotOffsetPx = dotOffsetPx.intValue,
+                    insertedTick = insertedTick.intValue,
+                    errorTick = errorTick.intValue,
+                    onStop = ::onTap,
+                    onCancel = { DictationService.instance?.cancel() },
+                    onDragStart = { dragStart(fromPill = true) },
+                    onDrag = ::drag,
+                    onDragEnd = ::dragEnd,
+                    onPillPainted = ::onPillPainted,
+                    onCollapsed = ::onPillCollapsed,
+                )
+            }
+        }
+        val pFrame = TouchFrame(this).apply {
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
+            visibility = View.INVISIBLE
+            addView(pCompose)
+        }
+
+        val addedDot = runCatching { wm.addView(dFrame, dLp) }.isSuccess
+        if (!addedDot) return false
+        val addedPill = runCatching { wm.addView(pFrame, pLp) }.isSuccess
+        if (!addedPill) {
+            runCatching { wm.removeViewImmediate(dFrame) }
+            return false
+        }
+        dotRoot = dFrame
+        dotLp = dLp
+        pillRoot = pFrame
+        pillLp = pLp
+        syncPillGeometry(y)
+        return true
     }
 
-    private fun updateLayout(lp: WindowManager.LayoutParams) {
-        root?.let { runCatching { wm.updateViewLayout(it, lp) } }
+    private fun updateDotLayout(lp: WindowManager.LayoutParams) {
+        dotRoot?.let { runCatching { wm.updateViewLayout(it, lp) } }
+    }
+
+    private fun updatePillLayout(lp: WindowManager.LayoutParams) {
+        pillRoot?.let { runCatching { wm.updateViewLayout(it, lp) } }
     }
 
     private fun screenSize(): android.graphics.Point {
         val bounds = if (Build.VERSION.SDK_INT >= 30) {
             runCatching { wm.currentWindowMetrics.bounds }.getOrNull()
-        } else {
-            null
-        }
+        } else null
         if (bounds != null) return android.graphics.Point(bounds.width(), bounds.height())
         val m = resources.displayMetrics
         return android.graphics.Point(m.widthPixels, m.heightPixels)
     }
 
-    /** Fixed window sizes: the pill animates inside the window, so it never relayouts per frame. */
-    private fun windowWidth(expanded: Boolean) =
-        dp((if (expanded) PILL_WIDTH_DP else BUBBLE_HEIGHT_DP) + 2 * BUBBLE_MARGIN_DP)
-
-    /**
-     * Horizontal position. The bubble stays where the user put it; the wider pill grows away
-     * from the nearer screen edge and is kept fully on screen.
-     */
-    private fun placeX(lp: WindowManager.LayoutParams) {
-        val screenW = screenSize().x
-        val small = windowWidth(false)
+    /** Left-edge screen x of the 60dp dot window derived from saved right-edge [baseX]. */
+    private fun dotScreenX(screenW: Int): Int {
+        val small = dotWinW()
         baseX = baseX.coerceIn(0, maxOf(0, screenW - small))
-        lp.x = if (!expanded) {
-            baseX
-        } else {
-            // Gravity END: x is the distance from the right edge. Growing right keeps the
-            // window's left edge where the bubble's was.
-            val x = if (growRight.value) baseX - (lp.width - small) else baseX
-            x.coerceIn(0, maxOf(0, screenW - lp.width))
-        }
+        return (screenW - small - baseX).coerceIn(0, maxOf(0, screenW - small))
     }
 
-    private fun setExpanded(expanded: Boolean) {
-        val lp = params ?: return
-        if (this.expanded == expanded && lp.width == windowWidth(expanded)) return
-        this.expanded = expanded
-        if (expanded) growRight.value = baseX + windowWidth(false) / 2 > screenSize().x / 2
-        lp.width = windowWidth(expanded)
-        placeX(lp)
-        updateLayout(lp)
+    /** Left-edge screen x of the 280dp pill window, always fully on screen. */
+    private fun computePillX(dotX: Int, screenW: Int): Int {
+        val small = dotWinW()
+        val wide = pillWinW()
+        val right = dotX + small / 2 < screenW / 2
+        growRight.value = right
+        val raw = if (right) dotX else dotX + small - wide
+        val px = raw.coerceIn(0, maxOf(0, screenW - wide))
+        dotOffsetPx.intValue = (dotX - px).coerceIn(0, maxOf(0, wide - small))
+        return px
+    }
+
+    private fun syncPillGeometry(y: Int) {
+        val pLp = pillLp ?: return
+        val screenW = screenSize().x
+        val dotX = dotScreenX(screenW)
+        val px = computePillX(dotX, screenW)
+        if (pLp.x != px || pLp.y != y) {
+            pLp.x = px
+            pLp.y = y
+            updatePillLayout(pLp)
+        }
     }
 
     private fun aboveKeys(imeTop: Int) = imeTop - dp(BUBBLE_HEIGHT_DP + 2 * BUBBLE_MARGIN_DP + 6)
 
-    /**
-     * Where the bubble goes: the spot the user dragged it to (a fixed place on screen, so it
-     * never jumps with keyboard height), else just above the keys. Either way it is kept
-     * clear of the keyboard.
-     */
     private fun anchorY(imeTop: Int): Int {
         val aboveKeys = aboveKeys(imeTop)
-        // Older versions saved the position relative to the keyboard; convert it once.
         Prefs.bubbleLift(this)?.let { lift -> Prefs.setBubbleY(this, imeTop - lift) }
         val saved = Prefs.bubbleY(this) ?: return aboveKeys.coerceAtLeast(0)
         return minOf(saved, aboveKeys).coerceAtLeast(0)
@@ -429,32 +608,33 @@ class BubbleService : AccessibilityService() {
         main.removeCallbacks(reanchor)
         if (!visible.value) return
         visible.value = false
-        // Stay attached (invisible) for an instant next show, but let touches through.
-        val lp = params ?: return
-        lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        updateLayout(lp)
+        dotLp?.let { lp ->
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            updateDotLayout(lp)
+        }
+        hidePillWindow()
     }
 
-    // Dragging follows the finger's screen position. Compose's deltas are relative to the
-    // window, which is itself moving, so using them made the bubble lag and stutter.
+    // ---- Dragging & close target ----
     private var dragging = false
+    private var dragFromPill = false
     private var dragFromX = 0f
     private var dragFromY = 0f
     private var dragBaseX = 0
     private var dragBaseY = 0
     private var settle: ValueAnimator? = null
 
-    /** Drop zone at the bottom of the screen; dropping the bubble there closes it. */
     private var closeRoot: ComposeView? = null
     private val closeShown = mutableStateOf(false)
     private val closeArmed = mutableStateOf(false)
 
-    private fun dragStart() {
-        val frame = root ?: return
-        val lp = params ?: return
+    private fun dragStart(fromPill: Boolean) {
+        val frame = (if (fromPill) pillRoot else dotRoot) ?: return
+        val lp = (if (fromPill) pillLp else dotLp) ?: return
         main.removeCallbacks(reanchor)
         settle?.cancel()
         dragging = true
+        dragFromPill = fromPill
         dragFromX = frame.rawX
         dragFromY = frame.rawY
         dragBaseX = baseX
@@ -464,40 +644,40 @@ class BubbleService : AccessibilityService() {
     }
 
     private fun drag() {
-        val frame = root ?: return
-        val lp = params ?: return
+        val frame = (if (dragFromPill) pillRoot else dotRoot) ?: return
+        val lp = (if (dragFromPill) pillLp else dotLp) ?: return
         if (!dragging) return
         val screen = screenSize()
-        // Free movement anywhere on screen while dragging (it settles above the keys on
-        // release); clamping to the keyboard here is what made it stick and jump.
-        baseX = dragBaseX - (frame.rawX - dragFromX).roundToInt() // gravity END: x grows to the left
-        lp.y = (dragBaseY + (frame.rawY - dragFromY).roundToInt()).coerceIn(0, maxOf(0, screen.y - lp.height))
-        placeX(lp)
+        baseX = (dragBaseX - (frame.rawX - dragFromX).roundToInt()).coerceIn(0, maxOf(0, screen.x - dotWinW()))
+        val newY = (dragBaseY + (frame.rawY - dragFromY).roundToInt()).coerceIn(0, maxOf(0, screen.y - winH()))
 
         val (cx, cy) = closeCenter()
         val armed = kotlin.math.hypot(frame.rawX - cx, frame.rawY - cy) < dp(72)
         if (armed != closeArmed.value) {
             closeArmed.value = armed
-            frame.performHapticFeedback(
-                when {
-                    Build.VERSION.SDK_INT < 34 -> if (armed) HapticFeedbackConstants.VIRTUAL_KEY else HapticFeedbackConstants.CLOCK_TICK
-                    armed -> HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
-                    else -> HapticFeedbackConstants.GESTURE_THRESHOLD_DEACTIVATE
-                }
+            if (armed) frame.performHapticFeedback(
+                if (Build.VERSION.SDK_INT >= 34) HapticFeedbackConstants.GESTURE_THRESHOLD_ACTIVATE
+                else HapticFeedbackConstants.VIRTUAL_KEY
             )
         }
         if (armed) {
-            // Snap onto the target so it's clear letting go will close it.
-            lp.x = (screen.x - cx - lp.width / 2f).roundToInt()
+            lp.x = (cx - lp.width / 2f).roundToInt()
             lp.y = (cy - lp.height / 2f).roundToInt()
+        } else if (dragFromPill) {
+            val dotX = dotScreenX(screen.x)
+            lp.x = computePillX(dotX, screen.x)
+            lp.y = newY
+        } else {
+            lp.x = dotScreenX(screen.x)
+            lp.y = newY
         }
-        updateLayout(lp)
+        if (dragFromPill) updatePillLayout(lp) else updateDotLayout(lp)
     }
 
     private fun dragEnd() {
         if (!dragging) return
         dragging = false
-        val lp = params ?: return
+        val lp = (if (dragFromPill) pillLp else dotLp) ?: return
         val close = closeArmed.value
         closeArmed.value = false
         closeShown.value = false
@@ -505,94 +685,82 @@ class BubbleService : AccessibilityService() {
             closeBubble(lp)
             return
         }
-        // Settle above the keys if it was dropped on the keyboard.
-        val maxY = lastImeTop?.let { aboveKeys(it) } ?: (screenSize().y - lp.height)
+        val maxY = lastImeTop?.let { aboveKeys(it) } ?: (screenSize().y - winH())
         val targetY = lp.y.coerceIn(0, maxOf(0, maxY))
-        settleTo(roomForPill(baseX), targetY)
+        settleTo(baseX, targetY)
         main.post(refreshNow)
     }
 
-    /**
-     * Nearest spot where the pill can open without being pushed sideways: near the middle of
-     * the screen it doesn't fit on either side, and the bubble would jump when it opened.
-     */
-    private fun roomForPill(x: Int): Int {
-        val screenW = screenSize().x
-        val small = windowWidth(false)
-        val grow = windowWidth(true) - small
-        val right = x + small / 2 > screenW / 2 // gravity END: a large x is the left half
-        val fitted = if (right) maxOf(x, grow) else minOf(x, screenW - small - grow)
-        return fitted.coerceIn(0, maxOf(0, screenW - small))
-    }
-
-    /** Glides the bubble to [x], [y] and remembers the spot. */
-    private fun settleTo(x: Int, y: Int) {
-        val lp = params ?: return
-        Prefs.setBubbleX(this, x)
-        Prefs.setBubbleY(this, y)
+    private fun settleTo(targetBaseX: Int, targetY: Int) {
+        val dLp = dotLp ?: return
+        val pLp = pillLp ?: return
+        val activeLp = if (pillWindowShown) pLp else dLp
+        Prefs.setBubbleX(this, targetBaseX)
+        Prefs.setBubbleY(this, targetY)
         val fromX = baseX
-        val fromY = lp.y
-        if (x == fromX && y == fromY) return
+        val fromY = activeLp.y
+        if (targetBaseX == fromX && targetY == fromY) {
+            dLp.x = dotScreenX(screenSize().x)
+            dLp.y = targetY
+            updateDotLayout(dLp)
+            syncPillGeometry(targetY)
+            return
+        }
         settle?.cancel()
         settle = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 180
             addUpdateListener {
                 val f = it.animatedValue as Float
-                baseX = fromX + ((x - fromX) * f).roundToInt()
-                lp.y = fromY + ((y - fromY) * f).roundToInt()
-                if (!expanded) growRight.value = baseX + windowWidth(false) / 2 > screenSize().x / 2
-                placeX(lp)
-                updateLayout(lp)
+                baseX = fromX + ((targetBaseX - fromX) * f).roundToInt()
+                val curY = fromY + ((targetY - fromY) * f).roundToInt()
+                val screenW = screenSize().x
+                dLp.x = dotScreenX(screenW)
+                dLp.y = curY
+                updateDotLayout(dLp)
+                syncPillGeometry(curY)
             }
             start()
         }
     }
 
-    /** Moves the bubble to the other side of the screen (for TalkBack, which can't drag). */
     private fun switchSide() {
-        if (expanded) return
+        if (pillWindowShown) return
         val screenW = screenSize().x
-        val small = windowWidth(false)
-        settleTo(roomForPill(screenW - small - baseX), params?.y ?: return)
+        val small = dotWinW()
+        settleTo((screenW - small - baseX).coerceIn(0, maxOf(0, screenW - small)), dotLp?.y ?: return)
     }
 
-    /**
-     * Hides the bubble until Murmur is opened again. After a drag onto the close target it
-     * returns to where it was before the drag.
-     */
     private fun closeBubble(lp: WindowManager.LayoutParams, restore: Boolean = true) {
         if (Murmur.state.value.phase.isActive) DictationService.instance?.cancel()
         Prefs.setBubbleClosed(this, true)
         hide()
         if (restore) {
             baseX = dragBaseX
-            lp.y = dragBaseY
-            placeX(lp)
-            main.postDelayed({ updateLayout(lp) }, 150) // after the fade-out
+            val y = dragBaseY
+            main.postDelayed({
+                val dLp = dotLp ?: return@postDelayed
+                dLp.x = dotScreenX(screenSize().x)
+                dLp.y = y
+                updateDotLayout(dLp)
+                syncPillGeometry(y)
+            }, 150)
         }
         Toast.makeText(this, "Bubble closed. Open Murmur to bring it back.", Toast.LENGTH_SHORT).show()
     }
 
-    /** Center of the close target, in screen px. */
     private fun closeCenter(): Pair<Float, Float> {
         val screen = screenSize()
         return screen.x / 2f to (closeTop(screen.y) + dp(CLOSE_TARGET_DP) / 2f)
     }
 
-    /** Clear of the gesture bar at the bottom. */
     private fun closeTop(screenH: Int) = screenH - dp(CLOSE_TARGET_DP) - dp(48)
 
     private fun showCloseTarget() {
         val view = closeRoot ?: return
-        // Position again in case the screen rotated since the last drag.
         runCatching { wm.updateViewLayout(view, closeParams()) }
         closeShown.value = true
     }
 
-    /**
-     * Created (invisible) just before the bubble's window: windows of one type stack in the
-     * order they're added, so the bubble is drawn on top of the target when dropped onto it.
-     */
     private fun createCloseTarget() {
         if (closeRoot != null) return
         val compose = ComposeView(this).apply {
@@ -636,13 +804,24 @@ class BubbleService : AccessibilityService() {
                     return
                 }
                 target = field
-                if (!service.listen(field?.packageName?.toString()) { text -> insert(text) }) {
+                val beforeCursor = field?.let(::extractBeforeCursor)
+                if (!service.listen(field?.packageName?.toString(), beforeCursor) { text -> insert(text) }) {
                     target = null
                     Toast.makeText(this, "Murmur isn't ready yet", Toast.LENGTH_SHORT).show()
                 }
             }
             Phase.Listening -> service?.finish()
         }
+    }
+
+    /** Safely grabs up to 120 chars before the cursor (never from password fields) for AI context. */
+    private fun extractBeforeCursor(node: AccessibilityNodeInfo): String? {
+        if (isPassword(node)) return null
+        val raw = node.text?.toString().orEmpty()
+        if (raw.isEmpty() || node.isShowingHintText || raw == node.hintText?.toString()) return null
+        val sel = node.textSelectionStart
+        val idx = if (sel in 0..raw.length) sel else raw.length
+        return raw.substring(0, idx).takeLast(120).takeIf { it.isNotBlank() }
     }
 
     private fun openApp(message: String) {
@@ -653,7 +832,6 @@ class BubbleService : AccessibilityService() {
     }
 
     private fun focusedEditable(): AccessibilityNodeInfo? {
-        // One call that searches every window; the per-window walk below is the fallback.
         runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
             ?.takeIf { it.isEditable }?.let { return it }
         val appWindows = try {
@@ -673,7 +851,6 @@ class BubbleService : AccessibilityService() {
 
     /** Inserts [text] at the cursor of the field that was focused when dictation started. */
     private fun insert(text: String) {
-        // Turned off mid-dictation; the text is still saved in history.
         if (destroyed) return
         val node = target?.takeIf { it.refresh() && it.isEditable } ?: focusedEditable()
         target = null
@@ -683,19 +860,13 @@ class BubbleService : AccessibilityService() {
             return
         }
         if (isPassword(node)) {
-            // Never type into (or leave dictation near) a password field.
             Toast.makeText(this, "Murmur doesn't type passwords", Toast.LENGTH_SHORT).show()
             return
         }
         val raw = node.text?.toString().orEmpty()
-        // Some fields report their hint as text without flagging it.
         val current = if (node.isShowingHintText || (raw.isNotEmpty() && raw == node.hintText?.toString())) "" else raw
         val selStart = node.textSelectionStart
         val selEnd = node.textSelectionEnd
-        // A cursor beyond the text we can see means the field doesn't expose all of its
-        // text; SET_TEXT would then wipe what's hidden, so only a paste is safe. So does an
-        // unknown cursor in a field with text (common in web pages): SET_TEXT would put the
-        // dictation at the end rather than where the user is typing.
         val textKnown = (selStart in 0..current.length && selEnd in 0..current.length) ||
             (current.isEmpty() && selStart < 0 && selEnd < 0)
         val start: Int
@@ -719,6 +890,15 @@ class BubbleService : AccessibilityService() {
         if (ok) {
             insertedTick.intValue++
             haptic(if (Build.VERSION.SDK_INT >= 30) HapticFeedbackConstants.CONFIRM else HapticFeedbackConstants.CONTEXT_CLICK)
+            if (textKnown && Prefs.autoLearn(this)) {
+                recentInsert = RecentInsert(
+                    pkg = node.packageName?.toString(),
+                    before = before,
+                    inserted = insertion,
+                    after = after,
+                    atMs = SystemClock.elapsedRealtime(),
+                )
+            }
         } else {
             copyToClipboard(text)
             Toast.makeText(this, "Couldn't type here — copied to clipboard", Toast.LENGTH_SHORT).show()
@@ -740,24 +920,17 @@ class BubbleService : AccessibilityService() {
         return true
     }
 
-    /**
-     * Fallback for fields that refuse ACTION_SET_TEXT: paste, then put the clipboard back.
-     * Android may not let a background service read the clipboard; then there is nothing to
-     * restore, and the dictation stays on it (marked sensitive) rather than leaving it empty.
-     */
     private fun pasteInto(node: AccessibilityNodeInfo, text: String): Boolean {
         val cm = getSystemService(ClipboardManager::class.java)
         val previous = runCatching { cm.primaryClip }.getOrNull()
         val clip = ClipData.newPlainText("Murmur", text)
         if (Build.VERSION.SDK_INT >= 33) {
-            // Keeps the text out of the "copied" preview and keyboard clipboard suggestions.
             clip.description.extras = PersistableBundle().apply {
                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             }
         }
         cm.setPrimaryClip(clip)
         val ok = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        // On failure restore at once, so a following "copied to clipboard" isn't undone.
         if (previous != null) {
             val restore = Runnable { runCatching { cm.setPrimaryClip(previous) } }
             if (ok) main.postDelayed(restore, 600) else restore.run()
@@ -770,10 +943,6 @@ class BubbleService : AccessibilityService() {
             .setPrimaryClip(ClipData.newPlainText("Murmur", text))
     }
 
-    /**
-     * Password fields, including one whose password is shown: that one isn't flagged as a
-     * password, only its input type says so.
-     */
     private fun isPassword(node: AccessibilityNodeInfo): Boolean {
         if (node.isPassword) return true
         val type = node.inputType
@@ -788,7 +957,7 @@ class BubbleService : AccessibilityService() {
     }
 
     private companion object {
-        /** Window changes that can show, hide, move or resize the keyboard, or change apps. */
+        const val AUTO_LEARN_WINDOW_MS = 20_000L
         const val WINDOW_CHANGES = AccessibilityEvent.WINDOWS_CHANGE_ADDED or
             AccessibilityEvent.WINDOWS_CHANGE_REMOVED or
             AccessibilityEvent.WINDOWS_CHANGE_BOUNDS or
@@ -797,7 +966,6 @@ class BubbleService : AccessibilityService() {
     }
 }
 
-/** Root of the overlay; remembers the latest touch's screen position for dragging. */
 private class TouchFrame(ctx: Context) : FrameLayout(ctx) {
     var rawX = 0f
         private set
@@ -811,7 +979,6 @@ private class TouchFrame(ctx: Context) : FrameLayout(ctx) {
     }
 }
 
-/** Minimal lifecycle so Compose can run inside an overlay window owned by a service. */
 private class OverlayOwner : LifecycleOwner, SavedStateRegistryOwner {
     private val registry = LifecycleRegistry(this)
     private val saved = SavedStateRegistryController.create(this)
@@ -826,6 +993,7 @@ private class OverlayOwner : LifecycleOwner, SavedStateRegistryOwner {
     }
 
     fun stop() {
+        if (registry.currentState == Lifecycle.State.INITIALIZED) return
         registry.currentState = Lifecycle.State.DESTROYED
     }
 }

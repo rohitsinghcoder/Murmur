@@ -1,17 +1,19 @@
 # Murmur
 
-Private voice typing for Android. A small bubble sits above your keyboard in any app: tap it,
-speak, tap again, and your words are typed into the text field. Speech recognition runs
-entirely on the phone. No internet, no account, nothing leaves the device.
+Fast, smart voice typing for Android (Wispr Flow style). A floating bubble sits above your
+keyboard in any app: tap it, speak naturally (even fast), tap again, and polished text is typed
+straight into the active field.
 
-- Floating bubble above the keyboard (Wispr Flow style), draggable
-- Live transcript while you speak, with punctuation and capitals
-- Removes "um", "uh" and similar filler words
-- Writes numbers the way you'd type them: "twenty twenty five" → 2025, "fifty percent" → 50%,
-  "three thirty pm" → 3:30 PM, "five hundred rupees" → ₹500
-- Searchable history of everything you've dictated
-- Runs on the Snapdragon NPU when available: far less work for the processor, and speaks
-  Hindi and many other languages (English only on the CPU)
+- **Hybrid Cloud + Offline engine:** Uses Groq Cloud (`whisper-large-v3` with automatic `turbo`
+  failover) + fast Smart AI cleanup (`qwen/qwen3.8-27b`) for sub-second accuracy on fast speech,
+  homophones, self-corrections, and fillers — and falls back automatically to on-device NVIDIA
+  Nemotron (Snapdragon NPU or CPU) whenever you're offline (or switch to **Offline only** anytime).
+- **Personal Dictionary & Auto-Learning:** Learns your names, jargon, and corrections when you fix
+  a misheard word right after dictation or in History, feeding them into Whisper prompt biasing,
+  AI cleanup, and offline replacements.
+- **Zero-glitch floating bubble:** Fixed-size two-window overlay above the keyboard, draggable,
+  cursor-aware spacing and capitalization (`Insertion.kt`).
+- **Searchable History** with tap-to-copy and one-tap **Fix & learn**.
 
 It uses NVIDIA's [Nemotron Speech Streaming](https://huggingface.co/nvidia) model (0.6B
 parameters, int8) through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
@@ -115,14 +117,17 @@ Everything is in `app/src/main/java/com/murmur/app/`:
 
 | File | What it does |
 |---|---|
-| `Engine.kt` | Loads the speech model once; `Transcriber` streams audio in and text out |
-| `DictationService.kt` | Microphone foreground service: records, transcribes, saves to history |
-| `BubbleService.kt` | Accessibility service: shows the bubble and types text into the focused field |
-| `Bubble.kt` | The bubble and the listening pill |
-| `Cleanup.kt`, `Numbers.kt` | Filler-word removal and number formatting |
+| `GroqClient.kt` | Groq Whisper v3/Turbo STT + Smart AI cleanup (`qwen/qwen3.8-27b` / `gpt-oss-20b` failover) |
+| `AudioEncoder.kt` | Silence trimming, normalization, WAV & hardware AAC M4A upload encoding |
+| `PersonalMemory.kt` | Personal vocabulary, `wrong → right` corrections & automatic edit learning |
+| `Engine.kt` | Loads the offline Nemotron model once; `Transcriber` streams audio in and text out |
+| `DictationService.kt` | Microphone foreground service: hybrid cloud + progressive chunking + offline fallback |
+| `BubbleService.kt` | Accessibility service: glitch-free two-window bubble, text insertion, passive auto-learn |
+| `Bubble.kt` | Collapsed dot, expanding pill, waveform and close target |
+| `Cleanup.kt`, `Numbers.kt` | Deterministic filler/stutter removal and number formatting |
 | `Insertion.kt` | Fits the text to the cursor: spacing, mid-sentence capitals, trailing period |
-| `SpeedTest.kt` | Times the model on a sample recording (in-app speed test) |
-| `MainActivity.kt`, `HistoryScreen.kt` | Setup checklist, try-it box, speed test, history |
+| `SpeedTest.kt` | Times the offline model on a sample recording |
+| `MainActivity.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` | Engine settings, dictionary, history with Fix & learn, try-it box |
 | `History.kt` | Dictation history, stored privately on the phone |
 | `State.kt`, `Theme.kt` | Shared state, theme and preferences |
 

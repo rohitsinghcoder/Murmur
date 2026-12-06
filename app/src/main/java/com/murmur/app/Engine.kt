@@ -219,7 +219,7 @@ object Engine {
         // length cap is set far beyond a dictation: it cut segments mid-word at 30 s.
         endpointConfig = EndpointConfig(
             rule1 = EndpointRule(false, 2.4f, 0f),
-            rule2 = EndpointRule(true, 1.2f, 0f),
+            rule2 = EndpointRule(true, 1.8f, 0f),
             rule3 = EndpointRule(false, 0f, 600f),
         ),
         enableEndpoint = true,
@@ -259,23 +259,26 @@ class Transcriber(private val rec: OnlineRecognizer, language: String? = null) {
     @Synchronized
     fun accept(samples: FloatArray): String? {
         if (released) return null
-        stream.acceptWaveform(samples, SAMPLE_RATE)
-        var decoded = false
-        while (rec.isReady(stream)) {
-            rec.decode(stream)
-            decoded = true
-        }
-        if (!decoded) return null
-        val partial = rec.getResult(stream).text.trim()
-        if (rec.isEndpoint(stream)) {
-            if (partial.isNotEmpty()) {
-                if (committed.isNotEmpty()) committed.append(' ')
-                committed.append(partial)
+        // Serialize native decodes across callers (e.g. dictation + speed test).
+        synchronized(rec) {
+            stream.acceptWaveform(samples, SAMPLE_RATE)
+            var decoded = false
+            while (rec.isReady(stream)) {
+                rec.decode(stream)
+                decoded = true
             }
-            rec.reset(stream)
-            return committed.toString()
+            if (!decoded) return null
+            val partial = rec.getResult(stream).text.trim()
+            if (rec.isEndpoint(stream)) {
+                if (partial.isNotEmpty()) {
+                    if (committed.isNotEmpty()) committed.append(' ')
+                    committed.append(partial)
+                }
+                rec.reset(stream)
+                return committed.toString()
+            }
+            return join(partial)
         }
-        return join(partial)
     }
 
     /** Flushes the last chunk and returns the final transcript. */
@@ -284,10 +287,12 @@ class Transcriber(private val rec: OnlineRecognizer, language: String? = null) {
         if (released) return committed.toString()
         try {
             // Silence padding lets the streaming encoder emit the final words.
-            stream.acceptWaveform(FloatArray(SAMPLE_RATE * 8 / 10), SAMPLE_RATE)
-            stream.inputFinished()
-            while (rec.isReady(stream)) rec.decode(stream)
-            return join(rec.getResult(stream).text.trim())
+            synchronized(rec) {
+                stream.acceptWaveform(FloatArray(SAMPLE_RATE * 8 / 10), SAMPLE_RATE)
+                stream.inputFinished()
+                while (rec.isReady(stream)) rec.decode(stream)
+                return join(rec.getResult(stream).text.trim())
+            }
         } finally {
             release()
         }

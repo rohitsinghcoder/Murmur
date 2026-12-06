@@ -34,9 +34,19 @@ if [ "${1:-}" = "--npu" ]; then
 fi
 
 download() { # url, destination
-    # Resumes an interrupted download instead of starting the large files over.
-    curl -fL --retry 3 -C - --progress-bar -o "$2.part" "$1"
+    curl -fL --progress-bar -o "$2.part" "$1"
     mv "$2.part" "$2"
+}
+
+# Unpacks into a scratch folder first: an interrupted unpack must not leave a model folder
+# that has tokens.txt (so it is skipped next time) but truncated .onnx files.
+unpack() { # archive, folder inside it
+    rm -rf models/.unpack
+    mkdir -p models/.unpack
+    tar -xjf "$1" -C models/.unpack
+    rm -rf "models/$2"
+    mv "models/.unpack/$2" "models/$2"
+    rm -rf models/.unpack "$1"
 }
 
 aar="app/libs/sherpa-onnx-$SHERPA_VERSION.aar"
@@ -49,10 +59,10 @@ fi
 if [ ! -f "models/$MODEL/tokens.txt" ]; then
     echo "Downloading the speech model (~650 MB)..."
     mkdir -p models
-    download "$RELEASES/asr-models/$MODEL.tar.bz2" "models/$MODEL.tar.bz2"
+    # A finished download is only renamed from .part once complete, so it can be reused.
+    [ -f "models/$MODEL.tar.bz2" ] || download "$RELEASES/asr-models/$MODEL.tar.bz2" "models/$MODEL.tar.bz2"
     echo "Unpacking..."
-    tar -xjf "models/$MODEL.tar.bz2" -C models
-    rm "models/$MODEL.tar.bz2"
+    unpack "models/$MODEL.tar.bz2" "$MODEL"
 fi
 
 if $npu; then
@@ -60,6 +70,7 @@ if $npu; then
     if [ ! -f "$qnn_aar" ]; then
         echo "Downloading sherpa-onnx with Qualcomm QNN (~350 MB, only a few libraries are kept)..."
         work=$(mktemp -d)
+        trap 'rm -rf "$work"' EXIT
         download "$QNN_APK" "$work/qnn.apk"
         # The JNI library built with QNN, plus Qualcomm's runtime for every NPU generation
         # (Hexagon v68 to v81), so the app works on any supported Snapdragon.
@@ -79,10 +90,10 @@ if $npu; then
     if [ ! -f "models/$npu_model/tokens.txt" ]; then
         echo "Downloading the NPU speech model for $soc (~420 MB)..."
         mkdir -p models
-        download "$RELEASES/asr-models-qnn-binary-3/$npu_model.tar.bz2" "models/$npu_model.tar.bz2"
+        [ -f "models/$npu_model.tar.bz2" ] ||
+            download "$RELEASES/asr-models-qnn-binary-3/$npu_model.tar.bz2" "models/$npu_model.tar.bz2"
         echo "Unpacking..."
-        tar -xjf "models/$npu_model.tar.bz2" -C models
-        rm "models/$npu_model.tar.bz2"
+        unpack "models/$npu_model.tar.bz2" "$npu_model"
     fi
     echo "$soc" > "models/$npu_model/soc.txt"
 fi

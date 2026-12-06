@@ -17,7 +17,8 @@ object Cleanup {
     /** "uh huh", "uh oh", "mm hmm" and "um hum" mean yes / oops: hyphenate them so they stay. */
     private val backchannel = Regex("""(?<![\w'-])([Uu]h(?= (?:huh|oh)\b)|[Mm]m(?= hm+\b)|[Uu]m(?= hum\b)) """)
     /** A lone lowercase "i", or "i'm", "i'll", "i've", "i'd"; not the "i" in "i.e.". */
-    private val loneI = Regex("""(?<![\w'.-])i(?=(?:'(?:m|ll|ve|d)\b)|[\s,;:?!)"]|\.(?!\w)|$)""")
+    private val loneI = Regex("""(?<![\w'’.-])i(?=(?:['’](?:m|ll|ve|d)\b)|[\s,;:?!)"]|\.(?!\w)|$)""")
+    private val multiSpace = Regex("""[ \t]{2,}""")
     /**
      * A small word said twice, a stutter: "I I think", "the the". Only words that are never
      * meant twice; "that that", "had had" and "so so" can be.
@@ -37,8 +38,10 @@ object Cleanup {
      * ("um" is "a" in Portuguese, "er" is "he" in German). [live] text is still being spoken,
      * so a number at its very end stays words until it is finished (see [Numbers.format]).
      */
-    fun tidy(text: String, english: Boolean = true, live: Boolean = false): String =
-        if (!english) text else Numbers.format(collapseRepeats(capitalizeI(removeFillers(text))), live)
+    fun tidy(text: String, english: Boolean = true, live: Boolean = false): String {
+        val normalized = if (multiSpace.containsMatchIn(text)) multiSpace.replace(text, " ") else text
+        return if (!english) normalized else Numbers.format(collapseRepeats(capitalizeI(removeFillers(normalized))), live)
+    }
 
     fun capitalizeI(text: String): String =
         if (text.indexOf('i') < 0) text else loneI.replace(text, "I")
@@ -74,7 +77,9 @@ object Cleanup {
             var s = if (opensClause || startsSentence) segment.trimStart(*leadingPunct) else segment.trimStart()
             if (s.isEmpty()) return
             pending = false
-            if (startsSentence || (opensClause && fillerCapitalized)) {
+            // Not "iPhone" or "eBay": a word with a capital inside keeps its casing.
+            val camelCase = s.length > 1 && s[1].isUpperCase()
+            if ((startsSentence || (opensClause && fillerCapitalized)) && !camelCase) {
                 s = s.replaceFirstChar { it.uppercaseChar() }
             }
             val closesQuote = s[0] == '"' && quotes % 2 == 1

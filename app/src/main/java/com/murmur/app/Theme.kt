@@ -23,6 +23,22 @@ enum class ThemeMode(val label: String) {
     Amoled("AMOLED black"),
 }
 
+enum class EngineMode(val label: String) {
+    Hybrid("Cloud + Offline"),
+    Offline("Offline only"),
+}
+
+enum class CleanupStyle(val label: String, val summary: String) {
+    Smart("Smart", "Fixes errors, self-corrections & fillers while keeping your tone"),
+    Polish("Polish", "Tighter grammar & clean formatting for messages and notes"),
+    Exact("Exact", "Fastest — Whisper + your dictionary only, no AI rewrite"),
+}
+
+enum class CloudModel(val label: String, val apiId: String) {
+    Accurate("Whisper v3", GroqClient.STT_MODEL_ACCURATE),
+    Fast("Turbo", GroqClient.STT_MODEL_FAST),
+}
+
 object Prefs {
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("murmur", Context.MODE_PRIVATE)
 
@@ -33,6 +49,59 @@ object Prefs {
 
     fun setTheme(ctx: Context, mode: ThemeMode) =
         prefs(ctx).edit().putString("theme", mode.name).apply()
+
+    /** Groq API key for cloud transcription + Smart AI cleanup; falls back to local build seed. */
+    fun groqApiKey(ctx: Context): String {
+        val p = prefs(ctx)
+        return if (p.contains("groq_api_key")) {
+            p.getString("groq_api_key", "") ?: ""
+        } else {
+            BuildConfig.DEFAULT_GROQ_API_KEY
+        }
+    }
+
+    fun setGroqApiKey(ctx: Context, key: String) =
+        prefs(ctx).edit().putString("groq_api_key", key.trim()).apply()
+
+    fun hasCloudKey(ctx: Context): Boolean = groqApiKey(ctx).isNotBlank()
+
+    fun engineMode(ctx: Context): EngineMode =
+        prefs(ctx).getString("engine_mode", null)
+            ?.let { name -> EngineMode.entries.firstOrNull { it.name == name } }
+            ?: if (hasCloudKey(ctx)) EngineMode.Hybrid else EngineMode.Offline
+
+    fun setEngineMode(ctx: Context, mode: EngineMode) =
+        prefs(ctx).edit().putString("engine_mode", mode.name).apply()
+
+    fun useCloud(ctx: Context): Boolean =
+        engineMode(ctx) == EngineMode.Hybrid && hasCloudKey(ctx)
+
+    fun cleanupStyle(ctx: Context): CleanupStyle =
+        prefs(ctx).getString("cleanup_style", null)
+            ?.let { name -> CleanupStyle.entries.firstOrNull { it.name == name } }
+            ?: CleanupStyle.Smart
+
+    fun setCleanupStyle(ctx: Context, style: CleanupStyle) =
+        prefs(ctx).edit().putString("cleanup_style", style.name).apply()
+
+    fun cloudModel(ctx: Context): CloudModel =
+        prefs(ctx).getString("cloud_model", null)
+            ?.let { name -> CloudModel.entries.firstOrNull { it.name == name } }
+            ?: CloudModel.Accurate
+
+    fun setCloudModel(ctx: Context, model: CloudModel) =
+        prefs(ctx).edit().putString("cloud_model", model.name).apply()
+
+    fun autoLearn(ctx: Context): Boolean = prefs(ctx).getBoolean("auto_learn", true)
+
+    fun setAutoLearn(ctx: Context, enabled: Boolean) =
+        prefs(ctx).edit().putBoolean("auto_learn", enabled).apply()
+
+    /** Optional local streaming preview inside the pill while Cloud mode records. */
+    fun liveLocalPreview(ctx: Context): Boolean = prefs(ctx).getBoolean("live_local_preview", false)
+
+    fun setLiveLocalPreview(ctx: Context, enabled: Boolean) =
+        prefs(ctx).edit().putBoolean("live_local_preview", enabled).apply()
 
     /** Bubble distance from the right edge, in px, once the user has dragged it. */
     fun bubbleX(ctx: Context): Int? = prefs(ctx).getInt("bubble_x", -1).takeIf { it >= 0 }

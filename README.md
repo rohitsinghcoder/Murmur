@@ -1,38 +1,56 @@
 # Murmur
 
-Fast, smart voice typing for Android (Wispr Flow style). A floating bubble sits above your
-keyboard in any app: tap it, speak naturally (even fast), tap again, and polished text is typed
-straight into the active field.
+Fast, smart voice typing for Android (Wispr Flow style). A small floating bubble sits above your
+keyboard in any app: tap it, speak naturally — even fast — tap again, and clean, punctuated text
+is typed straight into the active text field.
 
-- **Hybrid Cloud + Offline engine:** Uses Groq Cloud (`whisper-large-v3` with automatic `turbo`
-  failover) + fast Smart AI cleanup (`qwen/qwen3.8-27b`) for sub-second accuracy on fast speech,
-  homophones, self-corrections, and fillers — and falls back automatically to on-device NVIDIA
-  Nemotron (Snapdragon NPU or CPU) whenever you're offline (or switch to **Offline only** anytime).
-- **Personal Dictionary & Auto-Learning:** Learns your names, jargon, and corrections when you fix
-  a misheard word right after dictation or in History, feeding them into Whisper prompt biasing,
-  AI cleanup, and offline replacements.
-- **Zero-glitch floating bubble:** Fixed-size two-window overlay above the keyboard, draggable,
-  cursor-aware spacing and capitalization (`Insertion.kt`).
-- **Searchable History** with tap-to-copy and one-tap **Fix & learn**.
+## Highlights
 
-It uses NVIDIA's [Nemotron Speech Streaming](https://huggingface.co/nvidia) model (0.6B
-parameters, int8) through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
+- **Hybrid Cloud + Offline engine:**
+  - **Cloud (default):** Uses Groq's `whisper-large-v3` (~0.4 s) with automatic failover to
+    `whisper-large-v3-turbo` (~0.25 s) — up to **4,000 free dictations/day** — followed by
+    sub-second context-aware AI cleanup (`qwen/qwen3.8-27b` with `openai/gpt-oss-20b` failover).
+  - **Smart AI cleanup:** Fixes fast-speech & homophone errors from context, resolves spoken
+    self-corrections (*"Tuesday, no Wednesday"* → *"Wednesday"*), strips fillers/stutters, and
+    adapts to the active app and text before the cursor. Switch between **Smart**, **Polish**,
+    and **Exact** anytime.
+  - **Fast audio pipeline:** Instant 0 ms startup in Cloud mode, TLS connection pre-warming,
+    silence trimming, quiet-speech normalization, hardware AAC `.m4a` compression (~8× smaller)
+    for clips over 8 s, and progressive background chunking for long (>18 s) dictations.
+  - **Automatic offline fallback:** If internet drops or the API errors, Murmur automatically
+    transcribes the exact recorded audio on-device via NVIDIA Nemotron (Snapdragon NPU or CPU) so
+    no words are lost — or switch to **Offline only** for 100% local privacy.
+- **Personal Dictionary & Auto-Learning:**
+  - Automatically learns names, jargon, and corrections when you fix a misheard word right after
+    dictation in any app or via **Fix & learn** in History (with guardrails against common-word
+    false positives).
+  - Feeds your vocabulary into Whisper `prompt` biasing, AI cleanup context, and offline
+    replacements.
+- **Zero-glitch compact floating bubble:**
+  - Two fixed-size non-resizing overlay windows (`60 dp` collapsed dot + `168 dp` compact capsule)
+    eliminate Android SurfaceFlinger resize glitches on cancel and accept.
+  - Compact `152 dp` capsule with a 60 fps 9-bar symmetric voice equalizer, draggable anywhere,
+    with Stop always placed under your thumb on both left and right sides.
+  - Cursor-aware spacing, mid-sentence capitalization, and trailing-period handling (`Insertion.kt`),
+    plus clipboard-preserving paste fallback.
+- **Searchable History** stored privately on-device with tap-to-copy, undoable delete, and
+  one-tap **Fix & learn**.
+
+Offline recognition uses NVIDIA's [Nemotron Speech Streaming](https://huggingface.co/nvidia)
+(0.6B, int8) through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx).
 
 ## Requirements
 
-- An Android phone with **Android 10 or newer** and a **64-bit ARM chip** (almost every phone
-  from the last several years). About 1 GB of free storage; a phone with 8 GB+ RAM is
-  recommended, since the model stays loaded while Murmur is on.
-- A computer with **JDK 17**, the **Android SDK** (installing
-  [Android Studio](https://developer.android.com/studio) is the easiest way to get both) and
-  **adb**. `curl`, `tar` and `bash` for the setup scripts (plus `zip` and `unzip` for `--npu`) (macOS, Linux, or WSL/Git Bash on
-  Windows).
-- USB debugging enabled on the phone (Settings → About phone → tap *Build number* 7 times,
-  then Settings → Developer options → *USB debugging*).
+- An Android phone with **Android 10 or newer** (64-bit ARM).
+  - **Cloud mode:** A free [Groq API key](https://console.groq.com/keys) (no credit card).
+  - **Offline fallback / Offline-only mode:** ~1 GB free storage (8 GB+ RAM recommended).
+- A computer (or Termux on-device) with **JDK 17**, the **Android SDK**, and **adb**.
+  `curl`, `tar`, and `bash` for the dependency scripts (plus `zip` and `unzip` for `--npu`).
+- USB or Wireless debugging enabled on the phone.
 
 ## Setup
 
-### 1. Get the code and download the model
+### 1. Get the code and dependencies
 
 ```bash
 git clone https://github.com/rohitsinghcoder/Murmur.git
@@ -40,72 +58,76 @@ cd Murmur
 ./scripts/fetch-deps.sh
 ```
 
-On a recent Snapdragon phone (8 Gen 1 or newer) use `./scripts/fetch-deps.sh --npu` instead,
-with the phone connected: it also downloads Nemotron 3.5 compiled for the phone's NPU (~420 MB)
-and Qualcomm's runtime for it. You can switch between NPU and CPU in the app.
-
-This downloads the two things that are too large for git:
+On a recent Snapdragon phone (8 Gen 1 or newer), use `./scripts/fetch-deps.sh --npu` with the
+phone connected to also fetch Nemotron 3.5 compiled for the Snapdragon NPU (~420 MB) and
+Qualcomm's QNN runtime.
 
 | What | Size | Goes to |
 |---|---|---|
 | [sherpa-onnx 1.13.8](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.8) Android library (`.aar`) | ~50 MB | `app/libs/` |
-| [Nemotron Speech Streaming EN 0.6B, 560 ms, int8](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) | ~650 MB | `models/` |
+| [Nemotron Speech Streaming EN 0.6B, 560 ms, int8](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) *(optional for offline)* | ~650 MB | `models/` |
 
 ### 2. Build and install the app
 
-Connect the phone with USB (accept the "Allow USB debugging?" prompt), then:
+Connect your phone via USB or wireless adb, then:
 
 ```bash
 ./gradlew installDebug
 ```
 
-If Gradle can't find the Android SDK, create a file `local.properties` in the project folder
-containing `sdk.dir=/path/to/Android/sdk` (Android Studio shows the path under
-Settings → Languages & Frameworks → Android SDK).
+Optional: to pre-seed your Groq API key in local debug builds (without committing it), add it to
+the gitignored `local.properties`:
 
-### 3. Copy the model onto the phone
+```properties
+sdk.dir=/path/to/Android/sdk
+murmur.groqApiKey=gsk_...
+```
+
+You can also add, edit, or live-test your Groq key directly inside the app under **Engine & Intelligence → Groq API Key**.
+
+### 3. Copy the offline model onto the phone *(optional)*
 
 ```bash
 ./scripts/install-model.sh
 ```
 
-The model has to live in the app's private storage, which only the app itself can write to,
-so the script pushes it to the phone and copies it in as the app (`adb shell run-as`). This
-only works for the debug build installed in step 2.
+Copies the Nemotron model into app-private storage (`files/model/` and `files/model-npu/`) via
+`adb shell run-as` (debug builds only).
 
 ### 4. Set it up on the phone
 
-Open **Murmur** and follow the checklist on the main screen:
+Open **Murmur** and follow the checklist:
 
 1. **Microphone:** allow it.
-2. **Bubble:** turn on Murmur under Settings → Accessibility. Android only lets an
-   accessibility service see and fill text fields in other apps; that's what types your words.
-   Some banking apps refuse to run while any such service is on.
-3. **Battery:** allow unrestricted battery use, so Android doesn't stop Murmur in the background.
-4. Tap **Start**. The first start loads the model and takes a few seconds.
+2. **Groq Cloud AI:** add and test your free Groq API key (or skip for Offline-only mode).
+3. **Bubble in other apps:** turn on Murmur under Settings → Accessibility so it can show the
+   bubble and type into text fields.
+4. **Stay ready:** allow unrestricted battery use so Android doesn't kill Murmur in the background.
+5. Tap **Start** — instant in Cloud mode, or a few seconds once to load the offline model.
 
-With the bubble on, tap into any text field: the bubble appears above the keyboard. Tap it,
-speak, and tap it again to type what you said. Drag the bubble to move it, or drop it on the X
-at the bottom to close it until you next open Murmur.
+Tap into any text field and the bubble appears above your keyboard. Tap to dictate, tap Stop to
+insert, drag to reposition, or drop onto the **X** at the bottom to dismiss until you reopen Murmur.
 
 ## Good to know
 
-- **Why the "Start" button?** (bubble only) Android only lets an app use the microphone in the background if
-  it started doing so while the app was on screen. After a reboot, or if Android closes Murmur,
-  open it and tap Start again.
-- **"Restricted setting" when enabling the accessibility service:** Android 13+ blocks this for
-  apps installed from outside the Play Store. Go to Settings → Apps → Murmur → ⋮ (top right)
-  → *Allow restricted settings*, then try again.
-- **Text went to the clipboard instead:** some apps don't allow text to be typed in from outside.
-  Murmur copies it to the clipboard instead, so you can paste it.
-- **Speed test:** the main screen can transcribe a sample recording to show how fast the model
-  runs on your phone.
+- **Privacy:** Password fields (including visible-password fields) are never read, observed for
+  auto-learning, or dictated into. In **Offline only** mode nothing leaves your phone; in **Cloud +
+  Offline** mode audio clips and brief cursor/dictionary context are sent to Groq's API for
+  transcription and cleanup.
+- **Why the "Start" button?** Android 14+ only allows an app to access the microphone from the
+  background if its foreground mic service was started from a visible activity.
+- **"Restricted setting" when enabling Accessibility:** On Android 13+, go to Settings → Apps →
+  Murmur → ⋮ → *Allow restricted settings*, then enable Accessibility.
+- **Text went to the clipboard instead:** Some custom inputs refuse programmatic insertion; Murmur
+  copies the result to your clipboard automatically.
+- **Tests:** Run the JVM unit test suite (`Cleanup`, `Numbers`, `Insertion`, `AudioEncoder`,
+  `PersonalMemory`, `GroqClient`) with `./gradlew testDebugUnitTest`.
 
 ## Building on the phone itself (Termux)
 
-The app was developed entirely on an Android phone in Termux. There, `./run.sh` builds,
-installs over wireless adb (`localhost:5555`) and launches it. Google's `aapt2` doesn't run on
-ARM, so point Gradle at Termux's own build in `~/.gradle/gradle.properties`:
+Murmur is developed and built directly on an Android phone (OnePlus 15) in Termux. `./run.sh`
+builds, installs over wireless adb (`localhost:5555`), and launches it. Point Gradle at Termux's
+ARM64 `aapt2` in `~/.gradle/gradle.properties`:
 
 ```properties
 android.aapt2FromMavenOverride=/data/data/com.termux/files/usr/bin/aapt2
@@ -113,23 +135,23 @@ android.aapt2FromMavenOverride=/data/data/com.termux/files/usr/bin/aapt2
 
 ## Project layout
 
-Everything is in `app/src/main/java/com/murmur/app/`:
+Everything lives in `app/src/main/java/com/murmur/app/`:
 
 | File | What it does |
 |---|---|
 | `GroqClient.kt` | Groq Whisper v3/Turbo STT + Smart AI cleanup (`qwen/qwen3.8-27b` / `gpt-oss-20b` failover) |
-| `AudioEncoder.kt` | Silence trimming, normalization, WAV & hardware AAC M4A upload encoding |
-| `PersonalMemory.kt` | Personal vocabulary, `wrong → right` corrections & automatic edit learning |
-| `Engine.kt` | Loads the offline Nemotron model once; `Transcriber` streams audio in and text out |
-| `DictationService.kt` | Microphone foreground service: hybrid cloud + progressive chunking + offline fallback |
+| `AudioEncoder.kt` | Silence trimming, quiet-voice normalization, WAV & hardware AAC M4A upload encoding |
+| `PersonalMemory.kt` | Personal vocabulary, `wrong → right` corrections & automatic word-diff learning |
+| `Engine.kt` | Loads the offline Nemotron model (NPU or CPU); `Transcriber` streams audio in and text out |
+| `DictationService.kt` | Microphone foreground service: hybrid cloud, progressive chunking & offline fallback |
 | `BubbleService.kt` | Accessibility service: glitch-free two-window bubble, text insertion, passive auto-learn |
-| `Bubble.kt` | Collapsed dot, expanding pill, waveform and close target |
-| `Cleanup.kt`, `Numbers.kt` | Deterministic filler/stutter removal and number formatting |
-| `Insertion.kt` | Fits the text to the cursor: spacing, mid-sentence capitals, trailing period |
-| `SpeedTest.kt` | Times the offline model on a sample recording |
-| `MainActivity.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` | Engine settings, dictionary, history with Fix & learn, try-it box |
-| `History.kt` | Dictation history, stored privately on the phone |
-| `State.kt`, `Theme.kt` | Shared state, theme and preferences |
+| `Bubble.kt` | Collapsed dot, compact `152 dp` capsule, 60 fps 9-bar voice equalizer, and close target |
+| `Cleanup.kt`, `Numbers.kt` | Deterministic filler/stutter removal and spoken numbers to digits |
+| `Insertion.kt` | Fits text to the cursor: spacing, mid-sentence capitalization, trailing period |
+| `SpeedTest.kt` | Benchmarks the offline model on a sample recording |
+| `MainActivity.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` | Engine & AI settings, personal dictionary, searchable history with Fix & learn, try-it box |
+| `History.kt` | Dictation history as fsynced JSON lines in app-private storage |
+| `State.kt`, `Theme.kt` | Shared state, Material 3 / AMOLED theme, and preferences |
 
 ## License
 

@@ -1,8 +1,8 @@
 # Murmur
 
-Private, on-device voice typing for Android with a floating bubble (Wispr Flow style).
-Speech recognition runs fully offline, on the NPU on Snapdragon phones. Built and run on the
-phone (OnePlus 15, Termux).
+Fast AI voice typing for Android with a floating bubble (Wispr Flow style): Hybrid Groq Cloud
+(`whisper-large-v3` + `qwen/qwen3.8-27b` Smart AI cleanup) with automatic offline fallback on the
+Snapdragon NPU or CPU. Built and run on the phone (OnePlus 15, Termux).
 
 ## Build & run
 - `./run.sh` — builds, installs over adb (`localhost:5555`) and launches. After a reboot adb TCP
@@ -43,8 +43,8 @@ phone (OnePlus 15, Termux).
 - `PersonalMemory.kt` — personal vocabulary & `wrong → right` correction rules (`files/memory.json`), Whisper prompt biasing, LLM memory context, deterministic replacement, and word-diff edit learning.
 - `Engine.kt` — loads the offline Nemotron model once; `Transcriber` streams audio and returns running text.
 - `DictationService.kt` — microphone foreground service: instant Ready in Hybrid Cloud mode, progressive chunking for long dictations, automatic offline fallback on the recorded buffer, saves to history.
-- `BubbleService.kt` — accessibility service: two fixed-size non-resizing overlay windows (`dotRoot` 60dp + `pillRoot` 280dp, eliminating SurfaceFlinger resize glitches), universal text insertion, cursor context extraction, passive post-dictation edit auto-learning.
-- `Bubble.kt` — `BubbleDot`, `BubblePill` (single normalized `Animatable` progress from exact `dotOffsetPx`), `Waveform`, `CloseTarget`.
+- `BubbleService.kt` — accessibility service: two fixed-size non-resizing overlay windows (`dotRoot` 60dp + `pillRoot` 168dp, eliminating SurfaceFlinger resize glitches), universal text insertion, cursor context extraction, passive post-dictation edit auto-learning.
+- `Bubble.kt` — `BubbleDot`, compact `152dp` `BubblePill` (single normalized `Animatable` progress from exact `dotOffsetPx`), 60 fps 9-bar `VoiceEqualizer`, `Waveform`, `CloseTarget`.
 - `MainActivity.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` — Engine & AI settings, Groq key setup/test, personal dictionary, fix-and-learn history, try-it box, speed test.
 - `Cleanup.kt`, `Numbers.kt` — deterministic filler/stutter removal and spoken numbers to digits.
 - `Insertion.kt` — fits the transcript to the text around the cursor (spacing, capitals, period).

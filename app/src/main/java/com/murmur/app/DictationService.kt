@@ -852,11 +852,11 @@ class DictationService : Service() {
         return sqrt(sum / chunk.size).toFloat()
     }
 
-    /** Loudness of a chunk mapped to 0..1: room noise stays near 0, normal speech fills it. */
+    /** Loudness of a chunk mapped to 0..1: room noise stays near 0, normal speech drives bars vividly. */
     private fun level(chunk: FloatArray): Float {
         val db = 20 * log10(rms(chunk) + 1e-6)
-        val x = ((db + 50) / 40).toFloat().coerceIn(0f, 1f)
-        return x * x
+        val x = ((db + 52) / 34).toFloat().coerceIn(0f, 1f)
+        return x * sqrt(x)
     }
 
     private fun notification(): Notification {

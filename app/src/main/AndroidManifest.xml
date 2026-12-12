@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <permission android:name="com.murmur.app.beta.permission.SNAP" android:protectionLevel="signature" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -9,6 +10,7 @@
 
     <!-- Lets history show app names ("WhatsApp") for the apps Murmur typed into -->
     <queries>
+        <package android:name="com.murmur.snap" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
@@ -41,11 +43,14 @@
             </intent-filter>
         </activity>
 
-        <!-- Only the tile can launch this recorder. Keep the previous app underneath it. -->
+        <activity android:name=".SnapKeyActivity" android:exported="false" />
+
+        <!-- External launches require the same signing certificate. -->
         <activity
             android:name=".QuickDictateActivity"
             android:excludeFromRecents="true"
-            android:exported="false"
+            android:exported="true"
+            android:permission="com.murmur.app.beta.permission.SNAP"
             android:launchMode="singleTask"
             android:taskAffinity="${applicationId}.quick"
             android:theme="@style/Theme.Murmur.Quick" />

@@ -10,6 +10,26 @@ The beta installs alongside the original app under `com.murmur.app.beta`. Keys, 
 4. For direct typing choose **Enable keyboard**, then enable **Murmur Voice** in Android keyboard settings. Android displays a keyboard trust warning. Keep your usual keyboard enabled. Switch to Murmur in a text field, dictate and tap **Finish** to insert and switch back. If your phone restricts microphone startup, tap **Enable mic** in Murmur first.
 5. For manual paste, add **Quick Dictate** from the Quick Settings edit menu. Tapping the tile starts recording when unlocked and configured. Tap **Finish & copy** to return, then paste into the field. This works with Gboard and requires no keyboard change. If recording ends automatically, choose **Copy and return** to copy the result.
 
+## OnePlus Snap Key (Beta 4)
+
+The optional **Murmur Key** companion for Android 13+ uses the OnePlus 15 ColorOS 17 system marker `KEYCODE_ACTION_BUTTON_CLICK` and scan code 735. We measured this event on a CPH2745. Other phones or updates may use a different marker. Leave Snap Key set to **No action**.
+
+1. Install the signed Murmur Beta update first and then Murmur Key signed by the same certificate. The recorder checks the signature permission on external launches.
+2. The companion requires a one-time development grant of `android.permission.READ_LOGS` to the package `com.murmur.snap`. This is a powerful permission to read potentially sensitive device logs. Skip this setup if you prefer to use Quick Dictate from Quick Settings.
+3. Open Murmur Key and allow **Display over other apps** so the button can launch Murmur while another app is in front. The helper draws no floating windows. This special access can still affect banking apps.
+4. Tap **Start listening**, allow notifications for a Stop action, and confirm the Android log access prompt if shown. After a restart or if ColorOS stops the service, reopen the helper and start it again.
+5. With the phone unlocked, press and release once to open Quick Dictate. When listening, press and release again to finish, copy and return. Paste using Gboard. The first press starts microphone capture in the visible recorder and the helper ignores presses on the lock screen.
+
+The companion has no network or microphone permission. Its log reader selects two system input tags and a specific key marker. It verifies system UID, scan code, release time and duplicates, and sends a fixed action with no log content. It keeps only counters and timing in memory. The main Murmur app never receives a log permission. To pause detection tap **Stop listening**. To remove all helper grants, uninstall only **Murmur Key**. Murmur Beta stays installed.
+
+## Foreground-only Snap Key test (without the companion)
+
+With the phone's Snap Key set to **No action**, open **Murmur → Settings → Test Snap Key → Start test**. Press and release twice, one second apart. If no press registers, try holding for two seconds and releasing. The 15-second check only sees key events delivered to this window. It needs no Accessibility service, device logs, debugging connection or microphone access.
+
+After two matching presses, **Enable in Murmur** saves the device-local key and scan codes. Return to Murmur’s home screen, press once to open Quick Dictate and press again while listening to finish and copy. You can also finish with the on-screen button. Select **Remove shortcut** on the test screen to clear the mapping.
+
+The foreground-only test cannot launch Murmur from other apps. Use the Quick Dictate tile with Gboard if the phone handles the key itself or you need to start from another app.
+
 ## Data and behavior
 
 - Gemini Transcribe 1 with Smart formatting is the default. Live streams audio and can retry the full recording through Gemini. Exact uses verbatim mode with local dictionary corrections. Select text and tap **Edit** on the keyboard to send it for voice editing.
@@ -27,6 +47,9 @@ Run these commands in PowerShell 7.
 ```powershell
 .\gradlew.bat :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
 .\scripts\sign-beta.ps1
+# Optional signed companion
+.\gradlew.bat :snap:testReleaseUnitTest :snap:lintRelease :snap:assembleRelease
+.\scripts\sign-beta.ps1 -Module snap
 ```
 
 Find the signed file at `app/build/outputs/apk/release/Murmur-Beta.apk`. The script reuses a local beta signing key. Keep the files under `%LOCALAPPDATA%\Murmur\AndroidBetaSigning` private and backed up. Windows DPAPI protects the password file for the current Windows user. Changing the signing key prevents in-place updates.

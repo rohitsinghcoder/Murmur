@@ -5,6 +5,7 @@ import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -20,7 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 
-/** The unexported, transient task launched by a deliberate Quick Settings tap. */
+/** Transient recorder launched by the tile, an in-app button or the signed companion. */
 class QuickDictateActivity : ComponentActivity() {
     private var firstFocus = true
     private var waiting by mutableStateOf(false)
@@ -106,10 +107,7 @@ class QuickDictateActivity : ComponentActivity() {
                                 problem?.let { Panel { Text(it, color = Color.White) } }
                                 Recorder(state, provider, true, waiting || copying, quick = true,
                                     cancel = ::exitRecorder) {
-                                    if (recording) {
-                                        copying = true
-                                        DictationService.instance?.finish()
-                                    } else startRecorder()
+                                    if (recording) finishRecording() else startRecorder()
                                 }
                             }
                         }
@@ -117,6 +115,25 @@ class QuickDictateActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action != "com.murmur.app.beta.SNAP" || isFinishing ||
+            getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
+        if (recording) finishRecording()
+        else if (focused && result != null) copyAndReturn(result.orEmpty())
+    }
+
+    private fun finishRecording() {
+        if (!recording || copying || Murmur.state.value.phase != Phase.Listening) return
+        copying = true
+        DictationService.instance?.finish()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (focused && !isFinishing && SnapKey.handle(this, event, ::finishRecording)) return true
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

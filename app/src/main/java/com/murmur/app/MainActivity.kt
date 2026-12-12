@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -40,6 +41,15 @@ import kotlin.math.*
 
 class MainActivity : ComponentActivity() {
     private var resumeCount by mutableIntStateOf(0)
+    private var homeVisible = false
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (homeVisible && hasWindowFocus() && !Murmur.state.value.phase.isActive &&
+            SnapKey.handle(this, event) {
+                startActivity(Intent(this, QuickDictateActivity::class.java))
+            }) return true
+        return super.onKeyDown(keyCode, event)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -47,7 +57,9 @@ class MainActivity : ComponentActivity() {
             var theme by remember { mutableStateOf(Prefs.theme(this)) }
             MurmurTheme(theme) {
                 Surface(Modifier.fillMaxSize()) {
-                    Dashboard(resumeCount, theme) { theme = it; Prefs.setTheme(this, it) }
+                    Dashboard(resumeCount, theme,
+                        onTheme = { theme = it; Prefs.setTheme(this, it) },
+                        onHomeVisible = { homeVisible = it })
                 }
             }
         }
@@ -62,7 +74,7 @@ class MainActivity : ComponentActivity() {
 private enum class Page { Home, History, Dictionary, Settings }
 
 @Composable
-private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Unit) {
+private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Unit, onHomeVisible: (Boolean) -> Unit) {
     val ctx = LocalContext.current
     val state by Murmur.state.collectAsState()
     val history by History.items.collectAsState()
@@ -73,6 +85,7 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
     var page by rememberSaveable { mutableStateOf(Page.Home) }
     var waiting by remember { mutableStateOf(false) }
     var retrying by remember { mutableStateOf(false) }
+    SideEffect { onHomeVisible(page == Page.Home && !waiting && !retrying) }
     val provider = remember(page) { Prefs.provider(ctx) }
     val model by ModelInstaller.status.collectAsState()
     val configured = remember(page, model) { if (provider == Provider.Offline) Engine.isModelInstalled(ctx) else Prefs.useCloud(ctx) }

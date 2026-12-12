@@ -1,11 +1,17 @@
 # Run with PowerShell 7 on Windows after :app:assembleRelease.
 param(
     [string]$Sdk = "$env:LOCALAPPDATA\Android\Sdk",
-    [string]$Output = "$PSScriptRoot\..\app\build\outputs\apk\release\Murmur-Beta.apk"
+    [ValidateSet("app", "snap")][string]$Module = "app",
+    [string]$Output
 )
 $ErrorActionPreference = "Stop"
 $tools = Join-Path $Sdk "build-tools\36.0.0"
-$inputApk = Join-Path $PSScriptRoot "..\app\build\outputs\apk\release\app-release-unsigned.apk"
+$release = Join-Path $PSScriptRoot "..\$Module\build\outputs\apk\release"
+$inputApk = Join-Path $release "$Module-release-unsigned.apk"
+if (!$Output) {
+    $filename = if ($Module -eq "snap") { "Murmur-Key.apk" } else { "Murmur-Beta.apk" }
+    $Output = Join-Path $release $filename
+}
 if (!(Test-Path -LiteralPath $inputApk)) { throw "Build the release APK first." }
 $folder = Join-Path $env:LOCALAPPDATA "Murmur\AndroidBetaSigning"
 $store = Join-Path $folder "beta.p12"

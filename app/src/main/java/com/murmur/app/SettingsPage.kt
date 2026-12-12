@@ -108,6 +108,22 @@ internal fun SettingsPage(theme: ThemeMode, onTheme: (ThemeMode) -> Unit, keyboa
             }
             item {
                 Panel {
+                    Text("Snap Key", fontWeight = FontWeight.SemiBold)
+                    val helper = ctx.packageManager.getLaunchIntentForPackage("com.murmur.snap")
+                    if (helper != null && ctx.packageManager.checkSignatures(ctx.packageName, "com.murmur.snap") ==
+                        android.content.pm.PackageManager.SIGNATURE_MATCH) {
+                        Caption("Use Murmur Key to start dictation from other apps. Press again to finish and copy, then paste with Gboard.")
+                        FilledTonalButton(onClick = { ctx.startActivity(helper) }) { Text("Open Murmur Key") }
+                    } else {
+                        Caption("Check whether your phone sends side button presses to Murmur.")
+                        FilledTonalButton(onClick = {
+                            ctx.startActivity(Intent(ctx, SnapKeyActivity::class.java))
+                        }) { Text("Test Snap Key") }
+                    }
+                }
+            }
+            item {
+                Panel {
                     Text("Dictate in other apps", fontWeight = FontWeight.SemiBold)
                     Caption("Keep Gboard selected. Tap Quick Dictate in Quick Settings to start recording, then Finish & copy. Paste in your app.")
                     if (Build.VERSION.SDK_INT >= 33) {

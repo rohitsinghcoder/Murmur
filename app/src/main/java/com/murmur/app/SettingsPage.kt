@@ -38,7 +38,13 @@ private fun <T> Choices(values: List<T>, selected: T, name: (T) -> String, chang
 }
 
 @Composable
-internal fun SettingsPage(theme: ThemeMode, onTheme: (ThemeMode) -> Unit, keyboard: Boolean, back: () -> Unit) {
+internal fun SettingsPage(
+    theme: ThemeMode,
+    onTheme: (ThemeMode) -> Unit,
+    keyboard: Boolean,
+    back: () -> Unit,
+    openPermissions: () -> Unit,
+) {
     val ctx = LocalContext.current
     var provider by remember { mutableStateOf(Prefs.provider(ctx)) }
     var language by remember { mutableStateOf(Prefs.language(ctx)) }
@@ -176,10 +182,13 @@ internal fun SettingsPage(theme: ThemeMode, onTheme: (ThemeMode) -> Unit, keyboa
             }
             item {
                 Panel {
-                    Text("Local data", fontWeight = FontWeight.SemiBold)
+                    Text("Local data & permissions", fontWeight = FontWeight.SemiBold)
                     Caption("History and your dictionary stay in the app. A failed clip is kept for retry until you retry, discard it or another clip fails.")
-                    TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.fromParts("package", ctx.packageName, null))) }) { Text("App permissions") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(onClick = openPermissions) { Text("Setup & permissions") }
+                        TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", ctx.packageName, null))) }) { Text("App info") }
+                    }
                 }
             }
         }

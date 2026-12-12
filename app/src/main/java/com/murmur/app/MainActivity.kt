@@ -71,7 +71,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Page { Home, History, Dictionary, Settings }
+private enum class Page { Home, History, Dictionary, Settings, Permissions }
 
 @Composable
 private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Unit, onHomeVisible: (Boolean) -> Unit) {
@@ -142,7 +142,7 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
             DictationService.instance?.listen { }
         } else if (state.phase == Phase.Off && state.error != null) waiting = false
     }
-    BackHandler(page != Page.Home) { page = Page.Home }
+    BackHandler(page != Page.Home) { page = if (page == Page.Permissions) Page.Settings else Page.Home }
     Box(Modifier.fillMaxSize().safeDrawingPadding()) {
         when (page) {
             Page.History -> HistoryScreen(history, loaded, time, { page = Page.Home },
@@ -151,7 +151,8 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
                 autoLearn = it
                 Prefs.setAutoLearn(ctx, it)
             }, { page = Page.Home }, ::notify)
-            Page.Settings -> SettingsPage(theme, onTheme, keyboard, { page = Page.Home })
+            Page.Settings -> SettingsPage(theme, onTheme, keyboard, { page = Page.Home }, { page = Page.Permissions })
+            Page.Permissions -> PermissionsScreen(resume, keyboard, { page = Page.Settings }, { page = Page.Settings })
             Page.Home -> LazyColumn(
                 Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),

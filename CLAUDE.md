@@ -55,6 +55,7 @@ Snapdragon NPU or CPU. Built and run on the phone (OnePlus 15, Termux).
 - `State.kt`, `Theme.kt` — shared dictation state, theme and preferences (`EngineMode`, `CleanupStyle`, `CloudModel`, `autoAdaptTone`, encrypted Groq API key via Settings or gitignored `local.properties` `murmur.groqApiKey`).
 
 ## Device quirks (OnePlus)
-- adb `pm grant` and `screenrecord` are blocked; `run-as` works for debug builds.
+- adb `pm grant` and `screenrecord` are blocked unless Developer options → **Disable permission monitoring** (or **Disable system optimization**) is temporarily toggled ON for the one-time `pm grant`, then turned back OFF.
 - Android 14+: accessibility services and overlays are NOT exempt from the background mic
   restriction — hence the "Start" step.
+- **ColorOS 17 / Android 17 (OnePlus 15 CPH2745) background launch requirement:** When **Disable permission monitoring** is OFF (normal daily use), ColorOS's `BackgroundActivityStartControllerExtImpl` blocks `com.murmur.snap` from launching `com.murmur.app.beta`'s `QuickDictateActivity` (`checkBackgroundActivityPermission deny!` / `BAL_BLOCK`) even if `SYSTEM_ALERT_WINDOW` is granted and `KeyService` counts presses. Users MUST enable **Settings → Apps → Special app access → Display pop-ups while running in the background** for **Murmur Key** (and **Murmur Beta**). Both this toggle and `READ_LOGS` persist across reboots and same-cert in-place updates; after a reboot, just reopen **Murmur Key → Start listening**.

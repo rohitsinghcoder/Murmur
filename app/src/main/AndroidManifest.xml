@@ -53,6 +53,7 @@
             android:permission="com.murmur.app.beta.permission.SNAP"
             android:launchMode="singleTask"
             android:taskAffinity="${applicationId}.quick"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
             android:theme="@style/Theme.Murmur.Quick" />
 
         <!-- Signature-protected IPC bridge for finishing an active Quick Dictate session cleanly. -->

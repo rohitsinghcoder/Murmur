@@ -85,11 +85,54 @@ class KeyActivity : Activity() {
                 check = line("", 13f, dim, false, 14)
             }
             line("Before you start", 18f, paper, true, 30)
-            line("Leave Snap Key set to No action. Android may ask for one-time access to device logs when you start. You can stop here at any time.", 15f, dim, false, 8)
+            line("Leave Snap Key set to No action. On OnePlus / ColorOS, also allow Settings → Apps → Special app access → Display pop-ups while running in the background for Murmur Key and Murmur Beta. Android may ask for one-time access to device logs when you start. You can stop here at any time.", 15f, dim, false, 8)
+            line("Quick setup shortcuts", 18f, paper, true, 24)
+            line("Jump straight to Android settings if a permission or ColorOS background toggle ever needs checking.", 15f, dim, false, 8)
+            shortcut("Display over other apps") {
+                openSafe(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")), packageName)
+            }
+            shortcut("Murmur Key app info (pop-ups & battery)") {
+                openAppInfo(packageName)
+            }
+            shortcut("Murmur Beta app info (pop-ups & battery)") {
+                openAppInfo(KeyService.APP)
+            }
+            shortcut("Battery optimization settings") {
+                openSafe(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), packageName)
+            }
             line("On this phone", 18f, paper, true, 24)
             line("Log access is sensitive. This helper filters for Snap Key events, saves no logs and has no microphone or internet permission. Display over other apps lets it open Murmur while you’re in another app. It draws no floating button.", 15f, dim, false, 8)
         }
         setContentView(scroll)
+    }
+
+    private fun LinearLayout.shortcut(label: String, onClick: () -> Unit) {
+        val btn = Button(this@KeyActivity).apply {
+            text = label
+            isAllCaps = false
+            textSize = 14f
+            setTextColor(paper)
+            background = box(Color.rgb(42, 41, 39), 18)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setOnClickListener { onClick() }
+        }
+        addView(btn, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+    }
+
+    private fun openSafe(intent: Intent, fallbackPkg: String) {
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            openAppInfo(fallbackPkg)
+        }
+    }
+
+    private fun openAppInfo(pkg: String) {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", pkg, null)))
+        } catch (_: Exception) {
+        }
     }
 
     private fun next() {

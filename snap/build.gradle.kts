@@ -12,8 +12,8 @@ android {
         applicationId = "com.murmur.snap"
         minSdk = 33
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2-beta"
+        versionCode = 4
+        versionName = "1.3-beta"
     }
 
     compileOptions {

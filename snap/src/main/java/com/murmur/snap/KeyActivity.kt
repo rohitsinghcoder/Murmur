@@ -85,7 +85,7 @@ class KeyActivity : Activity() {
                 check = line("", 13f, dim, false, 14)
             }
             line("Before you start", 18f, paper, true, 30)
-            line("Leave Snap Key set to No action. On OnePlus / ColorOS, also allow Settings → Apps → Special app access → Display pop-ups while running in the background for Murmur Key and Murmur Beta. Android may ask for one-time access to device logs when you start. You can stop here at any time.", 15f, dim, false, 8)
+            line("Leave Snap Key set to No action. On OnePlus / ColorOS, also allow Settings → Apps → Special app access → Display pop-ups while running in the background for Murmur Key and Murmur Beta. Stay on this screen until status says Listening for Snap Key, and tap Allow one-time access if Android asks. Tip: lock Murmur Key in Recent Apps so ColorOS camera cleanup does not close it.", 15f, dim, false, 8)
             line("Quick setup shortcuts", 18f, paper, true, 24)
             line("Jump straight to Android settings if a permission or ColorOS background toggle ever needs checking.", 15f, dim, false, 8)
             shortcut("Display over other apps") {
@@ -137,7 +137,7 @@ class KeyActivity : Activity() {
 
     private fun next() {
         when {
-            KeyService.active -> stopService(Intent(this, KeyService::class.java))
+            KeyService.state != KeyService.State.Off -> stopService(Intent(this, KeyService::class.java))
             !KeyService.paired(this) || !KeyService.logsAllowed(this) -> refresh()
             !Settings.canDrawOverlays(this) ->
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
@@ -152,7 +152,7 @@ class KeyActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == 1 && !KeyService.active && KeyService.paired(this) &&
+        if (requestCode == 1 && KeyService.state == KeyService.State.Off && KeyService.paired(this) &&
             KeyService.logsAllowed(this) && Settings.canDrawOverlays(this)) {
             startForegroundService(Intent(this, KeyService::class.java))
         }
@@ -163,12 +163,17 @@ class KeyActivity : Activity() {
         val logs = KeyService.logsAllowed(this)
         val overlay = Settings.canDrawOverlays(this)
         val (title, message, label) = when {
-            KeyService.active -> Triple("Listening for Snap Key", KeyService.message, "Stop listening")
-            !paired -> Triple("Murmur update needed", "Install the paired Murmur Beta 4 update first.", "Check again")
+            KeyService.state == KeyService.State.Listening -> Triple("Listening for Snap Key", KeyService.message, "Stop listening")
+            KeyService.state == KeyService.State.Authorizing -> Triple(
+                "Confirming log access…",
+                "Stay on this screen and tap Allow one-time access if Android prompts you.",
+                "Cancel",
+            )
+            !paired -> Triple("Murmur update needed", "Install the paired Murmur Beta update first.", "Check again")
             !logs -> Triple("Log access needed", "The one-time USB setup has not completed yet.", "Check again")
             !overlay -> Triple("Allow background launch", "Choose Murmur Key in Android’s list and allow display over other apps. Then come back here.", "Open Android settings")
             else -> Triple("Ready to start", if (KeyService.message == "Off")
-                "Allow log access when prompted. Press the key only when you want to record." else KeyService.message, "Start listening")
+                "Stay on this screen and tap Allow if prompted. Press the key only when you want to record." else KeyService.message, "Start listening")
         }
         if (title != status.text) status.text = title
         if (detail.text != message) detail.text = message
@@ -181,7 +186,8 @@ class KeyActivity : Activity() {
     private val update = object : Runnable {
         override fun run() {
             refresh()
-            handler.postDelayed(this, 800)
+            val delayMs = if (KeyService.state == KeyService.State.Authorizing) 250L else 800L
+            handler.postDelayed(this, delayMs)
         }
     }
 

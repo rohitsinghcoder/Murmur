@@ -67,4 +67,13 @@ class SnapPressTest {
         )) assertFalse(keys.accept(bad, 1200))
         assertTrue(keys.accept(e.replace("1000:", "system:"), 1200))
     }
+
+    @Test fun systemLogLineVerificationRejectsSelfOnlyAndHeaders() {
+        assertTrue(SnapPress.isSystemLogLine("W/ProcessStats( 1000: 4087): msg", 10603))
+        assertTrue(SnapPress.isSystemLogLine("I/ActivityManager(system: 4087): msg", 10603))
+        assertFalse(SnapPress.isSystemLogLine("--------- beginning of system", 10603))
+        assertFalse(SnapPress.isSystemLogLine("D/MurmurKey(10603: 9999): self log", 10603))
+        assertFalse(SnapPress.isSystemLogLine("I/SomeApp(10321: 1234): user app", 10603))
+        assertFalse(SnapPress.isSystemLogLine("", 10603))
+    }
 }

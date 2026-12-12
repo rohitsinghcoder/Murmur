@@ -14,19 +14,25 @@ import android.os.Process as AndroidProcess
 import android.os.SystemClock
 import android.provider.Settings
 import java.io.FileDescriptor
+import java.io.InputStream
 import java.io.PrintWriter
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class KeyService : Service() {
+    enum class State { Off, Authorizing, Listening }
+
     companion object {
         const val APP = "com.murmur.app.beta"
         private val BRIDGE_URI = Uri.parse("content://$APP.snap")
         private const val CHANNEL = "button"
         private const val STOP = "com.murmur.snap.STOP"
         private const val NOTE = 35
-        @Volatile var active = false
+        @Volatile var state = State.Off
             private set
+        val active: Boolean
+            get() = state == State.Listening
         @Volatile var count = 0
             private set
         @Volatile var launches = 0
@@ -61,7 +67,7 @@ class KeyService : Service() {
     }
     @Volatile private var closed = false
     @Volatile private var reader: Process? = null
-    private var running = false
+    @Volatile private var running = false
 
     override fun onBind(intent: Intent?) = null
 
@@ -70,7 +76,8 @@ class KeyService : Service() {
             shutdown("Off")
             return START_NOT_STICKY
         }
-        if (running || closed) return START_NOT_STICKY
+        if (running) return START_NOT_STICKY
+        closed = false
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Snap Key", NotificationManager.IMPORTANCE_LOW))
         count = 0
@@ -80,13 +87,13 @@ class KeyService : Service() {
         lastDetectMs = -1L
         lastDispatchMs = -1L
         lastBridgeStatus = "none"
-        message = "Waiting for a press"
+        state = State.Authorizing
+        message = "Confirming log access — tap Allow if prompted"
         startForeground(NOTE, notification())
         if (!paired(this) || !logsAllowed(this) || !Settings.canDrawOverlays(this)) {
             shutdown("Check setup and try again")
             return START_NOT_STICKY
         }
-        active = true
         running = true
         dispatcher.execute { warmUpTarget() }
         Thread({ observe() }, "murmur-key").start()
@@ -98,16 +105,81 @@ class KeyService : Service() {
         runCatching { contentResolver.call(BRIDGE_URI, "warmup", null, null) }
     }
 
+    private fun drainSilently(stream: InputStream) {
+        Thread({
+            runCatching {
+                val buf = ByteArray(512)
+                while (stream.read(buf) >= 0) {
+                    // Discard stderr so child process pipes never stall; never log or retain text.
+                }
+            }
+        }, "murmur-key-err").apply { isDaemon = true }.start()
+    }
+
+    /**
+     * Verifies that Android's LogcatManagerService actually granted system-UID log access
+     * (and did not silently downgrade logcat to self-only logs during a 60s decline cooldown).
+     */
+    private fun verifySystemLogAccess(): Pair<Boolean, Long> {
+        val started = SystemClock.uptimeMillis()
+        var probe: Process? = null
+        return try {
+            val p = ProcessBuilder("/system/bin/logcat", "-v", "brief", "-v", "uid", "-b", "system", "-d", "-t", "1").start()
+            probe = p
+            reader = p
+            if (closed) {
+                p.destroy()
+                return false to (SystemClock.uptimeMillis() - started)
+            }
+            drainSilently(p.errorStream)
+            val myUid = AndroidProcess.myUid()
+            var confirmed = false
+            p.inputStream.bufferedReader().use { input ->
+                while (!closed) {
+                    val line = input.readLine() ?: break
+                    if (SnapPress.isSystemLogLine(line, myUid)) confirmed = true
+                }
+            }
+            p.waitFor(2, TimeUnit.SECONDS)
+            confirmed to (SystemClock.uptimeMillis() - started)
+        } catch (_: Exception) {
+            false to (SystemClock.uptimeMillis() - started)
+        } finally {
+            probe?.destroy()
+            if (reader === probe) reader = null
+        }
+    }
+
     private fun observe() {
         AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_DISPLAY)
-        val detector = SnapPress(SystemClock.uptimeMillis())
+        var exitMessage = "Listening stopped. Reopen and allow log access."
         try {
-            // Match at source. No unfiltered stream, log files, microphone or network access.
+            val (approved, elapsedMs) = verifySystemLogAccess()
+            if (closed) return
+            if (!approved) {
+                exitMessage = if (elapsedMs < 2000L) {
+                    "Android blocked log access (likely a 60s cooldown after a missed prompt). Wait 60s, stay on this screen, and tap Start listening again."
+                } else {
+                    "Log access was not approved. Stay on this screen, tap Start listening, and tap Allow one-time access."
+                }
+                return
+            }
+
+            // Reuses the fresh LogcatManagerService approval. Match strictly at source.
+            val detector = SnapPress(SystemClock.uptimeMillis())
             val process = ProcessBuilder("/system/bin/logcat", "-v", "brief", "-v", "uid",
-                "-b", "main,system,events", "-T", "1", "-e", "KEYCODE_ACTION_BUTTON_CLICK",
+                "-b", "main,system", "-T", "1", "-e", "KEYCODE_ACTION_BUTTON_CLICK",
                 "KEYLOG_PhoneWindowManagerExtImpl:D", "KEYLOG_Notify:D", "*:S").start()
             reader = process
             if (closed) { process.destroy(); return }
+            drainSilently(process.errorStream)
+
+            state = State.Listening
+            message = "Ready — press Plus Key"
+            main.post {
+                if (!closed) getSystemService(NotificationManager::class.java).notify(NOTE, notification())
+            }
+
             process.inputStream.bufferedReader().use { input ->
                 while (!closed) {
                     val line = input.readLine() ?: break
@@ -115,7 +187,7 @@ class KeyService : Service() {
                     val event = detector.parse(line, received)
                     if (event != null) {
                         dispatcher.execute {
-                            if (!closed && SystemClock.uptimeMillis() - received < 1500) {
+                            if (!closed && SystemClock.uptimeMillis() - received < 2500) {
                                 dispatchPress(event, received)
                             }
                         }
@@ -126,7 +198,10 @@ class KeyService : Service() {
             // Never forward system log text or the process error stream.
         } finally {
             reader?.destroy()
-            main.post { if (!closed) shutdown("Listening stopped. Reopen and allow log access.") }
+            reader = null
+            running = false
+            val finalMsg = exitMessage
+            main.post { if (!closed) shutdown(finalMsg) }
         }
     }
 
@@ -201,9 +276,11 @@ class KeyService : Service() {
 
     private fun shutdown(status: String) {
         closed = true
-        active = false
+        running = false
+        state = State.Off
         message = status
         reader?.destroy()
+        reader = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -217,7 +294,7 @@ class KeyService : Service() {
 
     override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>) {
         writer.println(
-            "Murmur Key active=$active count=$count launches=$launches finishes=$finishes " +
+            "Murmur Key active=$active state=$state count=$count launches=$launches finishes=$finishes " +
                 "trigger=$lastTrigger detectMs=$lastDetectMs dispatchMs=$lastDispatchMs " +
                 "bridge=$lastBridgeStatus status=$message"
         )

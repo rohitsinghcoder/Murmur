@@ -12,6 +12,22 @@ internal data class PressEvent(
  * with an ACTION_UP fallback if a press only logs release.
  */
 internal class SnapPress(private val startedMs: Long) {
+    companion object {
+        private val systemHeader = Regex("""^[VDIWEF]/[^(\r\n]+\(\s*(\d+|system|root)\s*:""")
+
+        /**
+         * Returns true only if [line] carries a system-UID log header (not this app's own UID).
+         * Inspects only the brief+uid prefix; never retains or forwards message text.
+         */
+        fun isSystemLogLine(line: String, myUid: Int): Boolean {
+            val m = systemHeader.find(line) ?: return false
+            val token = m.groupValues[1]
+            if (token == "system" || token == "root") return true
+            val uid = token.toIntOrNull() ?: return false
+            return uid != myUid && uid < 10_000
+        }
+    }
+
     private val writer = Regex("""^[VDIWEF]/KEYLOG_(?:PhoneWindowManagerExtImpl|Notify)\(\s*(?:1000|system)\s*:""")
     private val scan = Regex("""\bscanCode=735\b""")
     private val time = Regex("""\beventTime=(\d+)\b""")
@@ -29,7 +45,7 @@ internal class SnapPress(private val startedMs: Long) {
         // ColorOS logs the hardware timestamps in nanoseconds on the uptime clock.
         val eventMs = time.find(line)?.groupValues?.get(1)?.toLongOrNull()?.div(1_000_000) ?: return null
         val downMs = down.find(line)?.groupValues?.get(1)?.toLongOrNull()?.div(1_000_000) ?: return null
-        if (downMs < startedMs || eventMs < downMs || nowMs - eventMs !in -200L..1800L) return null
+        if (downMs < startedMs || eventMs < downMs || nowMs - eventMs !in -200L..3000L) return null
         if (isDown) {
             val repeatCount = repeat.find(line)?.groupValues?.get(1)?.toIntOrNull() ?: 0
             if (repeatCount > 0 || eventMs - downMs > 250L) return null

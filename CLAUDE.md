@@ -1,61 +1,53 @@
-# Murmur
+# Murmur Android (`codex/android-beta`)
 
-Fast AI voice typing for Android with a floating bubble (Wispr Flow style): Hybrid Groq Cloud
-(`whisper-large-v3` + `qwen/qwen3.8-27b` Smart AI cleanup) with automatic offline fallback on the
-Snapdragon NPU or CPU. Built and run on the phone (OnePlus 15, Termux).
+Fast AI dictation for Android with **Gboard kept as default**, **zero Accessibility service**, **no root**, and **no permanent debugging** (compatible with banking/payment apps like Google Pay, Axis Bank, and IRCTC).
 
-## Build & run
-- `./run.sh` — builds, installs over adb (`localhost:5555`) and launches. After a reboot adb TCP
-  mode must be re-enabled (connect via the Wireless debugging port, then `adb tcpip 5555`).
-- `app/libs/sherpa-onnx-1.13.8.aar` and the model are not in git: `scripts/fetch-deps.sh`
-  downloads both, `scripts/install-model.sh` copies the model onto the phone. README.md has the
-  full setup for other machines (`./gradlew installDebug`).
-- The Termux-only `aapt2` override lives in `~/.gradle/gradle.properties`, not the project,
-  so the project builds on a normal computer too.
-- After installing, open the app and tap **Start** (Android only allows the mic service to be
-  started from a visible activity).
+- **Main app (`com.murmur.app.beta`):** Gemini Transcribe 1 (Smart / Live) primary, Groq Whisper secondary, optional offline Snapdragon SM8850 NPU / CPU Nemotron fallback, Quick Dictate overlay, Quick Settings tile, and optional Murmur Voice keyboard. Never requests `READ_LOGS`, `SYSTEM_ALERT_WINDOW`, or Accessibility.
+- **Optional companion (`com.murmur.snap`, "Murmur Key"):** Offline OnePlus 15 Plus Key / Snap Key detector (`KEYCODE_ACTION_BUTTON_CLICK`, `scanCode=735`). Has **no** `INTERNET` or `RECORD_AUDIO` permission. Paired via signature-level permission `com.murmur.app.beta.permission.SNAP`.
 
-## Speech model
-- NVIDIA Nemotron Speech Streaming EN 0.6B, 560 ms chunks, int8
-  (`sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25`, sherpa-onnx `asr-models`
-  release). feat_dim 128.
-- Must live in the app's private `files/model/` (encoder/decoder/joiner `.onnx`, `tokens.txt`,
-  optional `sample.wav` for the speed test). Files pushed to `Android/data/...` are unreadable to
-  the app. `scripts/install-model.sh` pushes to /data/local/tmp and copies in with `run-as`.
+## Build & Sign (Windows PowerShell)
+- Use JDK 17, Android SDK platform 36, build-tools 36.0.0, and the local Gradle wrapper (`.\gradlew.bat`).
+- Release build + unit tests + lint:
+  ```powershell
+  .\gradlew.bat --console=plain --max-workers=4 :app:assembleRelease :app:testReleaseUnitTest :app:lintRelease :snap:assembleRelease :snap:testReleaseUnitTest :snap:lintRelease
+  .\scripts\sign-beta.ps1
+  .\scripts\sign-beta.ps1 -Module snap
+  ```
+- Keep signing files under `%LOCALAPPDATA%\Murmur\AndroidBetaSigning` private and unchanged (changing certs breaks in-place updates and signature pairing). Never commit APKs, signing material, `local.properties`, API keys, logs, or user text.
+- Update only changed packages with `adb -d install -r` — never uninstall or clear app data.
 
-## NPU (Snapdragon)
-- Optional second model: Nemotron 3.5 (multilingual) compiled for one Snapdragon chip as QNN
-  context binaries, in `files/model-npu/` (`encoder/decoder/joiner.bin`, `tokens.txt`, `soc.txt`
-  naming the chip). Used when `soc.txt` matches `Build.SOC_MODEL` and the user picks NPU.
-- `scripts/fetch-deps.sh --npu` builds `app/libs/sherpa-onnx-1.13.8-qnn.aar`: the plain AAR with
-  arm64 native code taken from sherpa-onnx's prebuilt QNN demo APK (no QNN AAR is published).
-  Gradle uses it when present. `jniLibs.useLegacyPackaging` is required (the DSP loads
-  `libQnnHtpV*Skel.so` from the native lib dir) and `modelType = "nemo_transducer"` is required.
-- Native QNN failures abort the process, so `Engine` writes an `npu_loading` flag before
-  loading; a load that never finished marks the NPU failed and the CPU model is used.
-- Measured on SM8850 (6.6 s clip): NPU ~2.0 s wall / ~0.3 s CPU time; CPU ~1.2 s wall /
-  ~5 s CPU time. NPU output had slightly less punctuation on that clip.
-- `scripts/benchmark.sh [runs] [wav]` (debug builds) compares both backends via logcat.
+## Key Architecture (`app/` & `snap/`)
+- `QuickDictateActivity.kt` — Translucent `singleTask` (`taskAffinity="${applicationId}.quick"`) recorder overlay with `windowSoftInputMode="stateAlwaysHidden|adjustNothing"`, 1ms transparent OS transition XMLs (`res/anim/quick_enter.xml`, `quick_exit.xml`), GPU 110ms enter / 75ms exit animations, and immediate `onCreate()` mic startup when `DictationService` is already `Ready` (~63 ms press-to-frame on OnePlus 15).
+- `SnapBridge.kt` — Signature-protected `ContentProvider` (`content://com.murmur.app.beta.snap`). Handles 2nd-press finish directly in-process over Binder (idempotent via `SnapSignalGate`, avoids background `startActivity` on active sessions), supports non-mic `warmup`, and tracks numeric-only `SnapMetrics` (never stores user text).
+- `DictationService.kt` — Foreground microphone service (`FOREGROUND_SERVICE_MICROPHONE`) driving Gemini Smart/Live, Groq Whisper, and offline Nemotron (`Engine.kt`).
+- `SecurePrefs.kt` & `Theme.kt` (`Prefs`) — Hardware Android Keystore AES-256-GCM key encryption with in-memory ciphertext-keyed caching (avoids repeated main-thread Keystore IPC during Quick Dictate startup).
+- `PermissionsScreen.kt` — Secluded **Settings → Local data & permissions → Setup & permissions** live checklist with 1-tap Settings deep links for both `com.murmur.app.beta` and `com.murmur.snap`.
+- `snap/.../SnapPress.kt` — Strict system-UID (`1000`/`system`) detector for `KEYLOG_PhoneWindowManagerExtImpl` and `KEYLOG_Notify` (`KEYCODE_ACTION_BUTTON_CLICK`, `scanCode=735`). Triggers immediately on `ACTION_DOWN` (ignoring duplicates, repeats, and the matching `ACTION_UP`), with `ACTION_UP` fallback. Includes `isSystemLogLine()` to verify real system-UID log access.
+- `snap/.../KeyService.kt` & `KeyActivity.kt` — Foreground service (`specialUse`, `START_NOT_STICKY`, no boot receiver). Verifies system-UID log access (`logcat -b system -d -t 1`) before entering `State.Listening` and spawning the single filtered `KEYLOG_*` logcat stream.
 
-## Layout (`app/src/main/java/com/murmur/app/`)
-- `GroqClient.kt` — Groq Cloud STT (`whisper-large-v3` ↔ `whisper-large-v3-turbo`), Smart AI cleanup (`qwen/qwen3.8-27b` `reasoning_effort=none` ↔ `openai/gpt-oss-20b`), in-place Voice-Edit, per-model 429 cooldown caching, live quota `StateFlow`, TLS warm-up, hallucination & assistant-reply guards.
-- `SecurePrefs.kt` — Android Keystore AES-256-GCM encryption for `groq_api_key` at rest (auto-migrates legacy plaintext).
-- `AudioEncoder.kt` — RMS silence trimming, quiet-speech normalization, WAV (<=8 s) & hardware AAC M4A (>8 s) upload packing.
-- `PersonalMemory.kt` — personal vocabulary & `wrong → right` correction rules (`files/memory.json`), Whisper prompt biasing, LLM memory context, deterministic replacement, and word-diff edit learning.
-- `Engine.kt` — loads the offline Nemotron model once; `Transcriber` streams audio and returns running text.
-- `DictationService.kt` — foreground mic service: instant Ready in Hybrid Cloud mode, progressive chunking, Voice-Edit mode, per-app tone adaptation, automatic offline fallback, failed-recording WAV retry cache (`cacheDir/last_failed.wav`).
-- `BubbleService.kt` — accessibility service: two fixed-size non-resizing overlay windows (`dotRoot` 60dp + `pillRoot` 168dp), tap-to-toggle + hold-to-talk (slide to cancel), highlighted-selection Voice-Edit, universal text insertion, cursor context extraction, passive post-dictation edit auto-learning.
-- `Bubble.kt` — `BubbleDot` (unified tap/hold/drag gesture handler), compact `152dp` `BubblePill` (violet Voice-Edit accent), 60 fps 9-bar `VoiceEqualizer`, `Waveform`, `CloseTarget`.
-- `MurmurTileService.kt`, `QuickStartActivity.kt` — Quick Settings tile + transparent 1-frame activity to start `DictationService` on Android 14+.
-- `MainActivity.kt`, `HomeCards.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` — collapsible setup, Engine & AI settings, retry banner, personal dictionary, fix-and-learn history, try-it box, speed test.
-- `Cleanup.kt`, `Numbers.kt` — deterministic filler/stutter removal and spoken numbers to digits.
-- `Insertion.kt` — fits the transcript to the text around the cursor (spacing, capitals, period).
-- Unit tests (`Cleanup`, `Numbers`, `Insertion`, `AudioEncoder`, `PersonalMemory`, `GroqClient`) are plain JVM; `./gradlew testDebugUnitTest`.
-- `History.kt` — dictation history as JSON lines in app-private storage (fsynced atomic rewrites).
-- `State.kt`, `Theme.kt` — shared dictation state, theme and preferences (`EngineMode`, `CleanupStyle`, `CloudModel`, `autoAdaptTone`, encrypted Groq API key via Settings or gitignored `local.properties` `murmur.groqApiKey`).
+## Critical Device Quirks — OnePlus 15 (CPH2745, ColorOS 17 / Android 17, API 37)
+Read these before debugging any Snap Key or background launch issue:
 
-## Device quirks (OnePlus)
-- adb `pm grant` and `screenrecord` are blocked unless Developer options → **Disable permission monitoring** (or **Disable system optimization**) is temporarily toggled ON for the one-time `pm grant`, then turned back OFF.
-- Android 14+: accessibility services and overlays are NOT exempt from the background mic
-  restriction — hence the "Start" step.
-- **ColorOS 17 / Android 17 (OnePlus 15 CPH2745) background launch requirement:** When **Disable permission monitoring** is OFF (normal daily use), ColorOS's `BackgroundActivityStartControllerExtImpl` blocks `com.murmur.snap` from launching `com.murmur.app.beta`'s `QuickDictateActivity` (`checkBackgroundActivityPermission deny!` / `BAL_BLOCK`) even if `SYSTEM_ALERT_WINDOW` is granted and `KeyService` counts presses. Users MUST enable **Settings → Apps → Special app access → Display pop-ups while running in the background** for **Murmur Key** (and **Murmur Beta**). Both this toggle and `READ_LOGS` persist across reboots and same-cert in-place updates; after a reboot, just reopen **Murmur Key → Start listening**.
+1. **One-time `READ_LOGS` grant requires temporary Developer toggle:**
+   - `adb -d shell pm grant com.murmur.snap android.permission.READ_LOGS` is blocked by ColorOS unless Developer options → **Disable permission monitoring** (also called **Disable system optimization**) is temporarily toggled **ON** during the grant, then switched back **OFF**.
+   - Once granted, `READ_LOGS` persists across reboots and same-cert in-place updates (only uninstalling resets it).
+
+2. **ColorOS 17 `BackgroundActivityStartControllerExtImpl` blocks launches when "Disable permission monitoring" is OFF:**
+   - Even when **Display over other apps** (`SYSTEM_ALERT_WINDOW`) is allowed on `com.murmur.snap` and presses increment `KeyService.count`, ColorOS logs `BackgroundActivityStartControllerExtImpl: checkBackgroundActivityPermission deny!` / `BAL_BLOCK` unless **Settings → Apps → Special app access → Display pop-ups while running in the background** (`appop: BACKGROUND_START_ACTIVITY`) is enabled for **Murmur Key** (and **Murmur Beta**).
+   - Both `SYSTEM_ALERT_WINDOW` and `BACKGROUND_START_ACTIVITY` persist across reboots and in-place updates.
+   - **Murmur Beta** intentionally does NOT declare `SYSTEM_ALERT_WINDOW` (so it does not appear under "Display over other apps" — that is by design).
+
+3. **Android 13–17 `LogcatManagerService` one-time consent & silent self-only downgrade trap:**
+   - Android shows `LogAccessDialogActivity` ("Allow one-time access") per logcat session.
+   - If the user leaves `KeyActivity` before tapping **Allow**, `LogAccessDialogActivity` auto-destroys (`!mAppVisible`) and puts `com.murmur.snap` into Android's **60-second `STATUS_DECLINED` cooldown**.
+   - During that cooldown (or if declined), `logd` can keep `/system/bin/logcat` alive with **0 system-UID events** (silently downgraded to self-only UID `10603`).
+   - **Never** report `Listening` before verifying real system-UID log output! `KeyService.verifySystemLogAccess()` probes `-b system -d -t 1` for a system UID (`< 10000`, `!= myUid`) first, keeps the UI on **"Confirming log access…"** until verified, and fails loudly with clear cooldown guidance if denied.
+   - Never bypass the user consent dialog. After a reboot or app update, just open **Murmur Key → tap Start listening** and stay on that screen until it switches to **Listening for Snap Key**.
+
+4. **ColorOS camera memory cleanup (`cameraLowFree`):**
+   - Heavy camera use can trigger ColorOS `OTHER KILLS BY SYSTEM` (`grp(cameraLowFree)`) against background foreground services. Locking **Murmur Key** in Recent Apps + allowing background battery activity helps keep it alive; if killed, simply reopen **Murmur Key → Start listening** (no laptop needed).
+
+5. **Safe aggregate debugging (never collect raw device logs or user text):**
+   - Helper status: `adb -d shell "dumpsys activity service com.murmur.snap/.KeyService | grep 'Murmur Key active='"`
+   - Recorder latency metrics: `adb -d shell "dumpsys activity service com.murmur.app.beta/com.murmur.app.DictationService | grep -E 'DictationService|SnapMetrics'"`
+   - Permission/appop check: `adb -d shell "cmd appops get com.murmur.snap | grep -E 'SYSTEM_ALERT_WINDOW|BACKGROUND_START_ACTIVITY'"`

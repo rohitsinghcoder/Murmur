@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MODEL=sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25
-APP=com.murmur.app
+APP=com.murmur.app.beta
 tmp=/data/local/tmp/murmur
 
 adb shell pm path "$APP" >/dev/null || { echo "Murmur isn't installed; run ./gradlew installDebug first." >&2; exit 1; }

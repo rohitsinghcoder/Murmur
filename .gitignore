@@ -10,3 +10,8 @@ app/libs/*.aar
 
 # Downloaded by scripts/fetch-deps.sh
 models/
+
+*.jks
+*.keystore
+*.p12
+*.apk

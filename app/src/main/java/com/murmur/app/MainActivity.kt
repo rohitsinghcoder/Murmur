@@ -1,533 +1,308 @@
 package com.murmur.app
 
 import android.Manifest
-import android.app.Activity
-import android.content.ActivityNotFoundException
-import android.content.ComponentName
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.exclude
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBars
-import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.*
+import kotlin.math.*
 
 class MainActivity : ComponentActivity() {
-    private val resumeTick = mutableIntStateOf(0)
-    private val themeMode = mutableStateOf(ThemeMode.System)
+    private var resumeCount by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        themeMode.value = Prefs.theme(this)
-        lifecycleScope.launch(Dispatchers.IO) {
-            History.load(applicationContext)
-            PersonalMemory.load(applicationContext)
-            DictationService.refreshPendingRetry(applicationContext)
-        }
         setContent {
-            MurmurTheme(themeMode.value) {
-                MurmurApp(
-                    resumeTick = resumeTick.intValue,
-                    theme = themeMode.value,
-                    onTheme = {
-                        themeMode.value = it
-                        Prefs.setTheme(this, it)
-                    },
-                )
+            var theme by remember { mutableStateOf(Prefs.theme(this)) }
+            MurmurTheme(theme) {
+                Surface(Modifier.fillMaxSize()) {
+                    Dashboard(resumeCount, theme) { theme = it; Prefs.setTheme(this, it) }
+                }
             }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        resumeTick.intValue++
-        Prefs.setBubbleClosed(this, false)
+        resumeCount++
     }
 }
 
-private fun bubbleEnabled(ctx: Context): Boolean {
-    val enabled = Settings.Secure.getString(
-        ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES
-    ) ?: return false
-    val full = "${ctx.packageName}/${BubbleService::class.java.name}"
-    val short = "${ctx.packageName}/.BubbleService"
-    return enabled.split(':').any { it.equals(full, true) || it.equals(short, true) }
-}
+private enum class Page { Home, History, Dictionary, Settings }
 
-private fun openFirst(ctx: Context, intents: List<Intent>) {
-    for (intent in intents) {
-        try {
-            ctx.startActivity(intent)
-            return
-        } catch (_: ActivityNotFoundException) {
-        } catch (_: SecurityException) {
+@Composable
+private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Unit) {
+    val ctx = LocalContext.current
+    val state by Murmur.state.collectAsState()
+    val history by History.items.collectAsState()
+    val loaded by History.loaded.collectAsState()
+    val memory by PersonalMemory.snapshot.collectAsState()
+    val time = remember { android.text.format.DateFormat.getTimeFormat(ctx) }
+    var autoLearn by remember { mutableStateOf(Prefs.autoLearn(ctx)) }
+    var page by rememberSaveable { mutableStateOf(Page.Home) }
+    var waiting by remember { mutableStateOf(false) }
+    var retrying by remember { mutableStateOf(false) }
+    val provider = remember(page) { Prefs.provider(ctx) }
+    val model by ModelInstaller.status.collectAsState()
+    val configured = remember(page, model) { if (provider == Provider.Offline) Engine.isModelInstalled(ctx) else Prefs.useCloud(ctx) }
+    val imm = remember { ctx.getSystemService(InputMethodManager::class.java) }
+    val keyboard = remember(resume) { imm.enabledInputMethodList.any { it.packageName == ctx.packageName } }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    fun notify(message: String) = Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
+    fun copy(d: Dictation) { copyText(ctx, d.text) }
+    fun edit(d: Dictation, text: String) {
+        History.updateText(ctx, d.id, text)
+        val learned = if (autoLearn) PersonalMemory.learnFromEdit(ctx, d.text, text) else emptyList()
+        notify(if (learned.isEmpty()) "Saved" else "Learned " + learned.joinToString { it.display })
+    }
+    fun delete(d: Dictation) {
+        History.delete(ctx, d.id)
+        scope.launch {
+            if (snackbar.showSnackbar("Dictation deleted", "Undo", duration = SnackbarDuration.Short) ==
+                SnackbarResult.ActionPerformed) History.restore(ctx, d)
         }
     }
-}
+    fun start(record: Boolean) {
+        if (!configured) { page = Page.Settings; return }
+        Murmur.update { it.copy(error = null) }
+        waiting = record
+        runCatching { DictationService.start(ctx) }.onFailure {
+            waiting = false
+            notify("Open Murmur and allow microphone access.")
+        }
+    }
+    var recordAfterGrant by remember { mutableStateOf(false) }
+    val grant = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) start(recordAfterGrant)
+        else notify("Allow microphone access in Android app settings to dictate.")
+    }
+    fun activate(record: Boolean) {
+        if (!configured) { page = Page.Settings; return }
+        if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) start(record) else {
+            recordAfterGrant = record
+            grant.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
-private fun DictationState.withoutLive() = copy(levels = emptyList(), partial = "")
-
-internal class SpeedTestState {
-    var running by mutableStateOf(false)
-    var result by mutableStateOf<SpeedResult?>(null)
-    var error by mutableStateOf<String?>(null)
-
-    fun run() {
-        error = null
-        running = true
-        val started = DictationService.instance?.speedTest { r ->
-            running = false
-            r.onSuccess { result = it }.onFailure { error = it.message ?: it.toString() }
-        } == true
-        if (!started) running = false
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            History.load(ctx.applicationContext)
+            PersonalMemory.load(ctx.applicationContext)
+            DictationService.refreshPendingRetry(ctx.applicationContext)
+        }
+    }
+    LaunchedEffect(waiting, state.phase, state.error) {
+        if (waiting && state.phase == Phase.Ready) {
+            waiting = false
+            DictationService.instance?.listen { }
+        } else if (state.phase == Phase.Off && state.error != null) waiting = false
+    }
+    BackHandler(page != Page.Home) { page = Page.Home }
+    Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+        when (page) {
+            Page.History -> HistoryScreen(history, loaded, time, { page = Page.Home },
+                ::copy, ::edit, ::delete, { History.clear(ctx) })
+            Page.Dictionary -> DictionaryScreen(memory, autoLearn, {
+                autoLearn = it
+                Prefs.setAutoLearn(ctx, it)
+            }, { page = Page.Home }, ::notify)
+            Page.Settings -> SettingsPage(theme, onTheme, keyboard, { page = Page.Home })
+            Page.Home -> LazyColumn(
+                Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Logo(Modifier.size(34.dp, 32.dp))
+                        Spacer(Modifier.width(10.dp))
+                        Text("Murmur", fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold, letterSpacing = (-0.9).sp, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { page = Page.Settings }, enabled = !state.phase.isActive && !waiting && !retrying) {
+                            Icon(Icons.Default.Settings, "Settings")
+                        }
+                    }
+                }
+                item {
+                    Recorder(state, provider, configured, waiting || retrying) {
+                        if (state.phase == Phase.Listening) DictationService.instance?.finish() else activate(true)
+                    }
+                }
+                if (state.error != null) item { Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error) }
+                if (state.pendingRetryAudioMs != null && !state.phase.isActive) item {
+                    Panel {
+                        Text("A recording is saved for retry", fontWeight = FontWeight.SemiBold)
+                        Row {
+                            TextButton(enabled = !retrying, onClick = {
+                                retrying = true
+                                DictationService.retryPending(ctx) { result ->
+                                    retrying = false
+                                    result.onSuccess {
+                                        Murmur.update { s -> s.copy(error = null) }
+                                    }.onFailure { notify("Couldn’t transcribe. The clip is still saved.") }
+                                }
+                            }) { Text(if (retrying) "Retrying…" else "Retry") }
+                            TextButton(enabled = !retrying, onClick = { DictationService.dismissPendingRetry(ctx) }) {
+                                Text("Discard")
+                            }
+                        }
+                    }
+                }
+                if (!state.phase.isActive) item {
+                    Panel {
+                        Text("Voice keyboard", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                        Caption(when {
+                            !configured -> "Set up a transcription provider to start dictating."
+                            !keyboard -> "Type directly in apps, then return to your usual keyboard. No Accessibility service required."
+                            else -> "Switch to Murmur Voice to insert directly, or use Quick Dictate with Gboard."
+                        })
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = {
+                                when {
+                                    !configured -> page = Page.Settings
+                                    !keyboard -> ctx.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                                    else -> imm.showInputMethodPicker()
+                                }
+                            }) { Text(if (!configured) "Set up" else if (!keyboard) "Enable keyboard" else "Choose keyboard") }
+                            if (configured) TextButton(onClick = {
+                                if (state.phase == Phase.Off) activate(false) else DictationService.stop(ctx)
+                            }) { Text(if (state.phase == Phase.Off) "Enable mic" else "Turn off mic") }
+                        }
+                    }
+                }
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Recent", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { page = Page.Dictionary }) { Text("Dictionary") }
+                        TextButton(onClick = { page = Page.History }) { Text("See all") }
+                    }
+                }
+                if (loaded && history.isEmpty()) item {
+                    Panel { Caption("Your dictations will appear here. Tap to copy or hold to edit and share.") }
+                }
+                items(history.take(5), key = { it.id }) { d ->
+                    DictationRow(d, Modifier.fillMaxWidth(), time, { copy(d) }, { edit(d, it) }, { delete(d) })
+                }
+            }
+        }
+        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
     }
 }
 
 @Composable
-private fun MurmurApp(resumeTick: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Unit) {
+internal fun Panel(content: @Composable ColumnScope.() -> Unit) {
+    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().padding(19.dp), verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
+    }
+}
+
+@Composable
+internal fun Caption(text: String) {
+    Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+private val Coral = Color(0xFFFF885F)
+
+@Composable
+private fun Logo(modifier: Modifier) {
+    Canvas(modifier) {
+        val bars = 7
+        val step = size.width / bars
+        repeat(bars) { i ->
+            val x = (i + .5f) * step
+            val t = (i + .5f) / bars
+            val amplitude = .12f + .85f * sin(t * PI).toFloat().pow(2) * (.24f + .76f * abs(cos(t * 15.3f)))
+            val h = (size.height - step * .6f) * amplitude / 2
+            drawLine(Coral.copy(alpha = .54f + .46f * sin(t * PI).toFloat()),
+                Offset(x, center.y - h), Offset(x, center.y + h), step * .54f, StrokeCap.Round)
+        }
+    }
+}
+
+@Composable
+internal fun Recorder(
+    state: DictationState,
+    provider: Provider,
+    configured: Boolean,
+    waiting: Boolean,
+    quick: Boolean = false,
+    cancel: () -> Unit = { DictationService.instance?.cancel() },
+    tap: () -> Unit,
+) {
+    val phase = state.phase
     val ctx = LocalContext.current
-    val state by remember { Murmur.state.map { it.withoutLive() }.distinctUntilChanged() }
-        .collectAsState(Murmur.state.value.withoutLive())
-    val history by History.items.collectAsState()
-    val historyLoaded by History.loaded.collectAsState()
-    val memory by PersonalMemory.snapshot.collectAsState()
-    val quota by GroqClient.quota.collectAsState()
-
-    var appearanceOpen by remember { mutableStateOf(false) }
-    var groqKeyOpen by remember { mutableStateOf(false) }
-    var historyOpen by rememberSaveable { mutableStateOf(false) }
-    var dictionaryOpen by rememberSaveable { mutableStateOf(false) }
-    var retryingFailed by remember { mutableStateOf(false) }
-
-    var engineMode by remember { mutableStateOf(Prefs.engineMode(ctx)) }
-    var cleanupStyle by remember { mutableStateOf(Prefs.cleanupStyle(ctx)) }
-    var cloudModel by remember { mutableStateOf(Prefs.cloudModel(ctx)) }
-    var autoLearn by remember { mutableStateOf(Prefs.autoLearn(ctx)) }
-    var prefsTick by remember { mutableIntStateOf(0) }
-
-    val hasCloudKey = remember(resumeTick, prefsTick) { Prefs.hasCloudKey(ctx) }
-    val maskedKey = remember(resumeTick, prefsTick) { maskApiKey(Prefs.groqApiKey(ctx)) }
-    val cloudActive = engineMode == EngineMode.Hybrid && hasCloudKey
-
-    val scope = rememberCoroutineScope()
-    val snackbar = remember { SnackbarHostState() }
-    val speed = remember { SpeedTestState() }
-    val timeFormat = remember(resumeTick) { android.text.format.DateFormat.getTimeFormat(ctx) }
-
-    fun showMessage(msg: String) {
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(msg, duration = SnackbarDuration.Short)
+    val language = remember(provider, configured, phase) { Prefs.language(ctx).label }
+    val busy = waiting || phase == Phase.Finishing || phase == Phase.Busy || phase == Phase.Loading
+    var seconds by remember { mutableLongStateOf(0) }
+    LaunchedEffect(state.recordingStartedAt) {
+        val since = state.recordingStartedAt ?: return@LaunchedEffect
+        while (true) {
+            seconds = (SystemClock.elapsedRealtime() - since) / 1000
+            delay(250)
         }
     }
-
-    fun copy(d: Dictation) {
-        copyText(ctx, d.text)
-        if (Build.VERSION.SDK_INT < 33) showMessage("Copied to clipboard")
-    }
-
-    fun editAndLearn(d: Dictation, edited: String) {
-        History.updateText(ctx, d.id, edited)
-        val learned = PersonalMemory.learnFromEdit(ctx, d.text, edited, autoLearned = false)
-        if (learned.isNotEmpty()) {
-            showMessage("Learned: ${learned.joinToString(", ") { it.display }}")
-        } else {
-            showMessage("Updated")
+    Column(Modifier.fillMaxWidth().background(
+        Brush.linearGradient(listOf(Color(0xFF373532), Color(0xFF202120))), RoundedCornerShape(30.dp)
+    ).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(17.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (provider == Provider.Live) "Gemini Live" else provider.label, color = Color.White, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.weight(1f))
+            Text(if (phase.isActive) "%d:%02d".format(seconds / 60, seconds % 60) else language, color = Color(0xFFD4D0C8))
         }
-    }
-
-    fun delete(d: Dictation) {
-        History.delete(ctx, d.id)
-        scope.launch {
-            snackbar.currentSnackbarData?.dismiss()
-            val result = snackbar.showSnackbar("Dictation deleted", "Undo", duration = SnackbarDuration.Long)
-            if (result == SnackbarResult.ActionPerformed) History.restore(ctx, d)
-        }
-    }
-
-    val micGranted = remember(resumeTick) {
-        ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    }
-    val modelInstalled = remember(resumeTick) { Engine.isModelInstalled(ctx) }
-    val npuInstalled = remember(resumeTick) { Engine.isNpuInstalled(ctx) }
-    val cpuInstalled = remember(resumeTick) { Engine.isCpuInstalled(ctx) }
-    val hasSample = remember(resumeTick) { SpeedTest.sample(ctx).exists() }
-    val bubbleOn = remember(resumeTick) { bubbleEnabled(ctx) }
-    val batteryFree = remember(resumeTick) {
-        ctx.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(ctx.packageName)
-    }
-    var micNow by remember { mutableStateOf(false) }
-    var micBlocked by rememberSaveable { mutableStateOf(false) }
-    var micRefusals by rememberSaveable { mutableIntStateOf(0) }
-    var rationaleBefore by remember { mutableStateOf(false) }
-    val permissions = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestMultiplePermissions()
-    ) { result ->
-        micNow = result[Manifest.permission.RECORD_AUDIO] == true
-        if (!micNow) {
-            micRefusals++
-            val rationale = (ctx as Activity).shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
-            if (!rationale && (rationaleBefore || micRefusals >= 2)) micBlocked = true
-        }
-    }
-    val hasMic = micGranted || micNow
-    val setupAllDone = hasMic && (hasCloudKey || modelInstalled) && bubbleOn && batteryFree
-
-    var notificationsAsked by rememberSaveable { mutableStateOf(false) }
-    val notifications = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { DictationService.start(ctx) }
-
-    fun start() {
-        if (Build.VERSION.SDK_INT >= 33 && !notificationsAsked &&
-            ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationsAsked = true
-            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            DictationService.start(ctx)
-        }
-    }
-
-    val subScreenOpen = historyOpen || dictionaryOpen
-
-    Surface(
-        Modifier.fillMaxSize().then(if (subScreenOpen) Modifier.clearAndSetSemantics {} else Modifier),
-        color = MaterialTheme.colorScheme.surface,
-    ) {
-        LazyColumn(
-            Modifier.fillMaxSize().imePadding(),
-            contentPadding = PaddingValues(
-                start = 20.dp,
-                end = 20.dp,
-                top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 24.dp,
-                bottom = WindowInsets.navigationBars.exclude(WindowInsets.ime).asPaddingValues()
-                    .calculateBottomPadding() + 32.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "header") {
-                Header(
-                    cloudActive = cloudActive,
-                    onHistory = { historyOpen = true },
-                    onDictionary = { dictionaryOpen = true },
-                    onAppearance = { appearanceOpen = true },
-                )
-            }
-
-            item(key = "status") {
-                val activeLabel = when {
-                    cloudActive -> "Groq ${cloudModel.label}" +
-                        if (cleanupStyle != CleanupStyle.Exact) " + ${cleanupStyle.label} AI" else ""
-                    else -> "Offline · ${(state.backend ?: Engine.preferredBackend(ctx))?.label ?: "Local"}"
-                }
-                StatusCard(
-                    state = state,
-                    activeLabel = activeLabel,
-                    cantStart = when {
-                        !hasMic -> "Allow the microphone first"
-                        !hasCloudKey && !modelInstalled -> "Add a Groq API key or install an offline model"
-                        else -> null
-                    },
-                    onStart = { start() },
-                    onStop = { DictationService.stop(ctx) },
-                )
-            }
-
-            state.pendingRetryAudioMs?.let { pendingMs ->
-                item(key = "pending-retry") {
-                    PendingRetryCard(
-                        audioMs = pendingMs,
-                        retrying = retryingFailed,
-                        onRetry = {
-                            retryingFailed = true
-                            DictationService.retryPending(ctx) { res ->
-                                retryingFailed = false
-                                res.onSuccess { text ->
-                                    copyText(ctx, text)
-                                    showMessage("Recovered & copied to clipboard")
-                                }.onFailure { err ->
-                                    showMessage(err.message ?: "Retry failed")
-                                }
-                            }
-                        },
-                        onDismiss = { DictationService.dismissPendingRetry(ctx) },
-                    )
-                }
-            }
-
-            if (!setupAllDone) {
-                item(key = "setup-label") { SectionLabel("Setup") }
-            }
-            item(key = "setup") {
-                SetupCard(allDone = setupAllDone) {
-                    SetupRow(
-                        "Microphone",
-                        "Needed to hear you",
-                        done = hasMic,
-                        action = "Allow",
-                    ) {
-                        if (micBlocked) {
-                            openFirst(
-                                ctx,
-                                listOf(
-                                    Intent(
-                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                        Uri.fromParts("package", ctx.packageName, null),
-                                    )
-                                ),
-                            )
-                        } else {
-                            rationaleBefore = (ctx as Activity)
-                                .shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
-                            permissions.launch(
-                                if (Build.VERSION.SDK_INT >= 33) {
-                                    arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
-                                } else {
-                                    arrayOf(Manifest.permission.RECORD_AUDIO)
-                                }
-                            )
-                        }
-                    }
-                    SetupRow(
-                        "Groq Cloud AI",
-                        if (hasCloudKey) "Whisper v3 + Smart AI ready · $maskedKey"
-                        else "Free fast cloud STT & cleanup (console.groq.com)",
-                        done = hasCloudKey,
-                        action = "Add key",
-                    ) { groqKeyOpen = true }
-                    SetupRow(
-                        "Offline fallback model",
-                        if (modelInstalled) "Nemotron installed · works with zero internet"
-                        else "Optional — install via scripts/install-model.sh",
-                        done = modelInstalled,
-                        action = null,
-                    ) {}
-                    SetupRow(
-                        "Bubble in other apps",
-                        "Accessibility lets Murmur type into any text field",
-                        done = bubbleOn,
-                        action = "Turn on",
-                    ) {
-                        val details = if (Build.VERSION.SDK_INT >= 33) {
-                            Intent("android.settings.ACCESSIBILITY_DETAILS_SETTINGS").putExtra(
-                                Intent.EXTRA_COMPONENT_NAME,
-                                ComponentName(ctx, BubbleService::class.java).flattenToString(),
-                            )
-                        } else null
-                        openFirst(ctx, listOfNotNull(details, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)))
-                    }
-                    SetupRow(
-                        "Stay ready",
-                        "Keeps your phone from closing Murmur in the background",
-                        done = batteryFree,
-                        action = "Allow",
-                    ) {
-                        openFirst(
-                            ctx,
-                            listOf(
-                                Intent(
-                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                    Uri.parse("package:${ctx.packageName}"),
-                                ),
-                                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
-                            ),
-                        )
-                    }
-                }
-            }
-
-            item(key = "engine-label") { SectionLabel("Engine & Intelligence") }
-            item(key = "engine") {
-                EngineCard(
-                    state = state,
-                    engineMode = engineMode,
-                    cleanupStyle = cleanupStyle,
-                    cloudModel = cloudModel,
-                    hasCloudKey = hasCloudKey,
-                    maskedKey = maskedKey,
-                    quota = quota,
-                    npuInstalled = npuInstalled,
-                    cpuInstalled = cpuInstalled,
-                    tick = resumeTick,
-                    onEngineMode = { mode ->
-                        engineMode = mode
-                        Prefs.setEngineMode(ctx, mode)
-                        DictationService.instance?.syncEngineWithPrefs()
-                    },
-                    onCleanupStyle = { style ->
-                        cleanupStyle = style
-                        Prefs.setCleanupStyle(ctx, style)
-                    },
-                    onCloudModel = { model ->
-                        cloudModel = model
-                        Prefs.setCloudModel(ctx, model)
-                    },
-                    onEditKey = { groqKeyOpen = true },
-                )
-            }
-
-            item(key = "dictionary") {
-                DictionarySummaryCard(
-                    memory = memory,
-                    autoLearn = autoLearn,
-                    onClick = { dictionaryOpen = true },
-                )
-            }
-
-            item(key = "try-label") { SectionLabel("Try it") }
-            item(key = "try") {
-                TryCard(
-                    state = state,
-                    onLearned = { changes ->
-                        showMessage("Learned: ${changes.joinToString(", ") { it.display }}")
-                    },
-                )
-            }
-
-            if (history.isNotEmpty()) {
-                item(key = "recent-label") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) { SectionLabel("Recent") }
-                        TextButton(onClick = { historyOpen = true }, modifier = Modifier.padding(top = 12.dp)) {
-                            Text("See all")
-                        }
-                    }
-                }
-                items(history.take(3), key = { "recent-${it.id}" }) { d ->
-                    DictationRow(
-                        d = d,
-                        modifier = Modifier.animateItem(),
-                        timeFormat = timeFormat,
-                        onCopy = { copy(d) },
-                        onEdit = { edited -> editAndLearn(d, edited) },
-                        onDelete = null,
-                    )
-                }
-            }
-
-            if (hasSample && modelInstalled) {
-                item(key = "speed") { SpeedCard(speed, enabled = state.phase == Phase.Ready) }
-            }
-        }
-    }
-
-    AnimatedVisibility(
-        historyOpen,
-        enter = slideInHorizontally { it } + fadeIn(),
-        exit = slideOutHorizontally { it } + fadeOut(),
-    ) {
-        BackHandler { historyOpen = false }
-        HistoryScreen(
-            items = history,
-            loaded = historyLoaded,
-            timeFormat = timeFormat,
-            onBack = { historyOpen = false },
-            onCopy = { copy(it) },
-            onEdit = { d, edited -> editAndLearn(d, edited) },
-            onDelete = { delete(it) },
-            onClearAll = { History.clear(ctx) },
+        androidx.compose.ui.viewinterop.AndroidView(
+            factory = { VoiceWaveView(it) },
+            modifier = Modifier.fillMaxWidth().height(77.dp),
+            update = { it.update(phase == Phase.Listening, state.levels.lastOrNull() ?: 0f) },
         )
-    }
-
-    AnimatedVisibility(
-        dictionaryOpen,
-        enter = slideInHorizontally { it } + fadeIn(),
-        exit = slideOutHorizontally { it } + fadeOut(),
-    ) {
-        BackHandler { dictionaryOpen = false }
-        DictionaryScreen(
-            memory = memory,
-            autoLearn = autoLearn,
-            onAutoLearn = { enabled ->
-                autoLearn = enabled
-                Prefs.setAutoLearn(ctx, enabled)
-            },
-            onBack = { dictionaryOpen = false },
-            onNotify = { showMessage(it) },
-        )
-    }
-
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
-        SnackbarHost(snackbar, Modifier.windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)))
-    }
-
-    if (appearanceOpen) {
-        AppearanceDialog(theme, onPick = onTheme, onDismiss = { appearanceOpen = false })
-    }
-
-    if (groqKeyOpen) {
-        GroqKeyDialog(
-            initial = Prefs.groqApiKey(ctx),
-            onSave = { newKey ->
-                Prefs.setGroqApiKey(ctx, newKey)
-                if (newKey.isNotBlank() && engineMode == EngineMode.Offline) {
-                    engineMode = EngineMode.Hybrid
-                    Prefs.setEngineMode(ctx, EngineMode.Hybrid)
-                }
-                prefsTick++
-                DictationService.instance?.syncEngineWithPrefs()
-                groqKeyOpen = false
-                showMessage(if (newKey.isNotBlank()) "Groq API key encrypted & saved" else "Groq API key cleared")
-            },
-            onDismiss = { groqKeyOpen = false },
-        )
+        if (state.partial.isNotBlank()) Text(state.partial.takeLast(160), color = Color.White)
+        Button(onClick = tap, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color(0xFF301D16),
+                disabledContainerColor = Color(0xFF494846), disabledContentColor = Color.White)) {
+            if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
+            else if (phase == Phase.Listening) Box(Modifier.size(16.dp).background(Color(0xFF301D16), RoundedCornerShape(3.dp)))
+            else Icon(painterResource(R.drawable.ic_mic), null)
+            Spacer(Modifier.width(10.dp))
+            Text(when {
+                busy -> state.statusHint.ifBlank { "Preparing…" }
+                phase == Phase.Listening -> if (quick) "Finish & copy" else "Finish dictation"
+                !configured -> "Set up dictation"
+                else -> "Start dictation"
+            }, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        }
+        if (phase.isActive || quick) TextButton(onClick = cancel) { Text("Cancel", color = Color.White) }
+        else Text(if (configured) state.lastSource?.let { "Last used  ·  $it" } ?: "Up to 5 minutes per recording"
+            else "Connect a key or download an offline model", color = Color(0xFFD4D0C8), fontSize = 13.sp)
     }
 }

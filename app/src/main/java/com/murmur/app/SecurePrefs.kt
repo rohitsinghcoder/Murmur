@@ -20,6 +20,7 @@ object SecurePrefs {
     private const val TAG_BITS = 128
     private const val PREFIX = "enc:v1:"
 
+    @Synchronized
     private fun secretKey(): SecretKey {
         val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
         (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
@@ -50,7 +51,7 @@ object SecurePrefs {
 
     fun decrypt(stored: String): String? {
         if (stored.isEmpty()) return ""
-        if (!stored.startsWith(PREFIX)) return stored
+        if (!stored.startsWith(PREFIX)) return null
         return runCatching {
             val parts = stored.removePrefix(PREFIX).split(':', limit = 2)
             if (parts.size != 2) return null

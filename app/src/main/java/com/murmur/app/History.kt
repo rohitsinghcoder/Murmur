@@ -42,7 +42,7 @@ object History {
     /** Oldest entries beyond this are dropped, so the file and the list stay small. */
     private const val MAX_ITEMS = 5000
 
-    /** Disk writes run here, in order, so saving never blocks the UI or the bubble. */
+    /** Disk writes run here, in order, so saving never blocks the UI or the voice keyboard. */
     private val io = Executors.newSingleThreadExecutor()
 
     private fun file(ctx: Context) = File(ctx.filesDir, "history.jsonl")

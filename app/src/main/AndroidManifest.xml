@@ -6,8 +6,6 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Lets history show app names ("WhatsApp") for the apps Murmur typed into -->
     <queries>
@@ -19,10 +17,11 @@
 
     <application
         android:allowBackup="false"
+        android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
-        android:label="Murmur"
+        android:label="Murmur Beta"
         android:supportsRtl="true"
         android:theme="@style/Theme.Murmur">
 
@@ -42,20 +41,21 @@
             </intent-filter>
         </activity>
 
-        <!-- Transparent 1-frame trampoline for starting Murmur from the Quick Settings tile -->
+        <!-- Only the tile can launch this recorder. Keep the previous app underneath it. -->
         <activity
-            android:name=".QuickStartActivity"
+            android:name=".QuickDictateActivity"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:noHistory="true"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+            android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.quick"
+            android:theme="@style/Theme.Murmur.Quick" />
 
-        <!-- Quick Settings tile for 1-tap toggle from the notification shade -->
+        <!-- Quick Settings tile -->
         <service
             android:name=".MurmurTileService"
             android:exported="true"
             android:icon="@drawable/ic_mic"
-            android:label="Murmur"
+            android:label="Quick Dictate"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
@@ -71,18 +71,15 @@
             android:exported="false"
             android:foregroundServiceType="microphone" />
 
-        <!-- Floating bubble + typing into other apps' text fields -->
         <service
-            android:name=".BubbleService"
+            android:name=".MurmurKeyboard"
             android:exported="true"
-            android:label="Murmur bubble"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            android:label="Murmur Voice"
+            android:permission="android.permission.BIND_INPUT_METHOD">
             <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
+                <action android:name="android.view.InputMethod" />
             </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_config" />
+            <meta-data android:name="android.view.im" android:resource="@xml/input_method" />
         </service>
     </application>
 </manifest>

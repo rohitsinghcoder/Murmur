@@ -9,12 +9,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SHERPA_VERSION=1.13.8
+SHERPA_VERSION=2.0.2
 MODEL=sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25
 RELEASES=https://github.com/k2-fsa/sherpa-onnx/releases/download
 # A sherpa-onnx demo APK built with QNN; the only published source of its QNN-enabled JNI
 # library. Qualcomm's runtime libraries come from the same APK.
-QNN_APK=https://huggingface.co/csukuangfj2/sherpa-onnx-apk/resolve/main/qnn-vad-asr-simulated-streaming/$SHERPA_VERSION/sherpa-onnx-$SHERPA_VERSION-qnn-arm64-v8a-simulated_streaming_asr-ja-SM8850_reazonspeech_zipformer_transducer_ja_5s.apk
+QNN_APK=https://huggingface.co/csukuangfj2/sherpa-onnx-apk/resolve/09728f4d11587dc56296a98dd4c90630b1203d6a/qnn-vad-asr-simulated-streaming/2.0.2/sherpa-onnx-2.0.2-qnn-arm64-v8a-simulated_streaming_asr-zh-SM8850_5-seconds-paraformer_zh_2023_03_28_int8.apk
 # Chips sherpa-onnx publishes compiled Nemotron 3.5 models for.
 NPU_SOCS="SM8450 SM8475 SM8550 SM8650 SM8750 SM8845 SM8850"
 
@@ -72,6 +72,7 @@ if $npu; then
         work=$(mktemp -d)
         trap 'rm -rf "$work"' EXIT
         download "$QNN_APK" "$work/qnn.apk"
+        echo "02488c090b313ebde1ada9f127d9c9539ddfe742c20bc42f5698d13616eddd7a  $work/qnn.apk" | sha256sum -c -
         # The JNI library built with QNN, plus Qualcomm's runtime for every NPU generation
         # (Hexagon v68 to v81), so the app works on any supported Snapdragon.
         mkdir -p "$work/jni/arm64-v8a"

@@ -11,7 +11,7 @@ enum class Phase {
     Busy,
     Listening, Finishing;
 
-    /** A dictation is in progress (the bubble shows the wide pill). */
+    /** A dictation is in progress. */
     val isActive get() = this == Listening || this == Finishing
 }
 
@@ -42,7 +42,7 @@ data class DictationState(
     val pendingRetryAudioMs: Long? = null,
 )
 
-/** App-wide dictation state shared by the service, the bubble and the main screen. */
+/** App-wide dictation state shared by the service, the voice keyboard and the main screen. */
 object Murmur {
     private val _state = MutableStateFlow(DictationState())
     val state: StateFlow<DictationState> = _state

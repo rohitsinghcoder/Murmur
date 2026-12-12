@@ -9,4 +9,4 @@ adb connect localhost:5555 | grep -q connected ||
     { echo "adb isn't listening on localhost:5555; enable Wireless debugging and run adb tcpip 5555." >&2; exit 1; }
 export ANDROID_SERIAL=localhost:5555
 timeout 300 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.murmur.app/.MainActivity
+adb shell am start -n com.murmur.app.beta/com.murmur.app.MainActivity

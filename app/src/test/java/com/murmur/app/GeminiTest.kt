@@ -1,0 +1,51 @@
+package com.murmur.app
+
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class GeminiTest {
+    @Test fun hindiSmartEdit() {
+        val options = Gemini.options(Language.Hindi, true, listOf("Murmur"), "Fix me")
+        assertEquals("SMART", options.getString("mode"))
+        assertEquals("hi-IN", options.getJSONArray("languageCodes").getString(0))
+        assertEquals("Murmur", options.getJSONArray("customVocabulary").getString(0))
+        assertEquals("Fix me", options.getString("sourceText"))
+    }
+
+    @Test fun autoExactExcludesSelection() {
+        val options = Gemini.options(Language.Auto, false, emptyList(), "Private text")
+        assertEquals("VERBATIM", options.getString("mode"))
+        for (key in listOf("languageCodes", "sourceText", "customVocabulary")) assertFalse(options.has(key))
+    }
+
+    @Test fun englishVocabularyCap() {
+        val options = Gemini.options(Language.English, true, List(1020) { "term$it" })
+        assertEquals("en-IN", options.getJSONArray("languageCodes").getString(0))
+        assertEquals(1000, options.getJSONArray("customVocabulary").length())
+    }
+
+    @Test fun ignoresThoughts() {
+        val data = JSONObject("""{"candidates":[{"finishReason":"STOP","content":{"parts":[
+            {"text":"Hello"},{"thought":true,"text":"ignore"},{"text":" world!"}]}}]}""")
+        assertEquals("Hello world!", Gemini.parse(data))
+    }
+
+    @Test(expected = IllegalStateException::class) fun refusesIncompleteTranscript() {
+        Gemini.parse(JSONObject("""{"candidates":[{"finishReason":"MAX_TOKENS"}]}"""))
+    }
+
+    @Test fun blocksPrivateEditors() {
+        for (variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
+                InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) {
+            assertTrue(protectedField(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or variation, 0))
+        }
+        assertTrue(protectedField(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD, 0))
+        assertTrue(protectedField(InputType.TYPE_CLASS_TEXT, EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING))
+        assertTrue(protectedField(InputType.TYPE_NULL, 0))
+        assertFalse(protectedField(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS, 0))
+        assertFalse(protectedField(InputType.TYPE_CLASS_NUMBER, 0))
+    }
+}

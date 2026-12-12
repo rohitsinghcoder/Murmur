@@ -146,7 +146,7 @@ fun DictionaryScreen(
                             Text("Auto-learn from edits", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                             Spacer(Modifier.height(2.dp))
                             Text(
-                                "Automatically learns when you fix a dictated word in any app or in History",
+                                "Automatically learns when you fix a dictated word in History",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

@@ -1,0 +1,231 @@
+package com.murmur.app
+
+import android.content.Intent
+import android.app.StatusBarManager
+import android.content.ComponentName
+import android.graphics.drawable.Icon
+import android.widget.Toast
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import kotlinx.coroutines.*
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun <T> Choices(values: List<T>, selected: T, name: (T) -> String, change: (T) -> Unit) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        values.forEach { value ->
+            FilterChip(selected == value, { change(value) }, { Text(name(value)) })
+        }
+    }
+}
+
+@Composable
+internal fun SettingsPage(theme: ThemeMode, onTheme: (ThemeMode) -> Unit, keyboard: Boolean, back: () -> Unit) {
+    val ctx = LocalContext.current
+    var provider by remember { mutableStateOf(Prefs.provider(ctx)) }
+    var language by remember { mutableStateOf(Prefs.language(ctx)) }
+    var style by remember { mutableStateOf(Prefs.cleanupStyle(ctx)) }
+    var model by remember { mutableStateOf(Prefs.cloudModel(ctx)) }
+    var adapt by remember { mutableStateOf(Prefs.autoAdaptTone(ctx)) }
+    var npu by remember { mutableStateOf(Prefs.useNpu(ctx)) }
+    var keyDialog by remember { mutableStateOf(false) }
+    var hasKey by remember(provider) { mutableStateOf(Prefs.apiKey(ctx, provider).isNotBlank()) }
+    val status by ModelInstaller.status.collectAsState()
+    val cpuInstalled = remember(status) { Engine.isCpuInstalled(ctx) }
+    val npuInstalled = remember(status) { Engine.isNpuInstalled(ctx) }
+
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
+            IconButton(onClick = back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            Text("Settings", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        }
+        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Panel {
+                    Text("Transcription", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Choices(Provider.entries, provider, { it.label }) {
+                        provider = it
+                        Prefs.setProvider(ctx, it)
+                        DictationService.instance?.syncEngineWithPrefs()
+                    }
+                    Caption(when (provider) {
+                        Provider.Gemini -> "Gemini Transcribe 1 processes your recording when you finish."
+                        Provider.Live -> "Gemini Live streams as you speak. If interrupted, Murmur retries with Gemini Transcribe 1."
+                        Provider.Groq -> "Groq Whisper transcribes speech and can polish the result."
+                        Provider.Offline -> "Uses only a downloaded model. Audio stays on your phone."
+                    })
+                    if (provider != Provider.Offline) {
+                        FilledTonalButton(onClick = { keyDialog = true }) {
+                            val brand = if (provider.google) "Google AI Studio" else "Groq"
+                            Text(if (hasKey) "Manage $brand key" else "Add $brand key")
+                        }
+                        Caption("Sends audio, dictionary terms and any text you explicitly ask to edit to " +
+                            (if (provider.google) "Google. Free tier data may be used to improve Google products."
+                            else "Groq. Tone matching also sends the app name."))
+                        if (provider == Provider.Groq) {
+                            Choices(CloudModel.entries, model, { it.label }) { model = it; Prefs.setCloudModel(ctx, it) }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Match tone to app", Modifier.weight(1f))
+                                Switch(adapt, { adapt = it; Prefs.setAutoAdaptTone(ctx, it) })
+                            }
+                        }
+                        Text("Writing style", fontWeight = FontWeight.SemiBold)
+                        val styles = if (provider.google) listOf(CleanupStyle.Smart, CleanupStyle.Exact) else CleanupStyle.entries
+                        Choices(styles, if (style in styles) style else CleanupStyle.Smart, { it.label }) {
+                            style = it
+                            Prefs.setCleanupStyle(ctx, it)
+                        }
+                        Caption(if (style == CleanupStyle.Exact) "Keep your wording and apply dictionary corrections."
+                            else "Clean up fillers and self-corrections while keeping your tone.")
+                    }
+                    Text("Spoken language", fontWeight = FontWeight.SemiBold)
+                    Choices(Language.entries, language, { it.label }) { language = it; Prefs.setLanguage(ctx, it) }
+                }
+            }
+            item {
+                Panel {
+                    Text("Appearance", fontWeight = FontWeight.SemiBold)
+                    Choices(ThemeMode.entries, theme, { it.label }, onTheme)
+                }
+            }
+            item {
+                Panel {
+                    Text("Dictate in other apps", fontWeight = FontWeight.SemiBold)
+                    Caption("Keep Gboard selected. Tap Quick Dictate in Quick Settings to start recording, then Finish & copy. Paste in your app.")
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        FilledTonalButton(onClick = {
+                            ctx.getSystemService(StatusBarManager::class.java).requestAddTileService(
+                                ComponentName(ctx, MurmurTileService::class.java), "Quick Dictate",
+                                Icon.createWithResource(ctx, R.drawable.ic_mic), ctx.mainExecutor,
+                            ) { result ->
+                                val message = when (result) {
+                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ADDED -> "Quick Dictate added"
+                                    StatusBarManager.TILE_ADD_REQUEST_RESULT_TILE_ALREADY_ADDED -> "Quick Dictate is already in Quick Settings"
+                                    else -> "You can also add Quick Dictate from Quick Settings → Edit"
+                                }
+                                Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
+                            }
+                        }) { Text("Add Quick Dictate tile") }
+                    } else Caption("Add Quick Dictate from Quick Settings → Edit.")
+                    HorizontalDivider()
+                    Caption("For direct insertion, enable Murmur Voice and choose it when a keyboard is visible. Murmur returns to your previous keyboard when you finish.")
+                    TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }) {
+                        Text(if (keyboard) "Manage keyboards" else "Enable Murmur Voice")
+                    }
+                }
+            }
+            item {
+                Panel {
+                    Text("Offline models", fontWeight = FontWeight.SemiBold)
+                    Caption("Optional fallback for cloud dictation. Keep Murmur open until the download finishes.")
+                    for (pack in ModelPack.entries) {
+                        if (pack == ModelPack.Npu && (Build.VERSION.SDK_INT < 31 || !Build.SOC_MODEL.equals("SM8850", true))) continue
+                        val installed = if (pack == ModelPack.Npu) npuInstalled else cpuInstalled
+                        if (installed) Caption(pack.label + "  ·  Installed")
+                        else OutlinedButton(onClick = { ModelInstaller.start(ctx.applicationContext, pack) },
+                            enabled = !status.running) { Text("Download " + pack.label) }
+                    }
+                    if (status.message.isNotBlank()) Caption(status.message)
+                    if (status.running) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        TextButton(onClick = ModelInstaller::cancel) { Text("Cancel") }
+                    }
+                    if (npuInstalled && cpuInstalled) Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Prefer Snapdragon NPU", Modifier.weight(1f))
+                        Switch(npu, {
+                            npu = it
+                            Prefs.setUseNpu(ctx, it)
+                            DictationService.instance?.reloadModel()
+                        })
+                    }
+                }
+            }
+            item {
+                Panel {
+                    Text("Local data", fontWeight = FontWeight.SemiBold)
+                    Caption("History and your dictionary stay in the app. A failed clip is kept for retry until you retry, discard it or another clip fails.")
+                    TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", ctx.packageName, null))) }) { Text("App permissions") }
+                }
+            }
+        }
+    }
+    if (keyDialog) KeyDialog(provider, hasKey, { keyDialog = false }) {
+        hasKey = it
+        keyDialog = false
+        DictationService.instance?.syncEngineWithPrefs()
+    }
+}
+
+@Composable
+private fun KeyDialog(provider: Provider, exists: Boolean, close: () -> Unit, saved: (Boolean) -> Unit) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var key by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    fun save(value: String) {
+        busy = true
+        scope.launch {
+            error = withContext(Dispatchers.IO) {
+                try {
+                    if (value.isNotBlank()) {
+                        if (provider.google) Gemini.test(value, provider == Provider.Live)
+                        else GroqClient.testConnection(value).getOrThrow()
+                    }
+                    if (Prefs.setApiKey(ctx, provider, value)) "" else "Unable to save securely on this device."
+                } catch (e: Gemini.Failure) {
+                    e.message.orEmpty()
+                } catch (_: Exception) {
+                    "Check your key, model access and internet connection."
+                }
+            }
+            busy = false
+            if (error.isBlank()) saved(value.isNotBlank())
+        }
+    }
+    AlertDialog(
+        properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
+        onDismissRequest = { if (!busy) close() },
+        title = { Text(if (provider.google) "Google AI Studio" else "Groq") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Caption(if (exists) "Key saved securely on this phone. Enter a replacement below." else
+                    "Your key is encrypted on this device. Testing checks model access without sending audio.")
+                OutlinedTextField(key, { key = it }, singleLine = true, enabled = !busy,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = PasswordVisualTransformation(), label = { Text("API key") })
+                if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
+                if (exists) TextButton(onClick = { save("") }, enabled = !busy) { Text("Remove key") }
+                else TextButton(onClick = {
+                    val url = if (provider.google) "https://aistudio.google.com/apikey" else "https://console.groq.com/keys"
+                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                }) { Text("Get an API key") }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { save(key.trim()) }, enabled = !busy && key.isNotBlank()) {
+                Text(if (busy) "Checking…" else "Test and save")
+            }
+        },
+        dismissButton = { TextButton(onClick = close, enabled = !busy) { Text("Cancel") } },
+    )
+}

@@ -1,19 +1,11 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import java.util.Properties
+
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
-
-val localProps = Properties().apply {
-    val f = rootProject.file("local.properties")
-    if (f.exists()) f.inputStream().use { load(it) }
-}
-val defaultGroqKey = (localProps.getProperty("murmur.groqApiKey") ?: "")
-    .replace("\\", "\\\\")
-    .replace("\"", "\\\"")
 
 android {
     namespace = "com.murmur.app"
@@ -24,9 +16,9 @@ android {
         applicationId = "com.murmur.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 3
-        versionName = "2.1"
-        buildConfigField("String", "DEFAULT_GROQ_API_KEY", "\"$defaultGroqKey\"")
+        versionCode = 5
+        versionName = "3.0-beta.2"
+        applicationIdSuffix = ".beta"
         // sherpa-onnx ships native libs for several ABIs; the phone only needs arm64.
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -38,7 +30,6 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     packaging {
@@ -58,12 +49,15 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.08.00")
     implementation(composeBom)
     // The NPU build (scripts/fetch-deps.sh --npu) adds Qualcomm's QNN runtime to sherpa-onnx.
-    val qnnAar = file("libs/sherpa-onnx-1.13.8-qnn.aar")
-    implementation(files(if (qnnAar.exists()) qnnAar else file("libs/sherpa-onnx-1.13.8.aar")))
+    val qnnAar = file("libs/sherpa-onnx-2.0.2-qnn.aar")
+    implementation(files(if (qnnAar.exists()) qnnAar else file("libs/sherpa-onnx-2.0.2.aar")))
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.ui:ui")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.apache.commons:commons-compress:1.28.0")
+    testImplementation("org.json:json:20250517")
     testImplementation("junit:junit:4.13.2")
 }

@@ -1,15 +1,12 @@
 package com.murmur.app
 
 import android.content.Context
-import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -20,12 +17,13 @@ enum class ThemeMode(val label: String) {
     System("System"),
     Light("Light"),
     Dark("Dark"),
-    Amoled("AMOLED black"),
+    Amoled("Black"),
 }
 
-enum class EngineMode(val label: String) {
-    Hybrid("Cloud + Offline"),
-    Offline("Offline only"),
+enum class Provider(val label: String) {
+    Gemini("Gemini"), Live("Live"), Groq("Groq"), Offline("Offline");
+    val google get() = this == Gemini || this == Live
+    val keyName get() = if (google) "gemini_api_key_enc" else "groq_api_key_enc"
 }
 
 enum class CleanupStyle(val label: String, val summary: String) {
@@ -50,49 +48,26 @@ object Prefs {
     fun setTheme(ctx: Context, mode: ThemeMode) =
         prefs(ctx).edit().putString("theme", mode.name).apply()
 
-    /**
-     * Groq API key stored encrypted via Android Keystore AES-GCM (transparently migrates
-     * any legacy plaintext entry and falls back to the gitignored local build seed).
-     */
-    fun groqApiKey(ctx: Context): String {
-        val p = prefs(ctx)
-        if (p.contains("groq_api_key_enc")) {
-            val enc = p.getString("groq_api_key_enc", "") ?: ""
-            return SecurePrefs.decrypt(enc) ?: ""
-        }
-        if (p.contains("groq_api_key")) {
-            val legacy = p.getString("groq_api_key", "") ?: ""
-            // Migrate transparently to hardware-backed encrypted storage.
-            setGroqApiKey(ctx, legacy)
-            return legacy
-        }
-        return BuildConfig.DEFAULT_GROQ_API_KEY
+    fun provider(ctx: Context): Provider =
+        Provider.entries.firstOrNull { it.name == prefs(ctx).getString("provider", null) } ?: Provider.Gemini
+
+    fun setProvider(ctx: Context, value: Provider) =
+        prefs(ctx).edit().putString("provider", value.name).apply()
+
+    fun apiKey(ctx: Context, provider: Provider = provider(ctx)): String =
+        if (provider == Provider.Offline) "" else
+            prefs(ctx).getString(provider.keyName, null)?.let(SecurePrefs::decrypt).orEmpty()
+
+    fun setApiKey(ctx: Context, provider: Provider, key: String): Boolean {
+        require(provider != Provider.Offline)
+        val editor = prefs(ctx).edit()
+        if (key.isBlank()) editor.remove(provider.keyName)
+        else editor.putString(provider.keyName, SecurePrefs.encrypt(key.trim()) ?: return false)
+        return editor.commit()
     }
 
-    fun setGroqApiKey(ctx: Context, key: String) {
-        val clean = key.trim()
-        val encrypted = SecurePrefs.encrypt(clean)
-        val ed = prefs(ctx).edit().remove("groq_api_key")
-        if (encrypted != null) {
-            ed.putString("groq_api_key_enc", encrypted)
-        } else {
-            ed.putString("groq_api_key", clean)
-        }
-        ed.apply()
-    }
-
-    fun hasCloudKey(ctx: Context): Boolean = groqApiKey(ctx).isNotBlank()
-
-    fun engineMode(ctx: Context): EngineMode =
-        prefs(ctx).getString("engine_mode", null)
-            ?.let { name -> EngineMode.entries.firstOrNull { it.name == name } }
-            ?: if (hasCloudKey(ctx)) EngineMode.Hybrid else EngineMode.Offline
-
-    fun setEngineMode(ctx: Context, mode: EngineMode) =
-        prefs(ctx).edit().putString("engine_mode", mode.name).apply()
-
-    fun useCloud(ctx: Context): Boolean =
-        engineMode(ctx) == EngineMode.Hybrid && hasCloudKey(ctx)
+    fun groqApiKey(ctx: Context) = apiKey(ctx, Provider.Groq)
+    fun useCloud(ctx: Context) = apiKey(ctx).isNotBlank()
 
     fun cleanupStyle(ctx: Context): CleanupStyle =
         prefs(ctx).getString("cleanup_style", null)
@@ -120,27 +95,6 @@ object Prefs {
 
     fun setAutoAdaptTone(ctx: Context, enabled: Boolean) =
         prefs(ctx).edit().putBoolean("auto_adapt_tone", enabled).apply()
-
-    /** Bubble distance from the right edge, in px, once the user has dragged it. */
-    fun bubbleX(ctx: Context): Int? = prefs(ctx).getInt("bubble_x", -1).takeIf { it >= 0 }
-
-    /** Bubble position before it was stored as a screen position: px above the keyboard. */
-    fun bubbleLift(ctx: Context): Int? = prefs(ctx).getInt("bubble_lift", -1).takeIf { it >= 0 }
-
-    /** Bubble window top on screen, in px, once the user has dragged it. */
-    fun bubbleY(ctx: Context): Int? = prefs(ctx).getInt("bubble_y", -1).takeIf { it >= 0 }
-
-    fun setBubbleX(ctx: Context, x: Int) =
-        prefs(ctx).edit().putInt("bubble_x", x.coerceAtLeast(0)).apply()
-
-    fun setBubbleY(ctx: Context, y: Int) =
-        prefs(ctx).edit().putInt("bubble_y", y.coerceAtLeast(0)).remove("bubble_lift").apply()
-
-    /** The user dragged the bubble onto the close target; it stays away until Murmur is opened. */
-    fun bubbleClosed(ctx: Context) = prefs(ctx).getBoolean("bubble_closed", false)
-
-    fun setBubbleClosed(ctx: Context, closed: Boolean) =
-        prefs(ctx).edit().putBoolean("bubble_closed", closed).apply()
 
     /** Run the speech model on the NPU when the NPU model is installed. */
     fun useNpu(ctx: Context) = prefs(ctx).getBoolean("use_npu", true)
@@ -178,11 +132,29 @@ fun MurmurTheme(mode: ThemeMode, content: @Composable () -> Unit) {
         ThemeMode.Dark, ThemeMode.Amoled -> true
     }
     val ctx = LocalContext.current
-    val base = when {
-        Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(ctx) else dynamicLightColorScheme(ctx)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
-    }
+    val base = if (dark) darkColorScheme(
+        primary = Color(0xFFFFAA8F), onPrimary = Color(0xFF471B0D),
+        primaryContainer = Color(0xFF583123), onPrimaryContainer = Color(0xFFFFDBCE),
+        secondary = Color(0xFFE4BEAC), secondaryContainer = Color(0xFF4B3730),
+        onSecondaryContainer = Color(0xFFFFDFD2),
+        background = Color(0xFF171716), surface = Color(0xFF171716),
+        surfaceContainerLowest = Color(0xFF121211), surfaceContainerLow = Color(0xFF212120),
+        surfaceContainer = Color(0xFF262625), surfaceContainerHigh = Color(0xFF302F2D),
+        surfaceContainerHighest = Color(0xFF393836), onSurface = Color(0xFFF7F4ED),
+        onBackground = Color(0xFFF7F4ED), onSurfaceVariant = Color(0xFFC1BDB6),
+        outlineVariant = Color(0xFF44433F),
+    ) else lightColorScheme(
+        primary = Color(0xFFAA3D1F), onPrimary = Color.White,
+        primaryContainer = Color(0xFFFFE0D4), onPrimaryContainer = Color(0xFF772609),
+        secondary = Color(0xFF7E5242), secondaryContainer = Color(0xFFFFE7DA),
+        onSecondaryContainer = Color(0xFF6A2E16),
+        background = Color(0xFFF6F5F1), surface = Color(0xFFF6F5F1),
+        surfaceContainerLowest = Color.White, surfaceContainerLow = Color.White,
+        surfaceContainer = Color(0xFFF0EEE8), surfaceContainerHigh = Color(0xFFEDEAE4),
+        surfaceContainerHighest = Color(0xFFE7E5DF), onSurface = Color(0xFF21211F),
+        onBackground = Color(0xFF21211F), onSurfaceVariant = Color(0xFF66635E),
+        outlineVariant = Color(0xFFDFDCD6),
+    )
     val scheme = if (mode == ThemeMode.Amoled) base.copy(
         background = Color.Black,
         surface = Color.Black,

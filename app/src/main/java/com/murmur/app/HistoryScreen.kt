@@ -362,7 +362,7 @@ fun DictationRow(
                 },
             ).semantics {
                 customActions = listOfNotNull(
-                    onEdit?.let { CustomAccessibilityAction("Fix and learn") { editing = true; true } },
+                    onEdit?.let { CustomAccessibilityAction("Edit") { editing = true; true } },
                     CustomAccessibilityAction("Share") { shareText(ctx, d.text); true },
                     onDelete?.let { delete -> CustomAccessibilityAction("Delete") { delete(); true } },
                 )
@@ -390,7 +390,7 @@ fun DictationRow(
                         ) {
                             Icon(
                                 Icons.Rounded.Edit,
-                                contentDescription = "Fix and learn",
+                                contentDescription = "Edit",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(16.dp),
                             )
@@ -407,7 +407,7 @@ fun DictationRow(
         ) {
             if (onEdit != null) {
                 DropdownMenuItem(
-                    text = { Text("Fix & learn") },
+                    text = { Text("Edit") },
                     leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                     onClick = { menu = false; editing = true },
                 )
@@ -447,11 +447,11 @@ private fun EditAndLearnDialog(
     var edited by remember(initial) { mutableStateOf(initial) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Fix & teach Murmur") },
+        title = { Text("Edit dictation") },
         text = {
             Column {
                 Text(
-                    "Correct any misheard words — Murmur will remember them for future dictations.",
+                    "With auto-learn on, Murmur remembers corrections for future dictations.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -476,7 +476,7 @@ private fun EditAndLearnDialog(
             TextButton(
                 onClick = { onSave(edited) },
                 enabled = edited.isNotBlank() && edited.trim() != initial.trim(),
-            ) { Text("Save & learn") }
+            ) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
         shape = RoundedCornerShape(28.dp),

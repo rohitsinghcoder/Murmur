@@ -79,7 +79,7 @@ object Engine {
     fun preferredBackend(ctx: Context): Backend? = when {
         isNpuInstalled(ctx) && Prefs.useNpu(ctx) && !Prefs.npuFailed(ctx) -> Backend.Npu
         isCpuInstalled(ctx) -> Backend.Cpu
-        isNpuInstalled(ctx) -> Backend.Npu
+        isNpuInstalled(ctx) && !Prefs.npuFailed(ctx) -> Backend.Npu
         else -> null
     }
 

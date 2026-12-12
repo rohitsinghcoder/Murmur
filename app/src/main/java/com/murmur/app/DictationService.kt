@@ -35,19 +35,7 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
 
-/**
- * Foreground service of type "microphone". Android only lets an app use the mic from the
- * background if such a service was started while the app was on screen, so the user starts
- * this once from the app (or the Quick Settings tile) and the bubble works everywhere.
- *
- * Supports:
- * - Hybrid Cloud (default when Groq key is set): instant 0 ms Ready, progressive Groq Whisper v3
- *   STT + context-aware Smart LLM Cleanup + in-place Voice-Edit for highlighted text + automatic
- *   on-device Nemotron fallback if offline or API fails.
- * - Offline-only: 100% on-device Nemotron (NPU or CPU) + deterministic cleanup + Personal Dictionary.
- * - Failed-recording preservation: saves audio to cache on total failure so long dictations can
- *   be retried with 1 tap without losing a word.
- */
+/** Shares the recording and transcription lifecycle between the activity and voice keyboard. */
 class DictationService : Service() {
 
     companion object {
@@ -118,18 +106,24 @@ class DictationService : Service() {
                     if (!wavFile.exists()) error("No failed recording found")
                     val meta = runCatching { JSONObject(failedMeta(appCtx).readText()) }.getOrNull()
                     val appPkg = meta?.optString("appPkg")?.ifBlank { null }
-                    val beforeCursor = meta?.optString("beforeCursor")?.ifBlank { null }
                     val audioMs = meta?.optLong("audioMs", 0L) ?: 0L
                     val wavBytes = wavFile.readBytes()
 
                     PersonalMemory.load(appCtx)
                     val language = Prefs.language(appCtx)
                     val style = Prefs.cleanupStyle(appCtx)
-                    val key = Prefs.groqApiKey(appCtx)
+                    val provider = Prefs.provider(appCtx)
+                    val key = Prefs.apiKey(appCtx, provider)
                     var finalText = ""
                     var source = "Cloud"
 
-                    if (Prefs.useCloud(appCtx) && key.isNotBlank()) {
+                    if (provider.google && key.isNotBlank()) {
+                        val options = Gemini.options(language, style != CleanupStyle.Exact,
+                            PersonalMemory.snapshot.value.vocab.map { it.word })
+                        val raw = Gemini.Session(key, options).transcribe(wavBytes)
+                        finalText = PersonalMemory.applyDeterministic(appCtx, raw)
+                        source = "Gemini"
+                    } else if (provider == Provider.Groq && key.isNotBlank()) {
                         val audio = EncodedAudio(
                             bytes = wavBytes,
                             fileName = "retry.wav",
@@ -154,7 +148,7 @@ class DictationService : Service() {
                                         style = style,
                                         language = language,
                                         appName = History.resolveAppLabel(appCtx, appPkg),
-                                        beforeCursor = beforeCursor,
+                                        beforeCursor = null,
                                         memoryContext = PersonalMemory.llmContext(appCtx),
                                         autoAdaptTone = Prefs.autoAdaptTone(appCtx),
                                     ).text
@@ -217,6 +211,7 @@ class DictationService : Service() {
         @Volatile var recording = true
         @Volatile var cancelled = false
         @Volatile var micError: String? = null
+        @Volatile var google: Gemini.Session? = null
         val cancelHandle = GroqClient.CancelHandle()
     }
 
@@ -246,7 +241,9 @@ class DictationService : Service() {
             return START_NOT_STICKY
         }
         try {
-            startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else startForeground(NOTIFICATION_ID, notification())
         } catch (e: Exception) {
             Murmur.update { it.copy(phase = Phase.Off, error = "Couldn't start Murmur: ${e.message}") }
             notifyTile(this)
@@ -255,6 +252,7 @@ class DictationService : Service() {
         }
 
         netPool.execute {
+            History.load(applicationContext)
             PersonalMemory.load(applicationContext)
             refreshPendingRetry(applicationContext)
         }
@@ -266,8 +264,7 @@ class DictationService : Service() {
 
         val cloudReady = Prefs.useCloud(this)
         if (cloudReady) {
-            val key = Prefs.groqApiKey(this)
-            netPool.execute { GroqClient.warmUp(key) }
+            if (Prefs.provider(this) == Provider.Groq) netPool.execute { GroqClient.warmUp(Prefs.groqApiKey(this)) }
             report { it.copy(phase = idle, error = null, loadMs = null, backend = Engine.backend) }
             notifyTile(this)
         } else if (phase != Phase.Ready || !Engine.isLoaded) {
@@ -281,8 +278,7 @@ class DictationService : Service() {
         if (destroyed || Murmur.state.value.phase != Phase.Ready) return
         val cloudReady = Prefs.useCloud(this)
         if (cloudReady) {
-            val key = Prefs.groqApiKey(this)
-            netPool.execute { GroqClient.warmUp(key) }
+            if (Prefs.provider(this) == Provider.Groq) netPool.execute { GroqClient.warmUp(Prefs.groqApiKey(this)) }
         } else if (!Engine.isLoaded && Engine.isModelInstalled(this)) {
             loadModel()
         }
@@ -441,6 +437,7 @@ class DictationService : Service() {
         session?.let {
             it.cancelled = true
             it.recording = false
+            it.google?.cancel()
             it.cancelHandle.cancel()
         }
     }
@@ -491,12 +488,17 @@ class DictationService : Service() {
             .build()
         runCatching { audioManager.requestAudioFocus(focus) }
 
-        val useCloud = Prefs.useCloud(this) && isNetworkAvailable()
         try {
-            if (useCloud) {
+            val useCloud = Prefs.useCloud(this) && isNetworkAvailable()
+            if (selectedText != null && !useCloud) {
+                cancel()
+                fail("Voice editing needs a connection. Selection unchanged.")
+            } else if (useCloud && Prefs.provider(this).google) {
+                runGemini(s, queue, appPackage, selectedText, onText)
+            } else if (useCloud) {
                 runCloudSession(s, queue, reader, appPackage, beforeCursor, selectedText, onText)
             } else {
-                runOfflineSession(s, queue, reader, appPackage, beforeCursor, onText)
+                runOfflineSession(s, queue, reader, appPackage, onText)
             }
         } catch (e: Throwable) {
             s.cancelled = true
@@ -506,6 +508,96 @@ class DictationService : Service() {
             throw e
         } finally {
             runCatching { audioManager.abandonAudioFocusRequest(focus) }
+        }
+    }
+
+    private fun runGemini(
+        s: Session,
+        queue: LinkedBlockingQueue<FloatArray>,
+        appPackage: String?,
+        selection: String?,
+        onText: (String) -> Unit,
+    ) {
+        PersonalMemory.load(this)
+        val provider = Prefs.provider(this)
+        val language = Prefs.language(this)
+        val options = Gemini.options(language, selection != null || Prefs.cleanupStyle(this) != CleanupStyle.Exact,
+            PersonalMemory.snapshot.value.vocab.map { it.word }, selection)
+        val google = Gemini.Session(Prefs.apiKey(this, provider), options)
+        s.google = google
+        if (s.cancelled) return resetToIdle()
+        var stream = if (provider == Provider.Live && selection == null) google.stream { partial ->
+            if (session === s && !s.cancelled) report { it.copy(partial = partial) }
+        } else null
+        val blocks = ArrayList<FloatArray>()
+        var lastSpeech = SystemClock.elapsedRealtime()
+        var count = 0L
+        var source = "Gemini"
+        var raw = ""
+        var finalText = ""
+        var error: String? = null
+        var stopped = lastSpeech
+        try {
+            while (true) {
+                val block = queue.take()
+                if (block === END) break
+                if (s.cancelled) continue
+                blocks.add(block)
+                count += block.size
+                if (rms(block) >= SILENCE_RMS) lastSpeech = SystemClock.elapsedRealtime()
+                if (SystemClock.elapsedRealtime() - lastSpeech >= AUTO_STOP_MS) s.recording = false
+                if (stream?.send(block) == false) {
+                    stream.close()
+                    stream = null
+                    report { it.copy(partial = "", statusHint = "Live unavailable · using Gemini") }
+                }
+            }
+            if (s.cancelled) return resetToIdle()
+            stopped = SystemClock.elapsedRealtime()
+            report { it.copy(phase = Phase.Finishing, statusHint = "Transcribing…") }
+            val prepared = AudioEncoder.trimAndNormalize(concat(blocks))
+            if (s.micError != null || prepared.samples.isEmpty() || prepared.peakRms < 0.005f) {
+                error = s.micError ?: "Didn't catch any words"
+            } else {
+                raw = stream?.finish().orEmpty()
+                if (s.cancelled) return resetToIdle()
+                if (raw.isBlank()) {
+                    raw = google.transcribe(AudioEncoder.encodeWav(prepared.samples))
+                } else source = "Gemini Live"
+                if (selection != null) source = "Gemini Edit"
+                finalText = PersonalMemory.applyDeterministic(this, raw)
+            }
+        } catch (e: Exception) {
+            if (s.cancelled) return resetToIdle()
+            if (selection == null && Engine.isModelInstalled(this)) {
+                report { it.copy(statusHint = "Trying offline…") }
+                runCatching { transcribeLocally(concat(blocks), language) }.onSuccess {
+                    raw = it.first
+                    finalText = it.second
+                    source = "Offline"
+                }
+            }
+            if (finalText.isBlank()) {
+                error = (e as? Gemini.Failure)?.message ?: "Gemini couldn't transcribe. Check your connection."
+                if (selection == null && !s.cancelled) saveFailedRecording(blocks, count * 1000 / SAMPLE_RATE, appPackage)
+            }
+        } finally {
+            stream?.close()
+        }
+        val duration = count * 1000 / SAMPLE_RATE
+        val latency = SystemClock.elapsedRealtime() - stopped
+        main.post {
+            if (s.cancelled) return@post resetToIdle()
+            if (finalText.isNotBlank()) {
+                History.add(this, finalText, duration, appPackage, source)
+                onText(finalText)
+            } else if (error == null) error = "Didn't catch any words"
+            report {
+                it.copy(phase = idle, partial = "", statusHint = "", levels = emptyList(),
+                    recordingStartedAt = null, isVoiceEdit = false, error = error,
+                    lastSource = if (finalText.isBlank()) it.lastSource else source,
+                    lastRawText = raw, lastLatencyMs = latency, lastAudioMs = duration)
+            }
         }
     }
 
@@ -727,11 +819,11 @@ class DictationService : Service() {
                     shortSource = "Offline"
                 } else {
                     cloudFailure = friendlyCloudError(e)
-                    saveFailedRecording(allChunks, audioMs, appPackage, beforeCursor)
+                    saveFailedRecording(allChunks, audioMs, appPackage)
                 }
             } else {
                 cloudFailure = friendlyCloudError(e)
-                if (!isVoiceEdit) saveFailedRecording(allChunks, audioMs, appPackage, beforeCursor)
+                if (!isVoiceEdit) saveFailedRecording(allChunks, audioMs, appPackage)
             }
         }
 
@@ -742,8 +834,6 @@ class DictationService : Service() {
             s.micError != null -> s.micError
             else -> "Didn't catch any words"
         }
-
-        if (finalText.isNotBlank()) dismissPendingRetry(this)
 
         main.post {
             if (finalText.isNotBlank() && !s.cancelled) {
@@ -772,7 +862,6 @@ class DictationService : Service() {
         chunks: List<FloatArray>,
         audioMs: Long,
         appPackage: String?,
-        beforeCursor: String?,
     ) {
         if (chunks.isEmpty() || audioMs < 500L) return
         val prepared = AudioEncoder.trimAndNormalize(concat(chunks))
@@ -783,7 +872,6 @@ class DictationService : Service() {
             val meta = JSONObject()
                 .put("audioMs", audioMs)
                 .put("appPkg", appPackage ?: "")
-                .put("beforeCursor", beforeCursor ?: "")
                 .toString()
             failedMeta(this).writeText(meta)
             report { it.copy(pendingRetryAudioMs = audioMs) }
@@ -814,7 +902,6 @@ class DictationService : Service() {
         queue: LinkedBlockingQueue<FloatArray>,
         reader: Thread,
         appPackage: String?,
-        beforeCursor: String?,
         onText: (String) -> Unit,
     ) {
         if (!Engine.isModelInstalled(this)) {
@@ -837,9 +924,10 @@ class DictationService : Service() {
                 if (ended) break
             }
             if (!s.cancelled && samples > 0) {
-                saveFailedRecording(captured, samples * 1000L / SAMPLE_RATE, appPackage, beforeCursor)
+                saveFailedRecording(captured, samples * 1000L / SAMPLE_RATE, appPackage)
             }
-            fail("Offline (no local model) — saved clip to retry when online.")
+            if (s.cancelled) resetToIdle()
+            else fail("You’re offline. Connect to the internet or download a model.")
             return
         }
         PersonalMemory.load(this)
@@ -891,7 +979,7 @@ class DictationService : Service() {
             val problem = if (text.isBlank()) s.micError ?: "Didn't catch any words" else null
             val audioMs = samples * 1000 / SAMPLE_RATE
             val srcLabel = "Offline · ${Engine.backend?.label ?: "Local"}"
-            if (text.isNotBlank()) dismissPendingRetry(this)
+
             main.post {
                 if (text.isNotBlank() && !s.cancelled) {
                     onText(text)
@@ -935,6 +1023,7 @@ class DictationService : Service() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val buf = FloatArray(SAMPLE_RATE / 20)
         val levels = ArrayDeque<Float>()
+        var remaining = MAX_AUDIO_SAMPLES
         var stopAt = Long.MAX_VALUE
         try {
             audio.startRecording()
@@ -950,8 +1039,10 @@ class DictationService : Service() {
                     break
                 }
                 if (n == 0) continue
-                val chunk = buf.copyOf(n)
+                val chunk = buf.copyOf(minOf(n, remaining))
+                remaining -= chunk.size
                 queue.put(chunk)
+                if (remaining == 0) break
                 levels.addLast(level(chunk))
                 if (levels.size > LEVELS) levels.removeFirst()
                 Murmur.update { it.copy(levels = levels.toList()) }
@@ -1049,7 +1140,7 @@ class DictationService : Service() {
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_mic)
             .setContentTitle("Murmur is ready")
-            .setContentText("Tap or hold the bubble above your keyboard")
+            .setContentText("Open Murmur or choose the Murmur Voice keyboard")
             .setOngoing(true)
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Turn off", stop).build())

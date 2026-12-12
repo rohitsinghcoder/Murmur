@@ -20,10 +20,17 @@ object SecurePrefs {
     private const val TAG_BITS = 128
     private const val PREFIX = "enc:v1:"
 
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+
     @Synchronized
     private fun secretKey(): SecretKey {
+        cachedSecretKey?.let { return it }
         val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let { return it }
+        (ks.getKey(ALIAS, null) as? SecretKey)?.let {
+            cachedSecretKey = it
+            return it
+        }
         val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
         gen.init(
             KeyGenParameterSpec.Builder(
@@ -35,7 +42,7 @@ object SecurePrefs {
                 .setKeySize(256)
                 .build()
         )
-        return gen.generateKey()
+        return gen.generateKey().also { cachedSecretKey = it }
     }
 
     fun encrypt(plain: String): String? {

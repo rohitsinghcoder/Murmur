@@ -55,6 +55,13 @@
             android:taskAffinity="${applicationId}.quick"
             android:theme="@style/Theme.Murmur.Quick" />
 
+        <!-- Signature-protected IPC bridge for finishing an active Quick Dictate session cleanly. -->
+        <provider
+            android:name=".SnapBridge"
+            android:authorities="${applicationId}.snap"
+            android:exported="true"
+            android:permission="com.murmur.app.beta.permission.SNAP" />
+
         <!-- Quick Settings tile -->
         <service
             android:name=".MurmurTileService"

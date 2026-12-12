@@ -7,7 +7,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="com.murmur.app.beta.permission.SNAP" />
-    <queries><package android:name="com.murmur.app.beta" /></queries>
+    <queries>
+        <package android:name="com.murmur.app.beta" />
+        <provider android:authorities="com.murmur.app.beta.snap" />
+    </queries>
     <application
         android:label="Murmur Key"
         android:icon="@drawable/key_icon"

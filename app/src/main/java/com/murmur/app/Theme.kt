@@ -38,6 +38,8 @@ enum class CloudModel(val label: String, val apiId: String) {
 }
 
 object Prefs {
+    private val keyCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("murmur", Context.MODE_PRIVATE)
 
     fun theme(ctx: Context): ThemeMode =
@@ -54,16 +56,40 @@ object Prefs {
     fun setProvider(ctx: Context, value: Provider) =
         prefs(ctx).edit().putString("provider", value.name).apply()
 
-    fun apiKey(ctx: Context, provider: Provider = provider(ctx)): String =
-        if (provider == Provider.Offline) "" else
-            prefs(ctx).getString(provider.keyName, null)?.let(SecurePrefs::decrypt).orEmpty()
+    fun apiKey(ctx: Context, provider: Provider = provider(ctx)): String {
+        if (provider == Provider.Offline) return ""
+        val stored = prefs(ctx).getString(provider.keyName, null)
+        if (stored.isNullOrEmpty()) {
+            keyCache.remove(provider.keyName)
+            return ""
+        }
+        keyCache[provider.keyName]?.let { (cipher, plain) ->
+            if (cipher == stored) return plain
+        }
+        val plain = SecurePrefs.decrypt(stored).orEmpty()
+        if (plain.isNotEmpty()) keyCache[provider.keyName] = stored to plain
+        return plain
+    }
 
     fun setApiKey(ctx: Context, provider: Provider, key: String): Boolean {
         require(provider != Provider.Offline)
         val editor = prefs(ctx).edit()
-        if (key.isBlank()) editor.remove(provider.keyName)
-        else editor.putString(provider.keyName, SecurePrefs.encrypt(key.trim()) ?: return false)
-        return editor.commit()
+        val trimmed = key.trim()
+        val encrypted = if (trimmed.isBlank()) null else (SecurePrefs.encrypt(trimmed) ?: return false)
+        if (encrypted == null) editor.remove(provider.keyName)
+        else editor.putString(provider.keyName, encrypted)
+        val ok = editor.commit()
+        if (ok) {
+            if (encrypted == null) keyCache.remove(provider.keyName)
+            else keyCache[provider.keyName] = encrypted to trimmed
+        }
+        return ok
+    }
+
+    /** Pre-loads SharedPreferences and decrypts the active provider key off the UI thread. */
+    fun warmCache(ctx: Context) {
+        val p = provider(ctx)
+        if (p != Provider.Offline) apiKey(ctx, p)
     }
 
     fun groqApiKey(ctx: Context) = apiKey(ctx, Provider.Groq)
@@ -125,7 +151,7 @@ object Prefs {
 }
 
 @Composable
-fun MurmurTheme(mode: ThemeMode, content: @Composable () -> Unit) {
+fun MurmurTheme(mode: ThemeMode, edgeToEdge: Boolean = true, content: @Composable () -> Unit) {
     val dark = when (mode) {
         ThemeMode.System -> isSystemInDarkTheme()
         ThemeMode.Light -> false
@@ -165,12 +191,14 @@ fun MurmurTheme(mode: ThemeMode, content: @Composable () -> Unit) {
         surfaceContainerHighest = Color(0xFF202020),
     ) else base
 
-    val activity = ctx as ComponentActivity
-    DisposableEffect(dark) {
-        val transparent = android.graphics.Color.TRANSPARENT
-        val style = if (dark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, transparent)
-        activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
-        onDispose {}
+    if (edgeToEdge) {
+        val activity = ctx as ComponentActivity
+        DisposableEffect(dark) {
+            val transparent = android.graphics.Color.TRANSPARENT
+            val style = if (dark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, transparent)
+            activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+            onDispose {}
+        }
     }
     MaterialTheme(colorScheme = scheme, content = content)
 }

@@ -1,0 +1,230 @@
+package com.murmur.app
+
+import android.app.KeyguardManager
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Context
+import android.content.pm.PackageManager
+import android.database.Cursor
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.abs
+
+/** Rejects duplicate or bounced snap signals while staying idempotent across IPC retries. */
+internal class SnapSignalGate(private val debounceMs: Long = 350L) {
+    private var lastSeq = -1L
+    private var lastEventMs = -1L
+
+    @Synchronized
+    fun accept(seq: Long, eventMs: Long): Boolean {
+        if (seq > 0L && seq == lastSeq) return false
+        if (eventMs > 0L && lastEventMs > 0L && abs(eventMs - lastEventMs) < debounceMs) return false
+        if (seq > 0L) lastSeq = seq
+        if (eventMs > 0L) lastEventMs = eventMs
+        return true
+    }
+}
+
+/** Pure numeric latency and event counters for Snap Key diagnostics. Never stores user text. */
+internal object SnapMetrics {
+    @Volatile private var sessionPressMs = -1L
+    @Volatile private var sessionCreateMs = -1L
+    @Volatile private var frameMarked = false
+    @Volatile private var micMarked = false
+
+    @Volatile var lastPressToCreateMs = -1L
+        private set
+    @Volatile var lastPressToFrameMs = -1L
+        private set
+    @Volatile var lastPressToMicMs = -1L
+        private set
+    @Volatile var lastCreateToFrameMs = -1L
+        private set
+    @Volatile var lastCreateToMicMs = -1L
+        private set
+
+    private val bridgeSnaps = AtomicInteger(0)
+    private val bridgeFinishes = AtomicInteger(0)
+    private val bridgeLaunches = AtomicInteger(0)
+    private val bridgeDupes = AtomicInteger(0)
+    private val newIntents = AtomicInteger(0)
+
+    fun markCreate(pressMs: Long, nowMs: Long) {
+        sessionPressMs = pressMs
+        sessionCreateMs = nowMs
+        frameMarked = false
+        micMarked = false
+        lastPressToCreateMs = if (pressMs > 0L) (nowMs - pressMs).coerceIn(0L, 60_000L) else -1L
+    }
+
+    fun markFirstFrame(nowMs: Long) {
+        if (frameMarked) return
+        frameMarked = true
+        val create = sessionCreateMs
+        val press = sessionPressMs
+        if (create > 0L) lastCreateToFrameMs = (nowMs - create).coerceIn(0L, 60_000L)
+        if (press > 0L) lastPressToFrameMs = (nowMs - press).coerceIn(0L, 60_000L)
+    }
+
+    fun markMicStarted(nowMs: Long) {
+        if (micMarked) return
+        micMarked = true
+        val create = sessionCreateMs
+        val press = sessionPressMs
+        if (create > 0L) lastCreateToMicMs = (nowMs - create).coerceIn(0L, 60_000L)
+        if (press > 0L) lastPressToMicMs = (nowMs - press).coerceIn(0L, 60_000L)
+    }
+
+    fun markBridgeResult(status: String) {
+        bridgeSnaps.incrementAndGet()
+        when (status) {
+            "finishing", "copied" -> bridgeFinishes.incrementAndGet()
+            "launch" -> bridgeLaunches.incrementAndGet()
+            "duplicate" -> bridgeDupes.incrementAndGet()
+        }
+    }
+
+    fun markNewIntent() {
+        newIntents.incrementAndGet()
+    }
+
+    fun summary(): String =
+        "SnapMetrics pressToCreateMs=$lastPressToCreateMs pressToFrameMs=$lastPressToFrameMs " +
+            "pressToMicMs=$lastPressToMicMs createToFrameMs=$lastCreateToFrameMs " +
+            "createToMicMs=$lastCreateToMicMs snaps=${bridgeSnaps.get()} " +
+            "finishes=${bridgeFinishes.get()} launches=${bridgeLaunches.get()} " +
+            "dupes=${bridgeDupes.get()} newIntents=${newIntents.get()}"
+
+    fun toBundle(): Bundle = Bundle().apply {
+        putString("summary", summary())
+        putLong("pressToCreateMs", lastPressToCreateMs)
+        putLong("pressToFrameMs", lastPressToFrameMs)
+        putLong("pressToMicMs", lastPressToMicMs)
+        putLong("createToFrameMs", lastCreateToFrameMs)
+        putLong("createToMicMs", lastCreateToMicMs)
+        putInt("snaps", bridgeSnaps.get())
+        putInt("finishes", bridgeFinishes.get())
+        putInt("launches", bridgeLaunches.get())
+        putInt("dupes", bridgeDupes.get())
+        putInt("newIntents", newIntents.get())
+    }
+}
+
+/**
+ * Signature-protected IPC endpoint for the paired Murmur Key companion.
+ * Finishes an active Quick Dictate session in-process without background startActivity,
+ * and can warm non-mic caches on demand. Never starts the microphone directly.
+ */
+class SnapBridge : ContentProvider() {
+    companion object {
+        const val METHOD_SNAP = "snap"
+        const val METHOD_WARMUP = "warmup"
+        const val METHOD_STATS = "stats"
+        const val EXTRA_SEQ = "seq"
+        const val EXTRA_EVENT_MS = "event_ms"
+        const val EXTRA_STATUS = "status"
+
+        private val main = Handler(Looper.getMainLooper())
+        private val gate = SnapSignalGate()
+        private val warmPool = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "murmur-warm").apply { isDaemon = true }
+        }
+
+        internal fun warmAsync(ctx: Context) {
+            val appCtx = ctx.applicationContext
+            warmPool.execute {
+                runCatching {
+                    Prefs.warmCache(appCtx)
+                    History.load(appCtx)
+                    PersonalMemory.load(appCtx)
+                    if (Prefs.provider(appCtx).google) Gemini.warmUp()
+                }
+            }
+        }
+    }
+
+    override fun onCreate(): Boolean = true
+
+    override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
+        val ctx = context ?: return statusBundle("unavailable")
+        if (!callerSignedSame(ctx)) return statusBundle("denied")
+        return when (method) {
+            METHOD_WARMUP -> {
+                warmAsync(ctx)
+                statusBundle("warm")
+            }
+            METHOD_STATS -> SnapMetrics.toBundle()
+            METHOD_SNAP -> handleSnap(ctx, extras)
+            else -> statusBundle("unknown")
+        }
+    }
+
+    private fun callerSignedSame(ctx: Context): Boolean {
+        val caller = callingPackage ?: return false
+        if (caller == ctx.packageName) return true
+        @Suppress("DEPRECATION")
+        return ctx.packageManager.checkSignatures(ctx.packageName, caller) == PackageManager.SIGNATURE_MATCH
+    }
+
+    private fun handleSnap(ctx: Context, extras: Bundle?): Bundle {
+        val km = ctx.getSystemService(KeyguardManager::class.java)
+        if (km?.isKeyguardLocked == true) return statusBundle("locked")
+        val seq = extras?.getLong(EXTRA_SEQ, -1L) ?: -1L
+        val eventMs = extras?.getLong(EXTRA_EVENT_MS, -1L) ?: -1L
+        if (!gate.accept(seq, eventMs)) {
+            SnapMetrics.markBridgeResult("duplicate")
+            return statusBundle("duplicate")
+        }
+        val status = runOnMainSync {
+            val active = QuickDictateActivity.activeInstance
+            if (active != null && !active.isFinishing && !active.isDestroyed) {
+                active.handleSnapSignal(eventMs, seq)
+            } else {
+                warmAsync(ctx)
+                "launch"
+            }
+        }
+        SnapMetrics.markBridgeResult(status)
+        return statusBundle(status)
+    }
+
+    private fun runOnMainSync(block: () -> String): String {
+        if (Looper.myLooper() == Looper.getMainLooper()) return block()
+        val ref = AtomicReference("timeout")
+        val latch = CountDownLatch(1)
+        main.post {
+            try {
+                ref.set(block())
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(450, TimeUnit.MILLISECONDS)
+        return ref.get()
+    }
+
+    private fun statusBundle(status: String) = Bundle().apply {
+        putString(EXTRA_STATUS, status)
+    }
+
+    override fun query(
+        uri: Uri,
+        projection: Array<out String>?,
+        selection: String?,
+        selectionArgs: Array<out String>?,
+        sortOrder: String?,
+    ): Cursor? = null
+
+    override fun getType(uri: Uri): String? = null
+    override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+    override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+    override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+}

@@ -1,15 +1,23 @@
 package com.murmur.app
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -18,45 +26,90 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 
 /** Transient recorder launched by the tile, an in-app button or the signed companion. */
 class QuickDictateActivity : ComponentActivity() {
-    private var firstFocus = true
+    companion object {
+        const val EXTRA_PRESS_MS = "press_ms"
+        const val EXTRA_PRESS_SEQ = "press_seq"
+
+        @Volatile
+        internal var activeInstance: QuickDictateActivity? = null
+            private set
+    }
+
     private var waiting by mutableStateOf(false)
     private var recording by mutableStateOf(false)
     private var copying by mutableStateOf(false)
     private var result by mutableStateOf<String?>(null)
     private var problem by mutableStateOf<String?>(null)
     private var focused by mutableStateOf(false)
+    private var pendingStartOnFocus = false
+    private var stopped = false
+    private var lastSignalSeq = -1L
+    private var lastSignalMs = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Restoring the task must never restart audio capture.
-        firstFocus = savedInstanceState == null
+        if (Build.VERSION.SDK_INT >= 34) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
+        val transparent = android.graphics.Color.TRANSPARENT
+        val barStyle = SystemBarStyle.dark(transparent)
+        enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        activeInstance = this
+
+        val initialProvider = Prefs.provider(this)
+        val initialConfigured =
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
+                if (initialProvider == Provider.Offline) Engine.isModelInstalled(this) else Prefs.useCloud(this)
+
+        // Restoring the task must never restart audio capture.
+        if (savedInstanceState == null) {
+            val pressMs = intent.getLongExtra(EXTRA_PRESS_MS, -1L)
+            val pressSeq = intent.getLongExtra(EXTRA_PRESS_SEQ, -1L)
+            SnapMetrics.markCreate(pressMs, SystemClock.uptimeMillis())
+            if (pressSeq > 0L) lastSignalSeq = pressSeq
+            if (pressMs > 0L) lastSignalMs = pressMs
+            if (initialConfigured) startRecorder(fromCreate = true)
+        }
+
+        window.decorView.post { SnapMetrics.markFirstFrame(SystemClock.uptimeMillis()) }
+
         setContent {
             val state by Murmur.state.collectAsState()
-            val provider = remember { Prefs.provider(this) }
-            val configured = remember {
-                checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED &&
-                    if (provider == Provider.Offline) Engine.isModelInstalled(this) else Prefs.useCloud(this)
+            val animEnabled = remember { ValueAnimator.areAnimatorsEnabled() }
+            val reveal = remember { Animatable(if (animEnabled) 0f else 1f) }
+            val slidePx = with(LocalDensity.current) { 14.dp.toPx() }
+            LaunchedEffect(Unit) {
+                if (animEnabled) {
+                    reveal.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+                    )
+                }
             }
             BackHandler { exitRecorder() }
-            LaunchedEffect(waiting, focused, state.phase, state.error) {
-                if (!waiting || !focused) return@LaunchedEffect
+            LaunchedEffect(waiting, state.phase, state.error) {
+                if (!waiting || stopped || isFinishing) return@LaunchedEffect
                 when {
                     state.phase == Phase.Ready -> {
-                        waiting = false
-                        recording = DictationService.instance?.listen { text ->
-                            if (recording && !isFinishing) {
-                                recording = false
-                                result = text
-                                if (copying && focused) copyAndReturn(text)
-                            }
-                        } == true
-                        if (!recording) problem = "Microphone unavailable"
+                        val svc = DictationService.instance
+                        if (svc != null) beginListening(svc)
+                        else {
+                            waiting = false
+                            problem = "Microphone unavailable"
+                        }
                     }
                     state.phase.isActive || state.phase == Phase.Busy -> {
                         waiting = false
@@ -80,12 +133,21 @@ class QuickDictateActivity : ComponentActivity() {
                     problem = state.error ?: "Recording stopped"
                 }
             }
-            MurmurTheme(ThemeMode.Dark) {
+            MurmurTheme(ThemeMode.Dark, edgeToEdge = false) {
                 Box(Modifier.fillMaxSize().safeDrawingPadding().padding(16.dp), contentAlignment = Alignment.BottomCenter) {
-                    Column(Modifier.widthIn(max = 480.dp).verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        Modifier
+                            .widthIn(max = 480.dp)
+                            .graphicsLayer {
+                                val p = reveal.value
+                                alpha = p
+                                translationY = (1f - p) * slidePx
+                            }
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         when {
-                            !configured -> Panel {
+                            !initialConfigured -> Panel {
                                 Text("Set up Quick Dictate", style = MaterialTheme.typography.titleLarge)
                                 Caption("Choose a provider and allow microphone access in Murmur first.")
                                 Button(onClick = {
@@ -105,7 +167,7 @@ class QuickDictateActivity : ComponentActivity() {
                             }
                             else -> {
                                 problem?.let { Panel { Text(it, color = Color.White) } }
-                                Recorder(state, provider, true, waiting || copying, quick = true,
+                                Recorder(state, initialProvider, true, waiting || copying, quick = true,
                                     cancel = ::exitRecorder) {
                                     if (recording) finishRecording() else startRecorder()
                                 }
@@ -117,12 +179,57 @@ class QuickDictateActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        stopped = false
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action != "com.murmur.app.beta.SNAP" || isFinishing ||
-            getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
-        if (recording) finishRecording()
-        else if (focused && result != null) copyAndReturn(result.orEmpty())
+        if (intent.action != "com.murmur.app.beta.SNAP") return
+        SnapMetrics.markNewIntent()
+        val pressMs = intent.getLongExtra(EXTRA_PRESS_MS, -1L)
+        val pressSeq = intent.getLongExtra(EXTRA_PRESS_SEQ, -1L)
+        handleSnapSignal(pressMs, pressSeq)
+    }
+
+    /** Handles a Snap Key press delivered via SnapBridge or onNewIntent while this screen is active. */
+    internal fun handleSnapSignal(eventMs: Long, seq: Long): String {
+        if (isFinishing || isDestroyed || stopped ||
+            getSystemService(KeyguardManager::class.java).isKeyguardLocked) return "ignored"
+        if (seq > 0L && seq == lastSignalSeq) return "duplicate"
+        if (eventMs > 0L && lastSignalMs > 0L && abs(eventMs - lastSignalMs) < 350L) return "duplicate"
+        if (seq > 0L) lastSignalSeq = seq
+        if (eventMs > 0L) lastSignalMs = eventMs
+        return when {
+            recording && copying -> "already_finishing"
+            recording -> {
+                finishRecording()
+                if (copying) "finishing" else "ignored"
+            }
+            waiting -> "starting"
+            result != null -> {
+                copying = true
+                if (hasWindowFocus()) copyAndReturn(result.orEmpty())
+                "copied"
+            }
+            else -> {
+                startRecorder(fromCreate = false)
+                "restarted"
+            }
+        }
+    }
+
+    private fun beginListening(svc: DictationService) {
+        waiting = false
+        recording = svc.listen { text ->
+            if (recording && !isFinishing) {
+                recording = false
+                result = text
+                if (copying && hasWindowFocus()) copyAndReturn(text)
+            }
+        }
+        if (!recording) problem = "Microphone unavailable"
     }
 
     private fun finishRecording() {
@@ -139,24 +246,39 @@ class QuickDictateActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         focused = hasFocus
-        if (hasFocus && firstFocus) {
-            firstFocus = false
-            startRecorder()
+        if (hasFocus) {
+            if (pendingStartOnFocus) {
+                pendingStartOnFocus = false
+                startRecorder(fromCreate = false)
+            } else if (copying && result != null) {
+                copyAndReturn(result.orEmpty())
+            }
         }
     }
 
-    private fun startRecorder() {
-        if (!focused || isFinishing || getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
+    private fun startRecorder(fromCreate: Boolean = false) {
+        if (isFinishing || isDestroyed || stopped ||
+            getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+        if (!fromCreate && !focused) return
         val ready = if (Prefs.provider(this) == Provider.Offline) Engine.isModelInstalled(this) else Prefs.useCloud(this)
-        if (!ready || Murmur.state.value.phase.isActive) return
+        if (!ready || recording || waiting) return
+        val phase = Murmur.state.value.phase
+        if (phase.isActive || phase == Phase.Busy) return
         problem = null
         copying = false
+        pendingStartOnFocus = false
         Murmur.update { it.copy(error = null) }
+        val svc = DictationService.instance
+        if (svc != null && phase == Phase.Ready) {
+            beginListening(svc)
+            return
+        }
         waiting = true
         runCatching { DictationService.start(this) }.onFailure {
             waiting = false
-            problem = "Open Murmur and enable the microphone."
+            if (fromCreate) pendingStartOnFocus = true
+            else problem = "Open Murmur and enable the microphone."
         }
     }
 
@@ -168,13 +290,25 @@ class QuickDictateActivity : ComponentActivity() {
 
     private fun exitRecorder() {
         waiting = false
+        pendingStartOnFocus = false
+        if (activeInstance === this) activeInstance = null
         if (recording) DictationService.instance?.cancel()
         recording = false
         finishAndRemoveTask()
+        if (Build.VERSION.SDK_INT < 34) {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     override fun onStop() {
+        stopped = true
         if (!isFinishing) exitRecorder()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
+        super.onDestroy()
     }
 }

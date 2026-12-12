@@ -19,8 +19,15 @@ internal object Gemini {
     private const val SOCKET = "wss://$HOST/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     private const val MODEL = "gemini-transcribe-1"
     private const val LIVE = "gemini-transcribe-live-1"
-    private val client = OkHttpClient.Builder().followRedirects(false)
-        .retryOnConnectionFailure(false).readTimeout(60, TimeUnit.SECONDS).build()
+    private val client by lazy {
+        OkHttpClient.Builder().followRedirects(false)
+            .retryOnConnectionFailure(false).readTimeout(60, TimeUnit.SECONDS).build()
+    }
+
+    /** Pre-initializes the local HTTP client off the UI thread without sending network traffic. */
+    fun warmUp() {
+        client
+    }
 
     class Failure(val status: Int) : IOException(when (status) {
         400, 401, 403 -> "Google rejected the request. Check your key and model access."

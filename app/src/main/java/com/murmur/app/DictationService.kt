@@ -25,6 +25,8 @@ import android.os.SystemClock
 import android.service.quicksettings.TileService
 import org.json.JSONObject
 import java.io.File
+import java.io.FileDescriptor
+import java.io.PrintWriter
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Callable
@@ -252,9 +254,11 @@ class DictationService : Service() {
         }
 
         netPool.execute {
+            Prefs.warmCache(applicationContext)
             History.load(applicationContext)
             PersonalMemory.load(applicationContext)
             refreshPendingRetry(applicationContext)
+            if (Prefs.provider(applicationContext).google) Gemini.warmUp()
         }
 
         val phase = Murmur.state.value.phase
@@ -1031,6 +1035,7 @@ class DictationService : Service() {
                 s.micError = "The microphone is busy or unavailable."
                 return
             }
+            SnapMetrics.markMicStarted(SystemClock.uptimeMillis())
             while (!s.cancelled && SystemClock.elapsedRealtime() < stopAt) {
                 if (!s.recording && stopAt == Long.MAX_VALUE) stopAt = SystemClock.elapsedRealtime() + TAIL_MS
                 val n = audio.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
@@ -1145,6 +1150,11 @@ class DictationService : Service() {
             .setContentIntent(open)
             .addAction(Notification.Action.Builder(null, "Turn off", stop).build())
             .build()
+    }
+
+    override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>?) {
+        writer.println("DictationService phase=${Murmur.state.value.phase}")
+        writer.println(SnapMetrics.summary())
     }
 }
 

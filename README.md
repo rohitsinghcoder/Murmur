@@ -1,5 +1,9 @@
 # Murmur Beta for Android
 
+Fast AI voice typing for Android (`3.0-beta.20`, package `com.murmur.app.beta`) with Gemini Transcribe 1 & Gemini Live, Groq Whisper, optional offline NVIDIA Nemotron (Snapdragon NPU or CPU), a voice keyboard, Quick Dictate Live Alerts (Android 16+ / ColorOS 17), and the optional **Murmur Key** (`com.murmur.snap`) OnePlus Snap Key companion.
+
+> Looking for the older floating-bubble release (Murmur 2.1)? See the [`main`](https://github.com/rohitsinghcoder/Murmur/tree/main) branch. For Windows (x64 & ARM64), see [Murmur Desktop](https://github.com/rohitsinghcoder/murmur-desktop).
+
 The beta installs alongside the original app under `com.murmur.app.beta`. Keys, history and models are separate. Disable the original Murmur bubble in Android Accessibility settings if you used it. The beta has no Accessibility service.
 
 ## Getting started
@@ -69,9 +73,20 @@ The foreground-only test cannot launch Murmur from other apps. Use the Quick Dic
 - The keyboard blocks password, numeric password and no-personalized-learning fields flagged by the host app. It cancels if the input view closes or the cursor moves. Recordings have a five-minute limit.
 - Offline uses Nemotron. The English CPU download is about 464 MB. The Snapdragon SM8850 download is about 443 MB and requires a QNN build. Downloads are checked against SHA-256 hashes before extraction. Keep the app open until installation completes.
 
+## Project layout
+
+- `app/src/main/java/com/murmur/app/` — Main app (`com.murmur.app.beta`):
+  - `Gemini.kt`, `GroqClient.kt`, `Engine.kt`, `ModelInstaller.kt`, `AudioEncoder.kt` — Gemini (`gemini-transcribe-1` & `gemini-transcribe-live-1`), Groq Whisper + Smart cleanup, offline Nemotron (`sherpa-onnx 2.0.2` CPU/QNN NPU) and SHA-256 verified downloads.
+  - `DictationService.kt`, `QuickDictateActivity.kt`, `LiveAlerts.kt`, `QuickLiveSession.kt`, `QuickPill.kt`, `MicHaptics.kt` — Foreground microphone service, Quick Dictate overlay, native Live Alerts, custom Murmur pill and optional start/stop haptics.
+  - `MurmurKeyboard.kt`, `MurmurTileService.kt`, `Insertion.kt`, `Cleanup.kt`, `Numbers.kt`, `PersonalMemory.kt` — Voice IME keyboard, Quick Settings tile, deterministic text cleanup and dictionary/auto-learning.
+  - `SnapBridge.kt`, `SnapKey.kt`, `SnapKeyActivity.kt`, `SnapTrace.kt` — Signature-protected companion bridge, foreground Snap Key test and local latency metrics.
+  - `SecurePrefs.kt`, `History.kt`, `MainActivity.kt`, `SettingsPage.kt`, `PermissionsScreen.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` — Android Keystore encryption, app-private history and UI screens.
+- `snap/src/main/java/com/murmur/snap/` — Optional **Murmur Key** companion (`com.murmur.snap`, `1.4-beta`): `KeyActivity.kt`, `KeyService.kt`, `SnapPress.kt`.
+- `scripts/` — `fetch-deps.sh` (`sherpa-onnx 2.0.2` + Nemotron models), `sign-beta.ps1`, `measure-snap.ps1`, `test-snap-key.ps1`, `install-model.sh`, `benchmark.sh`.
+
 ## Build on Windows
 
-Use JDK 17, Android SDK platform 36 and build-tools 36.0.0. Set `sdk.dir` in local.properties. On a fresh checkout, run `bash scripts/fetch-deps.sh --npu SM8850` with curl, sha256sum, zip and unzip installed to get the native libraries and model archives. The APK excludes the model files.
+Use JDK 17, Android SDK platform 36 and build-tools 36.0.0. Set `sdk.dir` in local.properties. On a fresh checkout, run `bash scripts/fetch-deps.sh --npu SM8850` with curl, sha256sum, zip and unzip installed to get `sherpa-onnx 2.0.2`, Qualcomm QNN runtime libraries and model archives. The APK excludes the model files.
 
 Run these commands in PowerShell 7.
 

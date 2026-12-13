@@ -41,7 +41,7 @@ internal object LiveAlerts {
     const val RECORDING = 3
     // Safety net if the process dies during a recording (up to 5 minutes) or transcription.
     const val RECORDING_TIMEOUT_MS = 10 * 60_000L
-    const val CONFIRMATION_MS = 1100L
+    const val CONFIRMATION_MS = 750L
     // Heavy check with text presentation, so the timer slot doesn't get a boxed emoji.
     const val CHECK = "\u2714\uFE0E"
     private const val SUCCESS_COLOR = 0xFF50E58F.toInt()

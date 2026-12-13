@@ -7,6 +7,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class GeminiTest {
+    private fun finalSegment(text: String) =
+        JSONObject().put("inputTranscription", JSONObject().put("text", text))
+
+    @Test fun liveSmartReplacesRevisionsAndNeverCommitsInterimText() {
+        val turn = Gemini.LiveText(smart = true)
+        turn.accept(finalSegment("One two three"))
+        turn.accept(JSONObject().put("interimInputTranscription", JSONObject().put("text", "four")))
+        assertEquals("One two three", turn.text())
+        turn.accept(finalSegment("One, two, three, four."))
+        assertEquals("One, two, three, four.", turn.text())
+    }
+
+    @Test fun liveExactKeepsAllTwentyNumbersInOrder() {
+        val turn = Gemini.LiveText(smart = false)
+        for (n in 1..20) turn.accept(finalSegment(" $n"))
+        assertEquals((1..20).joinToString(" "), turn.text())
+    }
+
     @Test fun hindiSmartEdit() {
         val options = Gemini.options(Language.Hindi, true, listOf("Murmur"), "Fix me")
         assertEquals("SMART", options.getString("mode"))

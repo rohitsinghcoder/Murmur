@@ -10,7 +10,7 @@ The beta installs alongside the original app under `com.murmur.app.beta`. Keys, 
 4. For direct typing choose **Enable keyboard**, then enable **Murmur Voice** in Android keyboard settings. Android displays a keyboard trust warning. Keep your usual keyboard enabled. Switch to Murmur in a text field, dictate and tap **Finish** to insert and switch back. If your phone restricts microphone startup, tap **Enable mic** in Murmur first.
 5. For manual paste, add **Quick Dictate** from the Quick Settings edit menu. Tapping the tile starts recording when unlocked and configured. Tap **Finish & copy** to return, then paste into the field. This works with Gboard and requires no keyboard change. If recording ends automatically, choose **Copy and return** to copy the result.
 
-## Quick Dictate Live Alerts (Beta 19)
+## Quick Dictate Live Alerts (Beta 20)
 
 **Murmur is ready** stays silent in the notification shade while the service runs. During dictation, the separate **Quick Dictate** Live Alert shows the timer and controls. Finishing or cancelling removes only that temporary alert.
 
@@ -25,14 +25,18 @@ For a system alert, start Quick Dictate over another app. Tap the pill to expand
 
 For a native Live Alert, Murmur skips building its recorder screen unless startup is slow or the phone needs a fallback. Once Android confirms promotion, you can use the other app during recording. Locking the phone cancels an active system alert. An automatic stop saves successful text to History without replacing your clipboard. Notifications never include speech or transcripts.
 
+### Choosing a transcription provider
+
+Gemini sends the full clip after recording stops. Live streams during recording, so audio may already have been sent if you cancel. It signals the end of the turn as soon as the last audio block is queued. The timer remains visible until the final result is ready. If Live fails, Murmur can retry the full recording with Gemini. Offline keeps recognition local. See [Google's Live transcription guide](https://aistudio.google.com/docs/live-api/live-transcribe).
+
 ### Measuring Snap Key latency
 
-Use Beta 19 and Murmur Key 1.4 with the system Live Alert. After installing Key, restart listening and allow the one-time prompt. Use the physical button to record and finish a short phrase. Repeat twice, then compare with a real start after 30+ minutes of inactivity. To avoid keeping either process awake, run the harness after the test.
+Use Beta 20 and Murmur Key 1.4 with the system Live Alert. After installing Key, restart listening and allow the one-time prompt. Use the physical button to record and finish a short phrase. Repeat twice, then compare with a real start after 30+ minutes of inactivity. To avoid keeping either process awake, run the harness after the test.
 
 - Run `./scripts/measure-snap.ps1 -SelfTest` for synthetic checks or `./scripts/measure-snap.ps1 -Last 3` to read the latest three samples. Pass `-Serial <device>` with multiple USB or wireless targets.
 - The app keeps up to 24 duration samples locally for Snap Key sessions, including peaks for mic start, handoff and copy. Use recent samples for representative medians because the retained history favors peaks. No audio, transcript, package names or timestamps go into the samples.
 - Cold means the recorder service was absent. Idle 1 means Key went at least 30 minutes without a press. Idle -1 means the interval is unknown. The first nine stage columns after Idle are individual durations. Mic, FirstAudio, Posted and Handoff are totals from key down. Handoff ends when Murmur requests activity closure. Actual ColorOS animation time is outside the measurement.
-- StopKey, LastRead and Clipboard are totals from the finish press. Release and AfterRelease are individual durations. AfterRelease includes transcription and clipboard delivery. Beta 19 breaks this down into preparation, final recognition, cleanup and dispatch, and the clipboard write when available. An in-alert finish uses the local action time and leaves StopKey blank.
+- StopKey, LastRead and Clipboard are totals from the finish press. Release and AfterRelease are individual durations. AfterRelease includes transcription and clipboard delivery. The harness separates preparation, recognition, local retry, final processing, and the clipboard write when available. Beta 20 also identifies the provider and any fallback. LiveEnd measures when the Gemini Live finish signal was queued relative to the stop press. Signal delivery can overlap mic release. Older samples have an unknown provider. An in-alert finish uses the local action time and leaves StopKey blank.
 
 System mode always requests a native Live Alert, even from inside Murmur. If the phone cannot promote the recording or setup needs attention, the bottom recorder keeps the controls accessible. Only choosing **Murmur pill** enables the custom top pill.
 

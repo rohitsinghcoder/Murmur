@@ -62,6 +62,8 @@ class DictationService : Service() {
         private const val LEVELS = 48
 
         private val END = FloatArray(0)
+        // Distinct identity: the Live stream can finalize while AudioRecord releases.
+        private val LIVE_INPUT_ENDED = FloatArray(0)
 
         private val worker = Executors.newSingleThreadExecutor { r ->
             Thread({
@@ -521,8 +523,10 @@ class DictationService : Service() {
             } else if (useCloud && Prefs.provider(this).google) {
                 runGemini(s, queue, appPackage, selectedText, onText)
             } else if (useCloud) {
+                s.trace?.provider = SnapTrace.GROQ
                 runCloudSession(s, queue, reader, appPackage, beforeCursor, selectedText, onText)
             } else {
+                s.trace?.provider = SnapTrace.OFFLINE
                 runOfflineSession(s, queue, reader, appPackage, onText)
             }
         } catch (e: Throwable) {
@@ -554,6 +558,7 @@ class DictationService : Service() {
         var stream = if (provider == Provider.Live && selection == null) google.stream { partial ->
             if (session === s && !s.cancelled) report { it.copy(partial = partial) }
         } else null
+        s.trace?.provider = if (stream != null) SnapTrace.LIVE else SnapTrace.GEMINI
         val blocks = ArrayList<FloatArray>()
         var lastSpeech = SystemClock.elapsedRealtime()
         var count = 0L
@@ -567,6 +572,13 @@ class DictationService : Service() {
                 val block = queue.take()
                 if (block === END) break
                 if (s.cancelled) continue
+                if (block === LIVE_INPUT_ENDED) {
+                    if (stream != null && count > 0) {
+                        stream.endInput()
+                        s.trace?.let { it.liveEnd = it.sinceStop() }
+                    }
+                    continue
+                }
                 blocks.add(block)
                 count += block.size
                 if (rms(block) >= SILENCE_RMS) lastSpeech = SystemClock.elapsedRealtime()
@@ -588,6 +600,7 @@ class DictationService : Service() {
                 raw = stream?.finish().orEmpty()
                 if (s.cancelled) return resetToIdle()
                 if (raw.isBlank()) {
+                    if (provider == Provider.Live && selection == null) s.trace?.batchRetry = true
                     raw = google.transcribe(AudioEncoder.encodeWav(prepared.samples))
                 } else source = "Gemini Live"
                 s.trace?.let { it.recognized = it.sinceStop() }
@@ -598,7 +611,9 @@ class DictationService : Service() {
             if (s.cancelled) return resetToIdle()
             if (selection == null && Engine.isModelInstalled(this)) {
                 report { it.copy(statusHint = "Trying offline…") }
+                s.trace?.let { it.fallback = it.sinceStop() }
                 runCatching { transcribeLocally(concat(blocks), language) }.onSuccess {
+                    s.trace?.let { it.recognized = it.sinceStop() }
                     raw = it.first
                     finalText = it.second
                     source = "Offline"
@@ -841,8 +856,10 @@ class DictationService : Service() {
             }
             if (!isVoiceEdit && Engine.isModelInstalled(this) && allChunks.isNotEmpty()) {
                 report { it.copy(statusHint = "Offline fallback…") }
+                s.trace?.let { it.fallback = it.sinceStop() }
                 val fallback = runCatching { transcribeLocally(concat(allChunks), language) }.getOrNull()
                 if (fallback != null) {
+                    s.trace?.let { it.recognized = it.sinceStop() }
                     rawTranscript = fallback.first
                     finalText = fallback.second
                     sourceLabel = "Offline fallback · ${Engine.backend?.label ?: "Local"}"
@@ -1085,8 +1102,9 @@ class DictationService : Service() {
                     val origin = if (explicit) finishAt else SystemClock.elapsedRealtime()
                     stopAt = origin + StopTail.duration(explicit, quietMs)
                 }
-                if (SystemClock.elapsedRealtime() >= stopAt) break
-                val n = audio.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
+                val request = StopTail.samplesToRead(buf.size, stopAt, SystemClock.elapsedRealtime())
+                if (request == 0) break
+                val n = audio.read(buf, 0, request, AudioRecord.READ_BLOCKING)
                 if (n < 0) {
                     s.micError = "The microphone stopped working."
                     break
@@ -1106,6 +1124,9 @@ class DictationService : Service() {
                 Murmur.update { it.copy(levels = levels.toList()) }
             }
             s.trace?.let { it.lastBuffer = it.sinceStop() }
+            // The Gemini worker consumes this marker in FIFO order. Still wait for END
+            // and the usual audio validity checks before accepting any transcript.
+            if (s.google != null && !s.cancelled) queue.offer(LIVE_INPUT_ENDED)
             if (s.quick && s.finishAt >= 0L && !first && !s.cancelled) main.post {
                 if (session === s && !s.cancelled && !destroyed) MicHaptics.tick(this)
             }

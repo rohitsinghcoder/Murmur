@@ -77,7 +77,7 @@ internal fun SettingsPage(
                     }
                     Caption(when (provider) {
                         Provider.Gemini -> "Gemini Transcribe 1 processes your recording when you finish."
-                        Provider.Live -> "Gemini Live streams as you speak. If interrupted, Murmur retries with Gemini Transcribe 1."
+                        Provider.Live -> "Gemini Live streams as you speak, so there is less to send after you stop. Cancelling cannot recall audio already sent. If interrupted, Murmur retries with Gemini Transcribe 1."
                         Provider.Groq -> "Groq Whisper transcribes speech and can polish the result."
                         Provider.Offline -> "Uses only a downloaded model. Audio stays on your phone."
                     })

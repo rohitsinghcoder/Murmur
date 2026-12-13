@@ -30,6 +30,10 @@ internal class SnapTrace(
     private var stopDispatch = -1L
     @Volatile var lastBuffer = -1L
     @Volatile var released = -1L
+    @Volatile var provider = 0
+    @Volatile var liveEnd = -1L
+    @Volatile var batchRetry = false
+    @Volatile var fallback = -1L
     @Volatile var prepared = -1L
     @Volatile var recognized = -1L
     var delivering = -1L
@@ -50,7 +54,8 @@ internal class SnapTrace(
     fun row() = "idle=$idle cold=${if (cold) 1 else 0} detect=$detect checked=$checked launch=$launch " +
         "create=$create ready=$ready worker=$worker allocated=$allocated startCall=$startCall mic=$mic " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=19 " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=20 provider=$provider fallback=$fallback " +
+        "liveEnd=$liveEnd batchRetry=${if (batchRetry) 1 else 0} " +
         "prepared=$prepared recognized=$recognized delivering=$delivering"
 
     fun persist(app: Context) {
@@ -59,6 +64,10 @@ internal class SnapTrace(
     }
 
     companion object {
+        const val GEMINI = 1
+        const val LIVE = 2
+        const val GROQ = 3
+        const val OFFLINE = 4
         private const val FILE = "snap_timings"
         private const val KEY = "beta18"
         fun from(intent: Intent, press: Long, created: Long, cold: Boolean): SnapTrace? {
@@ -91,6 +100,13 @@ internal class SnapTrace(
 /** Don't cut through a trailing syllable. A quiet ending already has its audio padding. */
 internal object StopTail {
     const val FULL_MS = 220L
+
+    // Read only the remaining tail on the final blocking read, not another full 50 ms.
+    fun samplesToRead(capacity: Int, deadline: Long, now: Long): Int {
+        if (deadline == Long.MAX_VALUE) return capacity
+        val ms = (deadline - now).coerceAtLeast(0)
+        return minOf(capacity.toLong(), ms * SAMPLE_RATE / 1000).toInt()
+    }
     fun duration(quick: Boolean, quietMs: Long): Long =
         when {
             !quick -> FULL_MS

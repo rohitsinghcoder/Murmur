@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SnapTraceTest {
+    @Test fun lastMicReadStopsAtTheTailDeadline() {
+        assertEquals(800, StopTail.samplesToRead(800, Long.MAX_VALUE, 1000L))
+        assertEquals(800, StopTail.samplesToRead(800, 1100L, 1000L))
+        assertEquals(160, StopTail.samplesToRead(800, 1010L, 1000L))
+        assertEquals(0, StopTail.samplesToRead(800, 1000L, 1001L))
+    }
+
     @Test fun onlyExplicitCustomSelectionUsesTheMurmurPill() {
         assertEquals(RecorderMode.System, RecorderMode.selected(enabled = true, system = true))
         assertEquals(RecorderMode.Custom, RecorderMode.selected(enabled = true, system = false))

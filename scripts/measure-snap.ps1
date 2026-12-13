@@ -14,7 +14,17 @@ function Convert-SnapSample([string]$Line) {
         if (!$v.ContainsKey($field)) {throw "Missing metric $field"}
     }
     $kind = if ($v.cold) {'cold'} elseif ($v.idle -eq 1) {'idle'} elseif ($v.idle -eq 0) {'repeat'} else {'first'}
+    $provider = switch ($v.provider) {
+        1 {'Gemini'}
+        2 {'Live'}
+        3 {'Groq'}
+        4 {'Offline'}
+        default {'Unknown'}
+    }
+    if ($v.batchRetry -eq 1) { $provider += '>Gemini' }
+    if ($v.ContainsKey('fallback') -and $v.fallback -ge 0) { $provider += '>Offline' }
     [pscustomobject]@{
+        Provider=$provider
         Build=if ($v.ContainsKey('build')) {$v.build} else {18}
         Kind=$kind; Idle=$v.idle; Detect=Get-StageDuration $v.detect 0
         Checks=Get-StageDuration $v.checked $v.detect
@@ -30,10 +40,13 @@ function Convert-SnapSample([string]$Line) {
         Posted=Get-StageDuration $v.posted 0
         Handoff=Get-StageDuration $v.handoff 0
         StopKey=Get-StageDuration $v.stopDispatch 0
+        LiveEnd=if ($v.ContainsKey('liveEnd')) {Get-StageDuration $v.liveEnd 0}
         LastRead=Get-StageDuration $v.lastBuffer 0
         Release=Get-StageDuration $v.released $v.lastBuffer
         Prep=if ($v.ContainsKey('prepared')) {Get-StageDuration $v.prepared $v.released}
-        Recognize=if ($v.ContainsKey('recognized')) {Get-StageDuration $v.recognized $v.prepared}
+        Recognize=if ($v.fallback -ge 0 -and $v.ContainsKey('fallback')) {Get-StageDuration $v.fallback $v.prepared}
+            elseif ($v.ContainsKey('recognized')) {Get-StageDuration $v.recognized $v.prepared}
+        OfflineRetry=if ($v.ContainsKey('fallback')) {Get-StageDuration $v.recognized $v.fallback}
         Finalize=if ($v.ContainsKey('delivering')) {Get-StageDuration $v.delivering $v.recognized}
         Write=if ($v.ContainsKey('delivering')) {Get-StageDuration $v.copied $v.delivering}
         AfterRelease=Get-StageDuration $v.copied $v.released
@@ -49,6 +62,8 @@ if ($SelfTest) {
     if ($null -ne (Convert-SnapSample 'unrelated text')) {throw 'Bad filter'}
     $next = Convert-SnapSample ($sample + ' build=19 prepared=95 recognized=300 delivering=307')
     if ($next.Prep -ne 11 -or $next.Recognize -ne 205 -or $next.Finalize -ne 7 -or $next.Write -ne 3) {throw 'Bad stop breakdown'}
+    $retry = Convert-SnapSample ($sample + ' build=20 provider=2 liveEnd=80 batchRetry=1 prepared=95 fallback=120 recognized=300 delivering=307')
+    if ($retry.LiveEnd -ne 80 -or $retry.Provider -ne 'Live>Gemini>Offline' -or $retry.Recognize -ne 25 -or $retry.OfflineRetry -ne 180) {throw 'Bad retry breakdown'}
     'Snap timing self-test passed'
     return
 }
@@ -61,9 +76,9 @@ $lines | Where-Object { $_.Trim() -match '^Key(Launch|Finish) (?:[a-zA-Z]+=-?\d+
 $rows = @($lines | ForEach-Object { Convert-SnapSample $_ } | Select-Object -Last $Last)
 if (!$rows.Count) { 'No completed system Live Alert samples available. Start and finish a real Snap Key session, then rerun.'; return }
 'Milliseconds, oldest to newest. Blanks indicate unavailable timings.'
-$rows | Format-Table Build,Kind,Idle,Detect,Checks,Bridge,Activity,Setup,Queue,Allocate,Thread,StartCall,Mic,FirstAudio,Posted,Handoff -AutoSize | Out-String -Width 220
-$rows | Format-Table Build,Kind,StopKey,LastRead,Release,Prep,Recognize,Finalize,Write,AfterRelease,Clipboard -AutoSize | Out-String -Width 220
-foreach ($group in ($rows | Group-Object Build,Kind)) {
+$rows | Format-Table Build,Provider,Kind,Idle,Detect,Checks,Bridge,Activity,Setup,Queue,Allocate,Thread,StartCall,Mic,FirstAudio,Posted,Handoff -AutoSize | Out-String -Width 220
+$rows | Format-Table Build,Provider,Kind,StopKey,LiveEnd,LastRead,Release,Prep,Recognize,OfflineRetry,Finalize,Write,AfterRelease,Clipboard -AutoSize | Out-String -Width 220
+foreach ($group in ($rows | Group-Object Build,Provider,Kind)) {
     foreach ($name in 'Mic','FirstAudio','Handoff','Clipboard') {
         $numbers = @($group.Group | ForEach-Object { if($null -ne $_.$name){ $_.$name } } | Sort-Object)
         if ($numbers.Count) {

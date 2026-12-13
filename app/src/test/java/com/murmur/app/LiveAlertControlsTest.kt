@@ -15,7 +15,7 @@ class LiveAlertControlsTest {
 
     @Test fun completionIsASingleUnboxedCheckWithAShortHold() {
         assertEquals("✔\uFE0E", LiveAlerts.CHECK)
-        assertTrue(LiveAlerts.CONFIRMATION_MS in 1000L..1500L)
+        assertTrue(LiveAlerts.CONFIRMATION_MS in 650L..900L)
     }
 
     @Test fun onlyCurrentNotificationCanControlRecorder() {

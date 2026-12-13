@@ -101,11 +101,24 @@ internal object Gemini {
         }
     }
 
+    /** Smart final segments are cumulative revisions. Verbatim segments are incremental.
+     * https://aistudio.google.com/docs/live-api/live-transcribe#interim-transcriptions */
+    internal class LiveText(private val smart: Boolean) {
+        private val committed = StringBuilder()
+        fun accept(content: JSONObject) {
+            val segment = content.optJSONObject("inputTranscription")?.optString("text") ?: return
+            if (segment.isEmpty()) return
+            if (smart) committed.clear()
+            committed.append(segment)
+        }
+        fun text() = committed.toString().trim()
+    }
+
     // One manual turn. Only the mic worker waits for setup, while the reader queues audio.
     class Stream(key: String, options: JSONObject, private val partial: (String) -> Unit) : WebSocketListener() {
         private val ready = CompletableFuture<Unit>()
         private val result = CompletableFuture<String>()
-        private val text = StringBuilder()
+        private val transcript = LiveText(options.optString("mode") == "SMART")
         @Volatile private var ended = false
         private val setup = JSONObject().put("model", "models/$LIVE")
             .put("generationConfig", JSONObject("""{"responseModalities":["TEXT"]}"""))
@@ -129,12 +142,12 @@ internal object Gemini {
                     ready.complete(Unit)
                 }
                 val content = msg.optJSONObject("serverContent") ?: return
-                content.optJSONObject("inputTranscription")?.optString("text")?.let {
-                    this.text.append(it)
-                    if (!ended) partial(this.text.toString())
+                if (content.has("inputTranscription")) {
+                    transcript.accept(content)
+                    if (!ended) partial(transcript.text())
                 }
                 if (content.optBoolean("turnComplete") || content.optBoolean("generationComplete")) {
-                    result.complete(if (ended) this.text.toString().trim() else "")
+                    result.complete(if (ended) transcript.text() else "")
                 }
             }.onFailure { close() }
         }
@@ -152,9 +165,15 @@ internal object Gemini {
             socket.send(JSONObject().put("realtimeInput", JSONObject().put("audio", audio)).toString())
         }.getOrDefault(false)
 
-        fun finish(): String {
+        // Called by the same queue consumer as send(), always after the last PCM frame.
+        fun endInput() {
+            if (ended || result.isDone) return
             ended = true
-            if (!socket.send("""{"realtimeInput":{"activityEnd":{}}}""")) return ""
+            if (!socket.send("""{"realtimeInput":{"activityEnd":{}}}""")) close()
+        }
+
+        fun finish(): String {
+            endInput()
             return runCatching { result.get(15, TimeUnit.SECONDS) }.getOrDefault("")
         }
 

@@ -316,7 +316,21 @@ class PrivacyAndLifecycleTest {
     fun keyboardGuardBlocksFieldSwitchCursorMoveProtectedFieldAndSelectionDrift() {
         val guard = KeyboardSessionGuard()
         val token = guard.startField(initialSelStart = 5, initialSelEnd = 5)
+        var selectionReads = 0
+        val readDraft = { selectionReads++; "Synthetic draft" }
 
+        // Normal dictation (edit = false) never reads selection on start or commit.
+        assertNull(
+            guard.readInitialSelection(
+                token = token,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+                edit = false,
+                readSelection = readDraft,
+            )
+        )
         assertTrue(
             guard.canCommit(
                 token = token,
@@ -326,16 +340,28 @@ class PrivacyAndLifecycleTest {
                 currentPackage = "com.example.notes",
                 edit = false,
                 expectedSelection = null,
-                currentSelection = null,
+                readSelection = readDraft,
             )
         )
+        assertEquals(0, selectionReads)
 
-        // Switching to a password field blocks commit even before generation changes.
+        // Switching to a password field blocks both initial read and commit with zero reads.
         val passwordBlocked = protectedField(
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
             EditorInfo.IME_ACTION_DONE,
         )
         assertTrue(passwordBlocked)
+        assertNull(
+            guard.readInitialSelection(
+                token = token,
+                protected = passwordBlocked,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+                edit = true,
+                readSelection = readDraft,
+            )
+        )
         assertFalse(
             guard.canCommit(
                 token = token,
@@ -343,16 +369,85 @@ class PrivacyAndLifecycleTest {
                 sameConnection = true,
                 expectedPackage = "com.example.notes",
                 currentPackage = "com.example.notes",
-                edit = false,
-                expectedSelection = null,
-                currentSelection = null,
+                edit = true,
+                expectedSelection = "Synthetic draft",
+                readSelection = readDraft,
             )
         )
+        assertEquals(0, selectionReads)
 
-        // No-op cursor update keeps the session alive; moving cursor invalidates it.
+        // Connection mismatch or host package mismatch blocks both initial read and commit with zero reads.
+        assertNull(
+            guard.readInitialSelection(
+                token = token,
+                protected = false,
+                sameConnection = false,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+                edit = true,
+                readSelection = readDraft,
+            )
+        )
+        assertFalse(
+            guard.canCommit(
+                token = token,
+                protected = false,
+                sameConnection = false,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+                edit = true,
+                expectedSelection = "Synthetic draft",
+                readSelection = readDraft,
+            )
+        )
+        assertNull(
+            guard.readInitialSelection(
+                token = token,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.other",
+                edit = true,
+                readSelection = readDraft,
+            )
+        )
+        assertFalse(
+            guard.canCommit(
+                token = token,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.other",
+                edit = true,
+                expectedSelection = "Synthetic draft",
+                readSelection = readDraft,
+            )
+        )
+        assertEquals(0, selectionReads)
+
+        // No-op cursor update keeps the session alive; moving cursor invalidates it with zero reads.
         assertFalse(guard.updateSelection(5, 5))
         assertTrue(guard.updateSelection(6, 6))
-        assertFalse(guard.canStart(token, protected = false, sameConnection = true))
+        assertFalse(
+            guard.canStart(
+                token = token,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+            )
+        )
+        assertNull(
+            guard.readInitialSelection(
+                token = token,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+                edit = true,
+                readSelection = readDraft,
+            )
+        )
         assertFalse(
             guard.canCommit(
                 token = token,
@@ -360,28 +455,43 @@ class PrivacyAndLifecycleTest {
                 sameConnection = true,
                 expectedPackage = "com.example.notes",
                 currentPackage = "com.example.notes",
-                edit = false,
-                expectedSelection = null,
-                currentSelection = null,
+                edit = true,
+                expectedSelection = "Synthetic draft",
+                readSelection = readDraft,
             )
         )
+        assertEquals(0, selectionReads)
 
-        // Switching fields or apps invalidates previous session.
-        val editToken = guard.startField(0, 12)
-        assertFalse(
-            guard.canCommit(
+        // Valid Voice-Edit rejects blank initial selection without committing.
+        val editToken = guard.startField(0, 15)
+        assertNull(
+            guard.readInitialSelection(
                 token = editToken,
                 protected = false,
                 sameConnection = true,
                 expectedPackage = "com.example.notes",
-                currentPackage = "com.example.other",
-                edit = false,
-                expectedSelection = null,
-                currentSelection = null,
+                currentPackage = "com.example.notes",
+                edit = true,
+                readSelection = { selectionReads++; "   " },
             )
         )
+        assertEquals(1, selectionReads)
 
-        // Voice-Edit requires exact matching selection at commit time.
+        // Valid Voice-Edit reads selection lazily once on start and once on commit.
+        assertEquals(
+            "Synthetic draft",
+            guard.readInitialSelection(
+                token = editToken,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+                edit = true,
+                readSelection = readDraft,
+            ),
+        )
+        assertEquals(2, selectionReads)
+
         assertTrue(
             guard.canCommit(
                 token = editToken,
@@ -391,7 +501,34 @@ class PrivacyAndLifecycleTest {
                 currentPackage = "com.example.notes",
                 edit = true,
                 expectedSelection = "Synthetic draft",
-                currentSelection = "Synthetic draft",
+                readSelection = readDraft,
+            )
+        )
+        assertEquals(3, selectionReads)
+
+        assertFalse(
+            guard.canCommit(
+                token = editToken,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
+                edit = true,
+                expectedSelection = "Synthetic draft",
+                readSelection = { selectionReads++; "Changed selection" },
+            )
+        )
+        assertEquals(4, selectionReads)
+
+        // Finishing input / closing view invalidates the token with zero further reads.
+        guard.invalidate()
+        assertFalse(
+            guard.canStart(
+                token = editToken,
+                protected = false,
+                sameConnection = true,
+                expectedPackage = "com.example.notes",
+                currentPackage = "com.example.notes",
             )
         )
         assertFalse(
@@ -403,13 +540,10 @@ class PrivacyAndLifecycleTest {
                 currentPackage = "com.example.notes",
                 edit = true,
                 expectedSelection = "Synthetic draft",
-                currentSelection = "Changed selection",
+                readSelection = readDraft,
             )
         )
-
-        // Finishing input / closing view invalidates the token.
-        guard.invalidate()
-        assertFalse(guard.canStart(editToken, protected = false, sameConnection = true))
+        assertEquals(4, selectionReads)
     }
 
     // ---- Airplane mode, routing & failed-recording retry cache ----

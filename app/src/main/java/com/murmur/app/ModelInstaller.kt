@@ -27,11 +27,67 @@ internal object ModelInstaller {
     private const val MAX_ARCHIVE_BYTES = 500_000_000L
 
     data class Status(val running: Boolean = false, val message: String = "")
-    val status = MutableStateFlow(Status())
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var job: Job? = null
 
-    fun cancel() { job?.cancel() }
+    internal class InstallRunner(
+        private val scope: CoroutineScope,
+        val status: MutableStateFlow<Status> = MutableStateFlow(Status()),
+    ) {
+        private val lock = Any()
+        private var job: Job? = null
+
+        fun cancel() {
+            val current = synchronized(lock) { job }
+            current?.cancel()
+        }
+
+        fun start(run: (checkActive: () -> Unit, onStatus: (Status) -> Unit) -> Status): Boolean {
+            val launched: Job
+            synchronized(lock) {
+                if (status.value.running) return false
+                status.value = Status(true, "Connecting…")
+                lateinit var created: Job
+                created = scope.launch(start = CoroutineStart.LAZY) {
+                    val finalStatus = run(
+                        { coroutineContext.ensureActive() },
+                        { update ->
+                            synchronized(lock) {
+                                if (job === created && coroutineContext.isActive) status.value = update
+                            }
+                        },
+                    )
+                    synchronized(lock) {
+                        if (job === created) {
+                            status.value = finalStatus
+                            job = null
+                        }
+                    }
+                }
+                launched = created
+                job = launched
+                launched.invokeOnCompletion { cause ->
+                    synchronized(lock) {
+                        if (job === launched) {
+                            if (status.value.running) {
+                                status.value = Status(
+                                    running = false,
+                                    message = if (cause is CancellationException) "Download cancelled"
+                                    else "Couldn’t install. Check space and connection, then try again.",
+                                )
+                            }
+                            job = null
+                        }
+                    }
+                }
+            }
+            launched.start()
+            return true
+        }
+    }
+
+    private val runner = InstallRunner(CoroutineScope(Dispatchers.IO + SupervisorJob()))
+    val status = runner.status
+
+    fun cancel() = runner.cancel()
 
     private fun availableStorageBytes(ctx: Context, dir: File, requiredBytes: Long): Long {
         val storage = ctx.getSystemService(StorageManager::class.java)
@@ -135,6 +191,7 @@ internal object ModelInstaller {
             }
             check(files.isEmpty()) { "Missing model files." }
             if (npu) File(stage, "soc.txt").writeText("SM8850")
+            checkActive()
             check(swapDirectory(stage, target)) { "Could not install the offline files." }
             Status(message = "Model installed")
         } catch (_: CancellationException) {
@@ -149,14 +206,12 @@ internal object ModelInstaller {
     }
 
     fun start(ctx: Context, pack: ModelPack) {
-        if (status.value.running) return
-        status.value = Status(true, "Connecting…")
-        job = scope.launch {
+        runner.start { checkActive, onStatus ->
             val tmp = File(ctx.cacheDir, "offline.tar.bz2")
             val stage = File(ctx.filesDir, "model-install")
             val target = if (pack == ModelPack.Npu) Engine.npuDir(ctx) else Engine.modelDir(ctx)
             val client = OkHttpClient.Builder().followSslRedirects(false).build()
-            status.value = installPack(
+            installPack(
                 pack = pack,
                 tmp = tmp,
                 stage = stage,
@@ -174,8 +229,8 @@ internal object ModelInstaller {
                     }
                     body.byteStream()
                 },
-                onStatus = { status.value = it },
-                checkActive = { coroutineContext.ensureActive() },
+                onStatus = onStatus,
+                checkActive = checkActive,
             )
         }
     }

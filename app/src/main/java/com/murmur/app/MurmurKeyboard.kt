@@ -61,8 +61,28 @@ internal class KeyboardSessionGuard {
         return generation
     }
 
-    fun canStart(token: Int, protected: Boolean, sameConnection: Boolean): Boolean =
-        token == generation && !protected && sameConnection
+    fun canStart(
+        token: Int,
+        protected: Boolean,
+        sameConnection: Boolean,
+        expectedPackage: String,
+        currentPackage: String?,
+    ): Boolean =
+        token == generation && !protected && sameConnection && currentPackage == expectedPackage
+
+    fun readInitialSelection(
+        token: Int,
+        protected: Boolean,
+        sameConnection: Boolean,
+        expectedPackage: String,
+        currentPackage: String?,
+        edit: Boolean,
+        readSelection: () -> String?,
+    ): String? {
+        if (!edit) return null
+        if (!canStart(token, protected, sameConnection, expectedPackage, currentPackage)) return null
+        return readSelection()?.takeIf { it.isNotBlank() }
+    }
 
     fun canCommit(
         token: Int,
@@ -72,11 +92,11 @@ internal class KeyboardSessionGuard {
         currentPackage: String?,
         edit: Boolean,
         expectedSelection: String?,
-        currentSelection: String?,
+        readSelection: () -> String? = { null },
     ): Boolean {
         if (token != generation || protected || !sameConnection) return false
         if (currentPackage != expectedPackage) return false
-        if (edit && expectedSelection != currentSelection) return false
+        if (edit && expectedSelection != readSelection()) return false
         return true
     }
 }
@@ -290,13 +310,23 @@ class MurmurKeyboard : InputMethodService() {
                 true
             }
             if (ready != true) { openApp(); return@launch }
-            if (!guard.canStart(token, blocked(), currentInputConnection === connection)) return@launch
-            // Only send a selection to the cloud when explicitly requested by the user.
-            val selected = if (edit) connection.getSelectedText(0)?.toString() else null
-            if (edit && selected.isNullOrBlank()) return@launch
+            val startProtected = blocked()
+            val startSameConn = currentInputConnection === connection
+            val startPkg = currentInputEditorInfo?.packageName
+            if (!guard.canStart(token, startProtected, startSameConn, pkg, startPkg)) return@launch
+            // Only read and send a selection to the cloud when explicitly requested and all guards pass.
+            val selected = guard.readInitialSelection(
+                token = token,
+                protected = startProtected,
+                sameConnection = startSameConn,
+                expectedPackage = pkg,
+                currentPackage = startPkg,
+                edit = edit,
+                readSelection = { connection.getSelectedText(0)?.toString() },
+            )
+            if (edit && selected == null) return@launch
             owner = true
             if (DictationService.instance?.listen(appPackage = pkg, selectedText = selected) { text ->
-                    val currentSelection = if (edit) connection.getSelectedText(0)?.toString() else null
                     if (!guard.canCommit(
                             token = token,
                             protected = blocked(),
@@ -305,7 +335,7 @@ class MurmurKeyboard : InputMethodService() {
                             currentPackage = currentInputEditorInfo?.packageName,
                             edit = edit,
                             expectedSelection = selected,
-                            currentSelection = currentSelection,
+                            readSelection = { connection.getSelectedText(0)?.toString() },
                         )
                     ) return@listen
                     val insertion = if (edit) text else Insertion.fit(

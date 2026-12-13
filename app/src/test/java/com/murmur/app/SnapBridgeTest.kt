@@ -4,6 +4,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SnapBridgeTest {
+    @Test fun slowerHandoffIsRetainedWhenTheNextPressIsFast() {
+        SnapMetrics.markCreate(1000L, 1800L)
+        SnapMetrics.markReady(2200L)
+        SnapMetrics.markPosted(2300L)
+        SnapMetrics.markHandoff(3000L)
+        SnapMetrics.markMicStarted(3030L)
+        val slow = AlertStartup(800, 1200, 1300, 2000, 2030)
+        SnapMetrics.markCreate(5000L, 5020L)
+        assertEquals(-1L, SnapMetrics.lastPressToMicMs)
+        SnapMetrics.markReady(5025L)
+        SnapMetrics.markMicStarted(5030L)
+        SnapMetrics.markPosted(5040L)
+        SnapMetrics.markHandoff(5072L)
+        val fast = AlertStartup(20, 25, 40, 72, 30)
+        assertTrue(SnapMetrics.summary().contains("latest=$fast slowest=$slow"))
+    }
+
+    @Test fun tileLaunchDoesNotGenerateFakeKeyTimings() {
+        SnapMetrics.markCreate(-1L, 100L)
+        SnapMetrics.markReady(110L)
+        SnapMetrics.markPosted(130L)
+        SnapMetrics.markHandoff(162L)
+        assertTrue(SnapMetrics.summary().contains("latest=null"))
+    }
+
     @Test fun gateAcceptsDistinctSignalsAndRejectsDuplicatesOrBounce() {
         val gate = SnapSignalGate(debounceMs = 350L)
         assertTrue(gate.accept(seq = 1L, eventMs = 1000L))

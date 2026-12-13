@@ -10,6 +10,32 @@ The beta installs alongside the original app under `com.murmur.app.beta`. Keys, 
 4. For direct typing choose **Enable keyboard**, then enable **Murmur Voice** in Android keyboard settings. Android displays a keyboard trust warning. Keep your usual keyboard enabled. Switch to Murmur in a text field, dictate and tap **Finish** to insert and switch back. If your phone restricts microphone startup, tap **Enable mic** in Murmur first.
 5. For manual paste, add **Quick Dictate** from the Quick Settings edit menu. Tapping the tile starts recording when unlocked and configured. Tap **Finish & copy** to return, then paste into the field. This works with Gboard and requires no keyboard change. If recording ends automatically, choose **Copy and return** to copy the result.
 
+## Quick Dictate Live Alerts (Beta 19)
+
+**Murmur is ready** stays silent in the notification shade while the service runs. During dictation, the separate **Quick Dictate** Live Alert shows the timer and controls. Finishing or cancelling removes only that temporary alert.
+
+In **Settings → Appearance**, switch on **Quick Dictate Live Alerts** to try a top pill for the Snap Key and Quick Settings tile. Switch it off to restore the original bottom recorder. The keyboard and dashboard recorder keep their existing layouts.
+
+- **System Live Alert** is the default style on Android 16+ unless you previously chose a style. Allow notifications, then on the OnePlus 15 with ColorOS 17 tap **Notification settings** and enable **Show Live Updates on Live Alerts**. **Preview on Home** shows a 12-second countdown without starting the microphone. ColorOS handles the camera area, other alerts, status icons and animation. It may display a static icon, omit the capsule from screenshots or hide it while Murmur is in front.
+- **Murmur pill** opens below the status bar to keep music and system indicators clear. Tap the black pill to expand it. The recorder stays in front like the bottom overlay. **Preview Murmur pill** uses a simulated waveform with the microphone off. The controls support screenshots. If a transcript is available, **View live text** opens it in a separate, screenshot-protected window.
+
+For a system alert, start Quick Dictate over another app. Tap the pill to expand it, then **Finish & copy** or **Cancel**. A second Snap Key press also finishes and copies. The expanded card uses a circular version of the five-bar launcher icon. On finish, the timer stays at its final value while Murmur transcribes. The heavy ✔︎ appears for about a second only after a successful copy. The phone controls its color and transition. **Preview on Home** ends with the same confirmation without touching the clipboard. You can start another recording immediately.
+
+**Settings → Snap Key → Quick Dictate haptics** controls a short tap when recording starts and another when audio capture ends on a manual stop. It defaults to on and respects system touch feedback. The stop tap indicates the end of capture. Wait for the check before pasting.
+
+For a native Live Alert, Murmur skips building its recorder screen unless startup is slow or the phone needs a fallback. Once Android confirms promotion, you can use the other app during recording. Locking the phone cancels an active system alert. An automatic stop saves successful text to History without replacing your clipboard. Notifications never include speech or transcripts.
+
+### Measuring Snap Key latency
+
+Use Beta 19 and Murmur Key 1.4 with the system Live Alert. After installing Key, restart listening and allow the one-time prompt. Use the physical button to record and finish a short phrase. Repeat twice, then compare with a real start after 30+ minutes of inactivity. To avoid keeping either process awake, run the harness after the test.
+
+- Run `./scripts/measure-snap.ps1 -SelfTest` for synthetic checks or `./scripts/measure-snap.ps1 -Last 3` to read the latest three samples. Pass `-Serial <device>` with multiple USB or wireless targets.
+- The app keeps up to 24 duration samples locally for Snap Key sessions, including peaks for mic start, handoff and copy. Use recent samples for representative medians because the retained history favors peaks. No audio, transcript, package names or timestamps go into the samples.
+- Cold means the recorder service was absent. Idle 1 means Key went at least 30 minutes without a press. Idle -1 means the interval is unknown. The first nine stage columns after Idle are individual durations. Mic, FirstAudio, Posted and Handoff are totals from key down. Handoff ends when Murmur requests activity closure. Actual ColorOS animation time is outside the measurement.
+- StopKey, LastRead and Clipboard are totals from the finish press. Release and AfterRelease are individual durations. AfterRelease includes transcription and clipboard delivery. Beta 19 breaks this down into preparation, final recognition, cleanup and dispatch, and the clipboard write when available. An in-alert finish uses the local action time and leaves StopKey blank.
+
+System mode always requests a native Live Alert, even from inside Murmur. If the phone cannot promote the recording or setup needs attention, the bottom recorder keeps the controls accessible. Only choosing **Murmur pill** enables the custom top pill.
+
 ## OnePlus Snap Key (Beta 4+)
 
 The optional **Murmur Key** companion for Android 13+ uses the OnePlus 15 ColorOS 17 system marker `KEYCODE_ACTION_BUTTON_CLICK` and scan code 735. We measured this event on a CPH2745. Other phones or updates may use a different marker. Leave Snap Key set to **No action**.

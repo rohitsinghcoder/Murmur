@@ -59,6 +59,9 @@ class KeyService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val sequence = AtomicLong(0L)
+    private var lastPressElapsed = -1L
+    @Volatile private var lastLaunch = "none"
+    @Volatile private var lastFinish = "none"
     private val dispatcher = Executors.newSingleThreadExecutor { r ->
         Thread({
             AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_DISPLAY)
@@ -95,7 +98,8 @@ class KeyService : Service() {
             return START_NOT_STICKY
         }
         running = true
-        dispatcher.execute { warmUpTarget() }
+        // Keep speculative work out of the real key dispatch queue.
+        Thread({ warmUpTarget() }, "murmur-key-warm").apply { isDaemon = true }.start()
         Thread({ observe() }, "murmur-key").start()
         return START_NOT_STICKY
     }
@@ -212,6 +216,14 @@ class KeyService : Service() {
             main.post { if (!closed) shutdown("Permission or pairing changed") }
             return
         }
+        val checked = SystemClock.uptimeMillis()
+        val now = SystemClock.elapsedRealtime()
+        val idle = when {
+            lastPressElapsed < 0L -> -1L
+            now - lastPressElapsed >= 30 * 60_000L -> 1L
+            else -> 0L
+        }
+        lastPressElapsed = now
         val seq = sequence.incrementAndGet()
         count++
         lastTrigger = if (event.isDown) "down" else "up"
@@ -224,10 +236,13 @@ class KeyService : Service() {
         val bridgeStatus = runCatching {
             contentResolver.call(BRIDGE_URI, "snap", null, extras)?.getString("status")
         }.getOrNull()
+        val routed = SystemClock.uptimeMillis()
+        val timing = "detect=$lastDetectMs checks=${checked - receivedMs} bridge=${routed - checked}"
         lastBridgeStatus = bridgeStatus ?: "fallback"
 
         val nextMessage = when (bridgeStatus) {
             "finishing", "copied" -> {
+                lastFinish = timing
                 finishes++
                 "Finish sent · $count"
             }
@@ -240,12 +255,17 @@ class KeyService : Service() {
                         .setClassName(APP, "com.murmur.app.QuickDictateActivity")
                         .putExtra("press_ms", event.eventMs)
                         .putExtra("press_seq", seq)
+                        .putExtra("idle", idle)
+                        .putExtra("detect_ms", lastDetectMs)
+                        .putExtra("checked_ms", checked - event.eventMs)
+                        .putExtra("launch_ms", routed - event.eventMs)
                         .addFlags(
                             Intent.FLAG_ACTIVITY_NEW_TASK or
                                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                                 Intent.FLAG_ACTIVITY_NO_ANIMATION
                         )
                 )
+                lastLaunch = "$timing launchCall=${SystemClock.uptimeMillis() - routed}"
                 launches++
                 "Press received · $count"
             } catch (_: Exception) {
@@ -253,8 +273,10 @@ class KeyService : Service() {
             }
         }
         lastDispatchMs = (SystemClock.uptimeMillis() - receivedMs).coerceAtLeast(0L)
+        // The activity reads the status directly. Don't compete with the Live Alert.
+        val refreshNotification = nextMessage == "Could not open Murmur" || message == "Could not open Murmur"
         message = nextMessage
-        main.post {
+        if (refreshNotification) main.post {
             if (!closed) getSystemService(NotificationManager::class.java).notify(NOTE, notification())
         }
     }
@@ -293,6 +315,8 @@ class KeyService : Service() {
     }
 
     override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>) {
+        writer.println("KeyLaunch $lastLaunch")
+        writer.println("KeyFinish $lastFinish")
         writer.println(
             "Murmur Key active=$active state=$state count=$count launches=$launches finishes=$finishes " +
                 "trigger=$lastTrigger detectMs=$lastDetectMs dispatchMs=$lastDispatchMs " +

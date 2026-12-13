@@ -83,6 +83,7 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
     val time = remember { android.text.format.DateFormat.getTimeFormat(ctx) }
     var autoLearn by remember { mutableStateOf(Prefs.autoLearn(ctx)) }
     var page by rememberSaveable { mutableStateOf(Page.Home) }
+    var previewPill by remember { mutableStateOf(false) }
     var waiting by remember { mutableStateOf(false) }
     var retrying by remember { mutableStateOf(false) }
     SideEffect { onHomeVisible(page == Page.Home && !waiting && !retrying) }
@@ -151,7 +152,8 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
                 autoLearn = it
                 Prefs.setAutoLearn(ctx, it)
             }, { page = Page.Home }, ::notify)
-            Page.Settings -> SettingsPage(theme, onTheme, keyboard, { page = Page.Home }, { page = Page.Permissions })
+            Page.Settings -> SettingsPage(theme, onTheme, keyboard, resume, { previewPill = true },
+                { page = Page.Home }, { page = Page.Permissions })
             Page.Permissions -> PermissionsScreen(resume, keyboard, { page = Page.Settings }, { page = Page.Settings })
             Page.Home -> LazyColumn(
                 Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
@@ -232,6 +234,7 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
     }
+    if (previewPill) PillPreview { previewPill = false }
 }
 
 @Composable

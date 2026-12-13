@@ -30,7 +30,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
 /** Transient recorder launched by the tile, an in-app button or the signed companion. */
@@ -54,10 +58,18 @@ class QuickDictateActivity : ComponentActivity() {
     private var focused by mutableStateOf(false)
     private var pendingStartOnFocus = false
     private var stopped = false
+    private var mode = RecorderMode.Bottom
+    private val useSystemAlert get() = mode == RecorderMode.System
+    private val useCustomPill get() = mode == RecorderMode.Custom
+    private var promotionPending by mutableStateOf(false)
+    private var deferredUi: (() -> Unit)? = null
+    private var expanded by mutableStateOf(false)
+    private var trace: SnapTrace? = null
     private var lastSignalSeq = -1L
     private var lastSignalMs = -1L
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val createdAt = SystemClock.uptimeMillis()
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= 34) {
             overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, R.anim.quick_enter, R.anim.quick_enter)
@@ -69,9 +81,16 @@ class QuickDictateActivity : ComponentActivity() {
         val transparent = android.graphics.Color.TRANSPARENT
         val barStyle = SystemBarStyle.dark(transparent)
         enableEdgeToEdge(statusBarStyle = barStyle, navigationBarStyle = barStyle)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        // A second tile tap or a companion fallback launch finishes the existing session.
+        DictationService.instance?.liveSession?.takeIf { it.detached }?.let {
+            if (savedInstanceState == null) it.finish()
+            finishNow()
+            return
+        }
+        mode = RecorderMode.selected(Prefs.liveAlerts(this), Prefs.systemPill(this))
+        if (mode == RecorderMode.Bottom) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         val animEnabled = ValueAnimator.areAnimatorsEnabled()
-        if (animEnabled) window.setDimAmount(0f)
+        if (animEnabled || mode != RecorderMode.Bottom) window.setDimAmount(0f)
         activeInstance = this
 
         val initialProvider = Prefs.provider(this)
@@ -83,7 +102,8 @@ class QuickDictateActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             val pressMs = intent.getLongExtra(EXTRA_PRESS_MS, -1L)
             val pressSeq = intent.getLongExtra(EXTRA_PRESS_SEQ, -1L)
-            SnapMetrics.markCreate(pressMs, SystemClock.uptimeMillis())
+            SnapMetrics.markCreate(pressMs, createdAt)
+            trace = SnapTrace.from(intent, pressMs, createdAt, DictationService.instance == null)
             if (pressSeq > 0L) lastSignalSeq = pressSeq
             if (pressMs > 0L) lastSignalMs = pressMs
             if (initialConfigured) startRecorder(fromCreate = true)
@@ -91,6 +111,35 @@ class QuickDictateActivity : ComponentActivity() {
 
         window.decorView.post { SnapMetrics.markFirstFrame(SystemClock.uptimeMillis()) }
 
+        if (useSystemAlert && (waiting || promotionPending)) {
+            // ColorOS hides the capsule until this transparent activity finishes. Keep Compose
+            // off that path, including when the microphone service has to start from scratch.
+            deferredUi = { installRecorderUi(initialConfigured, initialProvider, animEnabled) }
+            if (waiting) awaitNativeStart()
+            return
+        }
+        installRecorderUi(initialConfigured, initialProvider, animEnabled)
+    }
+
+    private fun awaitNativeStart() {
+        lifecycleScope.launch {
+            // A longer model load needs the regular preparing / cancel controls.
+            val state = withTimeoutOrNull(400L) {
+                Murmur.state.first {
+                    (it.phase != Phase.Off && it.phase != Phase.Loading) || it.error != null
+                }
+            }
+            if (!waiting || stopped || exiting || isFinishing || isDestroyed) return@launch
+            if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+                exitRecorder(immediate = true)
+                return@launch
+            }
+            if (state?.phase == Phase.Ready) DictationService.instance?.let { beginListening(it) }
+            if (!promotionPending) showRecorderControls()
+        }
+    }
+
+    private fun installRecorderUi(initialConfigured: Boolean, initialProvider: Provider, animEnabled: Boolean) {
         setContent {
             val liveState by Murmur.state.collectAsState()
             // Freeze displayed card state while fading out so Cancel / Finish never flashes another state.
@@ -102,6 +151,14 @@ class QuickDictateActivity : ComponentActivity() {
             }
             val state = frozenState.value
             val busy = frozenBusy.value
+            val showPill = useCustomPill && (recording || waiting || exiting && state.phase.isActive)
+            // The pill contains controls only. Live text opens in a separate secure dialog.
+            val secure = !showPill
+            DisposableEffect(secure) {
+                if (secure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                onDispose {}
+            }
 
             val reveal = remember { Animatable(if (animEnabled) 0f else 1f) }
             val enterSlidePx = with(LocalDensity.current) { 14.dp.toPx() }
@@ -112,7 +169,7 @@ class QuickDictateActivity : ComponentActivity() {
                         targetValue = 1f,
                         animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
                     ) {
-                        window.setDimAmount(DIM_AMOUNT * value)
+                        if (mode == RecorderMode.Bottom) window.setDimAmount(DIM_AMOUNT * value)
                     }
                 }
             }
@@ -123,7 +180,7 @@ class QuickDictateActivity : ComponentActivity() {
                         targetValue = 0f,
                         animationSpec = tween(durationMillis = 75, easing = FastOutSlowInEasing),
                     ) {
-                        window.setDimAmount(DIM_AMOUNT * value)
+                        if (mode == RecorderMode.Bottom) window.setDimAmount(DIM_AMOUNT * value)
                     }
                 } else {
                     window.setDimAmount(0f)
@@ -135,7 +192,7 @@ class QuickDictateActivity : ComponentActivity() {
                     window.decorView.post { finishNow() }
                 }
             }
-            BackHandler { exitRecorder() }
+            BackHandler { if (expanded && recording) expanded = false else exitRecorder() }
             LaunchedEffect(waiting, liveState.phase, liveState.error, exiting) {
                 if (!waiting || stopped || isFinishing || exiting) return@LaunchedEffect
                 when {
@@ -170,6 +227,13 @@ class QuickDictateActivity : ComponentActivity() {
                 }
             }
             MurmurTheme(ThemeMode.Dark, edgeToEdge = false) {
+                if (promotionPending) return@MurmurTheme
+                if (showPill) {
+                    QuickPill(state, busy, expanded, toggle = { expanded = !expanded },
+                        finish = ::finishRecording, cancel = { exitRecorder() },
+                        modifier = Modifier.graphicsLayer { alpha = reveal.value })
+                    return@MurmurTheme
+                }
                 // Exclude IME insets so Gboard showing/hiding behind this overlay never bounces the card.
                 Box(
                     Modifier
@@ -177,7 +241,7 @@ class QuickDictateActivity : ComponentActivity() {
                         .systemBarsPadding()
                         .displayCutoutPadding()
                         .padding(16.dp),
-                    contentAlignment = Alignment.BottomCenter,
+                    contentAlignment = if (useCustomPill) Alignment.TopCenter else Alignment.BottomCenter,
                 ) {
                     Column(
                         Modifier
@@ -185,7 +249,8 @@ class QuickDictateActivity : ComponentActivity() {
                             .graphicsLayer {
                                 val p = reveal.value
                                 alpha = p
-                                translationY = (1f - p) * if (exiting) exitSlidePx else enterSlidePx
+                                val direction = if (useCustomPill) -1f else 1f
+                                translationY = direction * (1f - p) * if (exiting) exitSlidePx else enterSlidePx
                             }
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -250,6 +315,7 @@ class QuickDictateActivity : ComponentActivity() {
         return when {
             recording && copying -> "already_finishing"
             recording -> {
+                trace?.finish(eventMs, SystemClock.uptimeMillis())
                 finishRecording()
                 if (copying) "finishing" else "ignored"
             }
@@ -268,23 +334,54 @@ class QuickDictateActivity : ComponentActivity() {
 
     private fun beginListening(svc: DictationService) {
         waiting = false
-        recording = svc.listen { text ->
-            if (recording && !isFinishing && !exiting) {
-                recording = false
-                if (copying && hasWindowFocus() && text.isNotBlank()) {
-                    copyText(this, text)
-                    exitRecorder()
-                } else {
-                    result = text
-                }
+        expanded = false
+        if (useSystemAlert && Build.VERSION.SDK_INT >= 36) {
+            SnapMetrics.markReady(SystemClock.uptimeMillis())
+            val session = QuickLiveSession(svc, this, trace)
+            recording = svc.listen(quick = true, trace = trace, onText = session::deliver)
+            if (recording) {
+                promotionPending = true
+                svc.liveSession = session
+                session.begin()
             }
-        }
+        } else recording = svc.listen(quick = true, trace = trace, onText = ::receiveText)
         if (!recording) problem = "Microphone unavailable"
     }
 
-    private fun finishRecording() {
+    internal fun showRecorderControls() {
+        promotionPending = false
+        val render = deferredUi ?: return
+        deferredUi = null
+        if (!stopped && !exiting && !isFinishing && !isDestroyed) render()
+    }
+
+    internal fun receiveText(text: String) {
+        if (!recording || isFinishing || exiting) return
+        recording = false
+        if (copying && hasWindowFocus() && text.isNotBlank()) {
+            copyText(this, text)
+            trace?.let { it.copied = it.sinceStop() }
+            exitRecorder()
+        } else result = text
+    }
+
+    /** Only a confirmed system Live Update can keep recording after this activity closes. */
+    internal fun releaseToAlert(): Boolean {
+        if (expanded || copying || !recording || stopped || exiting || isFinishing || isDestroyed ||
+            getSystemService(KeyguardManager::class.java).isKeyguardLocked) return false
+        recording = false
+        exiting = true
+        deferredUi = null
+        trace = null // QuickLiveSession owns the sample after a successful handoff.
+        if (activeInstance === this) activeInstance = null
+        finishNow()
+        return true
+    }
+
+    internal fun finishRecording() {
         if (exiting || !recording || copying || Murmur.state.value.phase != Phase.Listening) return
         copying = true
+        trace?.finish(-1L, SystemClock.uptimeMillis())
         DictationService.instance?.finish()
     }
 
@@ -311,8 +408,12 @@ class QuickDictateActivity : ComponentActivity() {
             getSystemService(KeyguardManager::class.java).isKeyguardLocked ||
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         if (!fromCreate && !focused) return
-        val ready = if (Prefs.provider(this) == Provider.Offline) Engine.isModelInstalled(this) else Prefs.useCloud(this)
-        if (!ready || recording || waiting) return
+        if (recording || waiting) return
+        // onCreate just verified the provider, including the offline model files.
+        if (!fromCreate) {
+            val ready = if (Prefs.provider(this) == Provider.Offline) Engine.isModelInstalled(this) else Prefs.useCloud(this)
+            if (!ready) return
+        }
         val phase = Murmur.state.value.phase
         if (phase.isActive || phase == Phase.Busy) return
         problem = null
@@ -338,18 +439,23 @@ class QuickDictateActivity : ComponentActivity() {
         exitRecorder()
     }
 
-    private fun exitRecorder(immediate: Boolean = false) {
+    internal fun exitRecorder(immediate: Boolean = false) {
         if (exiting) {
             if (immediate && !isFinishing) finishNow()
             return
         }
         exiting = true
+        val noUi = deferredUi != null
+        deferredUi = null
         waiting = false
         pendingStartOnFocus = false
         if (activeInstance === this) activeInstance = null
-        if (recording) DictationService.instance?.cancel()
+        if (recording) DictationService.instance?.let { service ->
+            service.liveSession?.close()
+            service.cancel()
+        }
         recording = false
-        if (immediate) finishNow()
+        if (immediate || noUi) finishNow()
     }
 
     private fun finishNow() {
@@ -371,6 +477,7 @@ class QuickDictateActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (activeInstance === this) activeInstance = null
+        trace?.takeIf { it.ready >= 0L }?.persist(applicationContext)
         super.onDestroy()
     }
 }

@@ -42,6 +42,8 @@ internal fun SettingsPage(
     theme: ThemeMode,
     onTheme: (ThemeMode) -> Unit,
     keyboard: Boolean,
+    resume: Int,
+    previewPill: () -> Unit,
     back: () -> Unit,
     openPermissions: () -> Unit,
 ) {
@@ -52,6 +54,7 @@ internal fun SettingsPage(
     var model by remember { mutableStateOf(Prefs.cloudModel(ctx)) }
     var adapt by remember { mutableStateOf(Prefs.autoAdaptTone(ctx)) }
     var npu by remember { mutableStateOf(Prefs.useNpu(ctx)) }
+    var micHaptics by remember { mutableStateOf(Prefs.micHaptics(ctx)) }
     var keyDialog by remember { mutableStateOf(false) }
     var hasKey by remember(provider) { mutableStateOf(Prefs.apiKey(ctx, provider).isNotBlank()) }
     val status by ModelInstaller.status.collectAsState()
@@ -110,11 +113,24 @@ internal fun SettingsPage(
                 Panel {
                     Text("Appearance", fontWeight = FontWeight.SemiBold)
                     Choices(ThemeMode.entries, theme, { it.label }, onTheme)
+                    HorizontalDivider()
+                    LiveAlertSetting(resume, previewPill)
                 }
             }
             item {
                 Panel {
                     Text("Snap Key", fontWeight = FontWeight.SemiBold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Quick Dictate haptics", fontWeight = FontWeight.Medium)
+                            Caption("Feel a tap when the mic starts and stops. Follows system touch feedback.")
+                        }
+                        Switch(micHaptics, { enabled ->
+                            micHaptics = enabled
+                            Prefs.setMicHaptics(ctx, enabled)
+                        })
+                    }
+                    HorizontalDivider()
                     val helper = ctx.packageManager.getLaunchIntentForPackage("com.murmur.snap")
                     if (helper != null && ctx.packageManager.checkSignatures(ctx.packageName, "com.murmur.snap") ==
                         android.content.pm.PackageManager.SIGNATURE_MATCH) {

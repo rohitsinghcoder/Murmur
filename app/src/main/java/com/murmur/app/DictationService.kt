@@ -23,6 +23,7 @@ import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
 import android.service.quicksettings.TileService
+import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.FileDescriptor
@@ -43,9 +44,13 @@ class DictationService : Service() {
     companion object {
         private const val ACTION_STOP = "com.murmur.app.STOP"
         private const val CHANNEL = "murmur"
-        private const val NOTIFICATION_ID = 1
+        internal const val READY_ID = 1
 
-        private const val TAIL_MS = 220L
+        private val inputBufferBytes by lazy {
+            max(AudioRecord.getMinBufferSize(
+                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT
+            ), SAMPLE_RATE * 4 * 2)
+        }
         private const val AUTO_STOP_MS = 30_000L
         private const val MAX_AUDIO_SAMPLES = SAMPLE_RATE * 60 * 5
 
@@ -208,8 +213,11 @@ class DictationService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private val clearConfirmation = Runnable { dismissLiveAlert() }
+    @Volatile internal var liveSession: QuickLiveSession? = null
 
-    private class Session {
+    private class Session(val quick: Boolean, val trace: SnapTrace?) {
+        @Volatile var finishAt = -1L
         @Volatile var recording = true
         @Volatile var cancelled = false
         @Volatile var micError: String? = null
@@ -236,16 +244,18 @@ class DictationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (main.hasCallbacks(clearConfirmation)) dismissLiveAlert()
         if (intent?.action == ACTION_STOP) {
             cancel()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
+        if (liveSession != null) return START_NOT_STICKY
         try {
             if (android.os.Build.VERSION.SDK_INT >= 30) {
-                startForeground(NOTIFICATION_ID, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-            } else startForeground(NOTIFICATION_ID, notification())
+                startForeground(READY_ID, readyNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else startForeground(READY_ID, readyNotification())
         } catch (e: Exception) {
             Murmur.update { it.copy(phase = Phase.Off, error = "Couldn't start Murmur: ${e.message}") }
             notifyTile(this)
@@ -254,6 +264,7 @@ class DictationService : Service() {
         }
 
         netPool.execute {
+            inputBufferBytes
             Prefs.warmCache(applicationContext)
             History.load(applicationContext)
             PersonalMemory.load(applicationContext)
@@ -352,6 +363,8 @@ class DictationService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        liveSession?.close()
+        dismissLiveAlert()
         cancel()
         if (instance === this) instance = null
         Murmur.update {
@@ -390,14 +403,18 @@ class DictationService : Service() {
      * When [selectedText] is non-blank (user highlighted text in an app) and Cloud AI is active,
      * enters Voice-Edit mode and applies the spoken instruction directly to the selection.
      */
-    fun listen(
+    internal fun listen(
+        quick: Boolean = false,
+        trace: SnapTrace? = null,
         appPackage: String? = null,
         beforeCursor: String? = null,
         selectedText: String? = null,
         onText: (String) -> Unit,
     ): Boolean {
         if (destroyed || Murmur.state.value.phase != Phase.Ready) return false
-        val s = Session().also { session = it }
+        if (main.hasCallbacks(clearConfirmation)) dismissLiveAlert()
+        val s = Session(quick, trace).also { session = it }
+        trace?.let { it.ready = it.elapsed() }
         val now = SystemClock.elapsedRealtime()
         val voiceEdit = !selectedText.isNullOrBlank() && Prefs.useCloud(this)
         Murmur.update {
@@ -434,7 +451,11 @@ class DictationService : Service() {
     }
 
     fun finish() {
-        session?.recording = false
+        session?.let {
+            if (it.finishAt < 0L) it.finishAt = SystemClock.elapsedRealtime()
+            it.recording = false
+        }
+        liveSession?.onFinishRequested()
     }
 
     fun cancel() {
@@ -453,16 +474,15 @@ class DictationService : Service() {
         selectedText: String?,
         onText: (String) -> Unit,
     ) {
+        s.trace?.let { it.worker = it.elapsed() }
+        if (s.cancelled) return resetToIdle()
         val audio = try {
-            val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_FLOAT
-            )
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_FLOAT,
-                max(minBuf, SAMPLE_RATE * 4 * 2),
+                inputBufferBytes,
             )
         } catch (e: SecurityException) {
             fail("Microphone permission is missing.")
@@ -477,6 +497,7 @@ class DictationService : Service() {
             return
         }
 
+        s.trace?.let { it.allocated = it.elapsed() }
         val queue = LinkedBlockingQueue<FloatArray>()
         val reader = Thread({ record(s, audio, queue) }, "murmur-mic")
         reader.start()
@@ -563,11 +584,13 @@ class DictationService : Service() {
             if (s.micError != null || prepared.samples.isEmpty() || prepared.peakRms < 0.005f) {
                 error = s.micError ?: "Didn't catch any words"
             } else {
+                s.trace?.let { it.prepared = it.sinceStop() }
                 raw = stream?.finish().orEmpty()
                 if (s.cancelled) return resetToIdle()
                 if (raw.isBlank()) {
                     raw = google.transcribe(AudioEncoder.encodeWav(prepared.samples))
                 } else source = "Gemini Live"
+                s.trace?.let { it.recognized = it.sinceStop() }
                 if (selection != null) source = "Gemini Edit"
                 finalText = PersonalMemory.applyDeterministic(this, raw)
             }
@@ -593,8 +616,9 @@ class DictationService : Service() {
         main.post {
             if (s.cancelled) return@post resetToIdle()
             if (finalText.isNotBlank()) {
-                History.add(this, finalText, duration, appPackage, source)
+                s.trace?.let { it.delivering = it.sinceStop() }
                 onText(finalText)
+                History.add(this, finalText, duration, appPackage, source)
             } else if (error == null) error = "Didn't catch any words"
             report {
                 it.copy(phase = idle, partial = "", statusHint = "", levels = emptyList(),
@@ -728,6 +752,7 @@ class DictationService : Service() {
         var cloudFailure: String? = null
 
         try {
+            s.trace?.let { it.prepared = it.sinceStop() }
             val parts = ArrayList<String>()
             for (idx in chunkFutures.indices) {
                 if (s.cancelled) throw GroqClient.CancelledException()
@@ -755,6 +780,7 @@ class DictationService : Service() {
                 }
             }
 
+            s.trace?.let { it.recognized = it.sinceStop() }
             rawTranscript = parts.joinToString(" ").replace(MULTI_SPACE, " ").trim()
 
             if (rawTranscript.isNotBlank() && !s.cancelled) {
@@ -841,6 +867,7 @@ class DictationService : Service() {
 
         main.post {
             if (finalText.isNotBlank() && !s.cancelled) {
+                s.trace?.let { it.delivering = it.sinceStop() }
                 onText(finalText)
                 History.add(this, finalText, audioMs, appPackage, shortSource)
             }
@@ -977,7 +1004,9 @@ class DictationService : Service() {
             }
             report { it.copy(phase = Phase.Finishing, statusHint = "Finishing…") }
             val t0 = SystemClock.elapsedRealtime()
+            s.trace?.let { it.prepared = it.sinceStop() }
             val raw = t.finish()
+            s.trace?.let { it.recognized = it.sinceStop() }
             val text = PersonalMemory.applyDeterministic(this, Cleanup.tidy(raw, english))
             val latency = SystemClock.elapsedRealtime() - t0
             val problem = if (text.isBlank()) s.micError ?: "Didn't catch any words" else null
@@ -986,6 +1015,7 @@ class DictationService : Service() {
 
             main.post {
                 if (text.isNotBlank() && !s.cancelled) {
+                    s.trace?.let { it.delivering = it.sinceStop() }
                     onText(text)
                     History.add(this, text, audioMs, appPackage, "Offline")
                 }
@@ -1028,16 +1058,34 @@ class DictationService : Service() {
         val buf = FloatArray(SAMPLE_RATE / 20)
         val levels = ArrayDeque<Float>()
         var remaining = MAX_AUDIO_SAMPLES
-        var stopAt = Long.MAX_VALUE
+        var quietMs = 0L
+        var first = true
         try {
+            if (s.cancelled) return
+            s.trace?.let { it.startCall = it.elapsed() }
             audio.startRecording()
             if (audio.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 s.micError = "The microphone is busy or unavailable."
                 return
             }
-            SnapMetrics.markMicStarted(SystemClock.uptimeMillis())
-            while (!s.cancelled && SystemClock.elapsedRealtime() < stopAt) {
-                if (!s.recording && stopAt == Long.MAX_VALUE) stopAt = SystemClock.elapsedRealtime() + TAIL_MS
+            val started = SystemClock.uptimeMillis()
+            s.trace?.let { it.mic = it.elapsed(started) }
+            if (s.quick) {
+                SnapMetrics.markMicStarted(started)
+                main.post {
+                    if (session === s && s.recording && !s.cancelled && !destroyed) MicHaptics.tick(this)
+                }
+            }
+            var stopAt = Long.MAX_VALUE
+            while (!s.cancelled) {
+                if (!s.recording && stopAt == Long.MAX_VALUE) {
+                    // Count from the press, not from the end of the next blocking read.
+                    val finishAt = s.finishAt
+                    val explicit = s.quick && finishAt >= 0L
+                    val origin = if (explicit) finishAt else SystemClock.elapsedRealtime()
+                    stopAt = origin + StopTail.duration(explicit, quietMs)
+                }
+                if (SystemClock.elapsedRealtime() >= stopAt) break
                 val n = audio.read(buf, 0, buf.size, AudioRecord.READ_BLOCKING)
                 if (n < 0) {
                     s.micError = "The microphone stopped working."
@@ -1045,12 +1093,21 @@ class DictationService : Service() {
                 }
                 if (n == 0) continue
                 val chunk = buf.copyOf(minOf(n, remaining))
+                if (first) {
+                    first = false
+                    s.trace?.let { it.firstAudio = it.elapsed() }
+                }
+                if (s.quick) quietMs = if (rms(chunk) < SILENCE_RMS) quietMs + n * 1000L / SAMPLE_RATE else 0L
                 remaining -= chunk.size
                 queue.put(chunk)
                 if (remaining == 0) break
                 levels.addLast(level(chunk))
                 if (levels.size > LEVELS) levels.removeFirst()
                 Murmur.update { it.copy(levels = levels.toList()) }
+            }
+            s.trace?.let { it.lastBuffer = it.sinceStop() }
+            if (s.quick && s.finishAt >= 0L && !first && !s.cancelled) main.post {
+                if (session === s && !s.cancelled && !destroyed) MicHaptics.tick(this)
             }
             if (runCatching { audio.activeRecordingConfiguration?.isClientSilenced == true }.getOrDefault(false)) {
                 s.micError = "Another app is using the microphone."
@@ -1060,6 +1117,7 @@ class DictationService : Service() {
         } finally {
             runCatching { audio.stop() }
             audio.release()
+            s.trace?.let { it.released = it.sinceStop() }
             queue.put(END)
         }
     }
@@ -1121,12 +1179,30 @@ class DictationService : Service() {
         return x * sqrt(x)
     }
 
-    private fun notification(): Notification {
+    // Let the next press start immediately. A lingering confirmation never owns the microphone.
+    internal fun finishLiveAlert(copied: Boolean) {
+        if (destroyed) return
+        if (copied && android.os.Build.VERSION.SDK_INT >= 36 &&
+            LiveAlerts.showConfirmation(this, LiveAlerts.RECORDING)) {
+            main.postDelayed(clearConfirmation, LiveAlerts.CONFIRMATION_MS)
+        } else dismissLiveAlert()
+    }
+
+    // The static foreground notification stays in place across recordings. Only the
+    // temporary Live Alert goes away on finish, cancellation, fallback or service shutdown.
+    private fun dismissLiveAlert() {
+        main.removeCallbacks(clearConfirmation)
+        getSystemService(NotificationManager::class.java).cancel(LiveAlerts.RECORDING)
+    }
+
+    private fun readyNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL, "Murmur ready", NotificationManager.IMPORTANCE_LOW).apply {
                     description = "Shown while Murmur is ready to dictate"
+                    setSound(null, null)
+                    enableVibration(false)
                     setShowBadge(false)
                 }
             )
@@ -1142,19 +1218,25 @@ class DictationService : Service() {
             Intent(this, DictationService::class.java).setAction(ACTION_STOP),
             flags,
         )
-        return Notification.Builder(this, CHANNEL)
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSilent(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setLocalOnly(true)
             .setSmallIcon(R.drawable.ic_mic)
             .setContentTitle("Murmur is ready")
             .setContentText("Open Murmur or choose the Murmur Voice keyboard")
             .setOngoing(true)
             .setContentIntent(open)
-            .addAction(Notification.Action.Builder(null, "Turn off", stop).build())
+            .addAction(0, "Turn off", stop)
             .build()
     }
 
     override fun dump(fd: FileDescriptor, writer: PrintWriter, args: Array<out String>?) {
         writer.println("DictationService phase=${Murmur.state.value.phase}")
+        writer.println("QuickLiveAlert detached=${liveSession?.detached == true}")
         writer.println(SnapMetrics.summary())
+        SnapTrace.read(this).forEach { writer.println("SnapTiming $it") }
     }
 }
 

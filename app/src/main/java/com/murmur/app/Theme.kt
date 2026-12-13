@@ -1,6 +1,7 @@
 package com.murmur.app
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -49,6 +50,22 @@ object Prefs {
 
     fun setTheme(ctx: Context, mode: ThemeMode) =
         prefs(ctx).edit().putString("theme", mode.name).apply()
+
+    fun micHaptics(ctx: Context) = prefs(ctx).getBoolean("quick_haptics", true)
+
+    fun setMicHaptics(ctx: Context, enabled: Boolean) =
+        prefs(ctx).edit { putBoolean("quick_haptics", enabled) }
+
+    fun liveAlerts(ctx: Context) = prefs(ctx).getBoolean("quick_live_alerts", false)
+
+    fun setLiveAlerts(ctx: Context, enabled: Boolean) =
+        prefs(ctx).edit { putBoolean("quick_live_alerts", enabled) }
+
+    fun systemPill(ctx: Context) = android.os.Build.VERSION.SDK_INT >= 36 &&
+        prefs(ctx).getBoolean("system_pill", true)
+
+    fun setSystemPill(ctx: Context, system: Boolean) =
+        prefs(ctx).edit { putBoolean("system_pill", system) }
 
     fun provider(ctx: Context): Provider =
         Provider.entries.firstOrNull { it.name == prefs(ctx).getString("provider", null) } ?: Provider.Gemini

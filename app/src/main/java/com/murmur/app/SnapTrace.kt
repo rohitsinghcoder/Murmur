@@ -1,0 +1,100 @@
+package com.murmur.app
+
+import android.content.Context
+import android.content.Intent
+import android.os.SystemClock
+import androidx.core.content.edit
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+/** Durations only. No wall times, IDs, audio, transcript, app names or raw key events. */
+internal class SnapTrace(
+    private val press: Long,
+    private val idle: Long,
+    private val cold: Boolean,
+    private val detect: Long,
+    private val checked: Long,
+    private val launch: Long,
+    private val create: Long,
+) {
+    var ready = -1L
+    var posted = -1L
+    var handoff = -1L
+    @Volatile var worker = -1L
+    @Volatile var allocated = -1L
+    @Volatile var startCall = -1L
+    @Volatile var mic = -1L
+    @Volatile var firstAudio = -1L
+    @Volatile private var stop = -1L
+    private var stopDispatch = -1L
+    @Volatile var lastBuffer = -1L
+    @Volatile var released = -1L
+    @Volatile var prepared = -1L
+    @Volatile var recognized = -1L
+    var delivering = -1L
+    var copied = -1L
+
+    fun elapsed(now: Long = SystemClock.uptimeMillis()) = (now - press).coerceIn(0L, 60000L)
+    fun finish(event: Long, received: Long) {
+        if (stop >= 0) return
+        val physical = event in press..received
+        stop = if (physical) event else received
+        if (physical) stopDispatch = received - event
+    }
+    fun sinceStop(now: Long = SystemClock.uptimeMillis()): Long {
+        val origin = stop
+        return if (origin < 0) -1 else (now - origin).coerceIn(0L, 600000L)
+    }
+
+    fun row() = "idle=$idle cold=${if (cold) 1 else 0} detect=$detect checked=$checked launch=$launch " +
+        "create=$create ready=$ready worker=$worker allocated=$allocated startCall=$startCall mic=$mic " +
+        "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=19 " +
+        "prepared=$prepared recognized=$recognized delivering=$delivering"
+
+    fun persist(app: Context) {
+        val sample = row()
+        CoroutineScope(Dispatchers.IO).launch { runCatching { save(app, sample) } }
+    }
+
+    companion object {
+        private const val FILE = "snap_timings"
+        private const val KEY = "beta18"
+        fun from(intent: Intent, press: Long, created: Long, cold: Boolean): SnapTrace? {
+            if (press <= 0 || created - press !in 0L..60000L) return null
+            fun timing(name: String) = intent.getLongExtra(name, -1L).coerceIn(-1L, 60000L)
+            return SnapTrace(press, timing("idle").coerceAtMost(1L), cold, timing("detect_ms"),
+                timing("checked_ms"), timing("launch_ms"), created - press)
+        }
+
+        // Preserve separate peaks, even when a quick second press follows a slow first one.
+        fun retain(rows: List<String>): List<String> {
+            if (rows.size <= 24) return rows
+            val peaks = listOf("mic", "handoff", "copied").map { field ->
+                rows.indices.maxBy { i -> rows[i].substringAfter("$field=", "-1").substringBefore(' ').toLongOrNull() ?: -1L }
+            }.distinct()
+            val recent = rows.indices.reversed().asSequence().filter { it !in peaks }.take(24 - peaks.size)
+            return (peaks + recent).sorted().map { rows[it] }
+        }
+
+        fun read(ctx: Context) = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+            .getString(KEY, null)?.lines().orEmpty().filter { it.isNotBlank() }
+
+        @Synchronized fun save(ctx: Context, row: String) {
+            val history = retain(read(ctx) + row)
+            ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit { putString(KEY, history.joinToString("\n")) }
+        }
+    }
+}
+
+/** Don't cut through a trailing syllable. A quiet ending already has its audio padding. */
+internal object StopTail {
+    const val FULL_MS = 220L
+    fun duration(quick: Boolean, quietMs: Long): Long =
+        when {
+            !quick -> FULL_MS
+            quietMs >= 150 -> 50L
+            else -> 120L
+        }
+}

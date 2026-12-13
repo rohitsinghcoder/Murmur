@@ -33,12 +33,21 @@ internal class SnapSignalGate(private val debounceMs: Long = 350L) {
     }
 }
 
+/** Milliseconds since the physical press. Handoff is when we release the transparent activity.
+ * The phone controls when it actually draws the capsule. */
+internal data class AlertStartup(
+    val createMs: Long, val readyMs: Long = -1, val postedMs: Long = -1, val handoffMs: Long = -1,
+    val micMs: Long = -1,
+)
+
 /** Pure numeric latency and event counters for Snap Key diagnostics. Never stores user text. */
 internal object SnapMetrics {
     @Volatile private var sessionPressMs = -1L
     @Volatile private var sessionCreateMs = -1L
     @Volatile private var frameMarked = false
     @Volatile private var micMarked = false
+    @Volatile private var startup: AlertStartup? = null
+    @Volatile private var slowest: AlertStartup? = null
 
     @Volatile var lastPressToCreateMs = -1L
         private set
@@ -57,12 +66,32 @@ internal object SnapMetrics {
     private val bridgeDupes = AtomicInteger(0)
     private val newIntents = AtomicInteger(0)
 
-    fun markCreate(pressMs: Long, nowMs: Long) {
+    @Synchronized fun markCreate(pressMs: Long, nowMs: Long) {
         sessionPressMs = pressMs
         sessionCreateMs = nowMs
         frameMarked = false
         micMarked = false
+        lastPressToFrameMs = -1L
+        lastPressToMicMs = -1L
+        lastCreateToFrameMs = -1L
+        lastCreateToMicMs = -1L
         lastPressToCreateMs = if (pressMs > 0L) (nowMs - pressMs).coerceIn(0L, 60_000L) else -1L
+        startup = if (pressMs > 0L) AlertStartup(lastPressToCreateMs) else null
+    }
+
+    @Synchronized fun markReady(nowMs: Long) {
+        startup = startup?.copy(readyMs = nowMs - sessionPressMs)
+    }
+
+    @Synchronized fun markPosted(nowMs: Long) {
+        startup = startup?.copy(postedMs = nowMs - sessionPressMs)
+    }
+
+    @Synchronized fun markHandoff(nowMs: Long) {
+        val sample = startup?.copy(handoffMs = nowMs - sessionPressMs) ?: return
+        startup = sample
+        // Don't lose a slow first press when a follow-up press is fast.
+        if (sample.handoffMs > (slowest?.handoffMs ?: -1L)) slowest = sample
     }
 
     fun markFirstFrame(nowMs: Long) {
@@ -74,13 +103,16 @@ internal object SnapMetrics {
         if (press > 0L) lastPressToFrameMs = (nowMs - press).coerceIn(0L, 60_000L)
     }
 
-    fun markMicStarted(nowMs: Long) {
+    @Synchronized fun markMicStarted(nowMs: Long) {
         if (micMarked) return
         micMarked = true
         val create = sessionCreateMs
         val press = sessionPressMs
         if (create > 0L) lastCreateToMicMs = (nowMs - create).coerceIn(0L, 60_000L)
         if (press > 0L) lastPressToMicMs = (nowMs - press).coerceIn(0L, 60_000L)
+        val sample = startup ?: return
+        startup = sample.copy(micMs = lastPressToMicMs)
+        if (slowest === sample) slowest = startup
     }
 
     fun markBridgeResult(status: String) {
@@ -101,7 +133,7 @@ internal object SnapMetrics {
             "pressToMicMs=$lastPressToMicMs createToFrameMs=$lastCreateToFrameMs " +
             "createToMicMs=$lastCreateToMicMs snaps=${bridgeSnaps.get()} " +
             "finishes=${bridgeFinishes.get()} launches=${bridgeLaunches.get()} " +
-            "dupes=${bridgeDupes.get()} newIntents=${newIntents.get()}"
+            "dupes=${bridgeDupes.get()} newIntents=${newIntents.get()} latest=$startup slowest=$slowest"
 
     fun toBundle(): Bundle = Bundle().apply {
         putString("summary", summary())
@@ -138,11 +170,13 @@ class SnapBridge : ContentProvider() {
             Thread(r, "murmur-warm").apply { isDaemon = true }
         }
 
-        internal fun warmAsync(ctx: Context) {
+        internal fun warmAsync(ctx: Context, keyOnly: Boolean = false) {
             val appCtx = ctx.applicationContext
             warmPool.execute {
                 runCatching {
                     Prefs.warmCache(appCtx)
+                    // On a real press, leave history parsing and network setup to the service.
+                    if (keyOnly) return@runCatching
                     History.load(appCtx)
                     PersonalMemory.load(appCtx)
                     if (Prefs.provider(appCtx).google) Gemini.warmUp()
@@ -183,15 +217,19 @@ class SnapBridge : ContentProvider() {
             SnapMetrics.markBridgeResult("duplicate")
             return statusBundle("duplicate")
         }
-        val status = runOnMainSync {
+        // Only active recorders require a round trip to the main thread.
+        val status = if (QuickDictateActivity.activeInstance == null && DictationService.instance?.liveSession == null) {
+            "launch"
+        } else runOnMainSync {
             val active = QuickDictateActivity.activeInstance
+            val live = DictationService.instance?.liveSession
             if (active != null && !active.isFinishing && !active.isDestroyed) {
                 active.handleSnapSignal(eventMs, seq)
-            } else {
-                warmAsync(ctx)
-                "launch"
-            }
+            } else if (live?.detached == true) {
+                live.finish(eventMs)
+            } else "launch"
         }
+        if (status == "launch") warmAsync(ctx, keyOnly = true)
         SnapMetrics.markBridgeResult(status)
         return statusBundle(status)
     }

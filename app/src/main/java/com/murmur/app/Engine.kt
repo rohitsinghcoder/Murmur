@@ -55,39 +55,75 @@ object Engine {
 
     private fun find(dir: File, prefix: String): File? =
         dir.listFiles()
-            ?.filter { it.name.startsWith(prefix) && it.name.endsWith(".onnx") }
+            ?.filter { it.isFile && it.name.startsWith(prefix) && it.name.endsWith(".onnx") }
             ?.minByOrNull { if ("int8" in it.name) 0 else 1 }
 
-    fun isCpuInstalled(ctx: Context): Boolean {
-        val dir = modelDir(ctx)
-        return listOf("encoder", "decoder", "joiner").all { find(dir, it) != null } &&
-            File(dir, "tokens.txt").exists()
-    }
+    internal fun isCpuInstalled(dir: File): Boolean =
+        listOf("encoder", "decoder", "joiner").all { find(dir, it) != null } &&
+            File(dir, "tokens.txt").isFile
+
+    fun isCpuInstalled(ctx: Context): Boolean = isCpuInstalled(modelDir(ctx))
 
     // A CPU-only update can leave a previous QNN install's model files behind.
+    internal fun hasQnn(nativeLibDir: File?): Boolean =
+        nativeLibDir != null &&
+            File(nativeLibDir, "libQnnHtp.so").isFile &&
+            File(nativeLibDir, "libQnnSystem.so").isFile
+
     fun hasQnn(ctx: Context): Boolean =
-        File(ctx.applicationInfo.nativeLibraryDir, "libQnnHtp.so").isFile &&
-            File(ctx.applicationInfo.nativeLibraryDir, "libQnnSystem.so").isFile
+        hasQnn(ctx.applicationInfo.nativeLibraryDir?.let(::File))
+
+    internal fun canDownloadNpu(nativeLibDir: File?, sdkInt: Int, socModel: String?): Boolean =
+        sdkInt >= 31 && socModel.equals("SM8850", ignoreCase = true) && hasQnn(nativeLibDir)
+
+    fun canDownloadNpu(ctx: Context): Boolean =
+        canDownloadNpu(
+            nativeLibDir = ctx.applicationInfo.nativeLibraryDir?.let(::File),
+            sdkInt = Build.VERSION.SDK_INT,
+            socModel = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else null,
+        )
 
     /** The NPU runtime is available and the model matches this phone's chip. */
-    fun isNpuInstalled(ctx: Context): Boolean {
-        if (!hasQnn(ctx)) return false
-        val dir = npuDir(ctx)
+    internal fun isNpuInstalled(nativeLibDir: File?, npuDir: File, sdkInt: Int, socModel: String?): Boolean {
+        if (sdkInt < 31 || !hasQnn(nativeLibDir)) return false
         val files = listOf("encoder.bin", "decoder.bin", "joiner.bin", "tokens.txt")
-        if (!files.all { File(dir, it).exists() }) return false
-        val soc = File(dir, "soc.txt").takeIf { it.exists() }?.readText()?.trim()
-        return Build.VERSION.SDK_INT >= 31 && soc.equals(Build.SOC_MODEL, ignoreCase = true)
+        if (!files.all { File(npuDir, it).isFile }) return false
+        val soc = File(npuDir, "soc.txt").takeIf { it.isFile }?.readText()?.trim().orEmpty()
+        val deviceSoc = socModel?.trim().orEmpty()
+        if (soc.isEmpty() || deviceSoc.isEmpty() || deviceSoc.equals("unknown", ignoreCase = true)) return false
+        return soc.equals(deviceSoc, ignoreCase = true)
     }
+
+    fun isNpuInstalled(ctx: Context): Boolean =
+        isNpuInstalled(
+            nativeLibDir = ctx.applicationInfo.nativeLibraryDir?.let(::File),
+            npuDir = npuDir(ctx),
+            sdkInt = Build.VERSION.SDK_INT,
+            socModel = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else null,
+        )
 
     fun isModelInstalled(ctx: Context) = isNpuInstalled(ctx) || isCpuInstalled(ctx)
 
-    /** The backend [load] will use. */
-    fun preferredBackend(ctx: Context): Backend? = when {
-        isNpuInstalled(ctx) && Prefs.useNpu(ctx) && !Prefs.npuFailed(ctx) -> Backend.Npu
-        isCpuInstalled(ctx) -> Backend.Cpu
-        isNpuInstalled(ctx) && !Prefs.npuFailed(ctx) -> Backend.Npu
+    internal fun preferredBackend(
+        npuInstalled: Boolean,
+        cpuInstalled: Boolean,
+        useNpu: Boolean,
+        npuFailed: Boolean,
+    ): Backend? = when {
+        npuInstalled && useNpu && !npuFailed -> Backend.Npu
+        cpuInstalled -> Backend.Cpu
+        npuInstalled && !npuFailed -> Backend.Npu
         else -> null
     }
+
+    /** The backend [load] will use. */
+    fun preferredBackend(ctx: Context): Backend? =
+        preferredBackend(
+            npuInstalled = isNpuInstalled(ctx),
+            cpuInstalled = isCpuInstalled(ctx),
+            useNpu = Prefs.useNpu(ctx),
+            npuFailed = Prefs.npuFailed(ctx),
+        )
 
     @Synchronized
     fun load(ctx: Context): OnlineRecognizer {

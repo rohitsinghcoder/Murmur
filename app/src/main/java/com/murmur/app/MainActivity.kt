@@ -155,86 +155,146 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
             Page.Settings -> SettingsPage(theme, onTheme, keyboard, resume, { previewPill = true },
                 { page = Page.Home }, { page = Page.Permissions })
             Page.Permissions -> PermissionsScreen(resume, keyboard, { page = Page.Settings }, { page = Page.Settings })
-            Page.Home -> LazyColumn(
-                Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Logo(Modifier.size(34.dp, 32.dp))
-                        Spacer(Modifier.width(10.dp))
-                        Text("Murmur", fontSize = 26.sp,
-                            fontWeight = FontWeight.Bold, letterSpacing = (-0.9).sp, modifier = Modifier.weight(1f))
-                        IconButton(onClick = { page = Page.Settings }, enabled = !state.phase.isActive && !waiting && !retrying) {
-                            Icon(Icons.Default.Settings, "Settings")
-                        }
+            Page.Home -> HomeContent(
+                state = state,
+                provider = provider,
+                language = remember(page, provider, state.phase) { Prefs.language(ctx).label },
+                configured = configured,
+                keyboard = keyboard,
+                waiting = waiting,
+                retrying = retrying,
+                loaded = loaded,
+                history = history,
+                timeFormat = time,
+                onSettings = { page = Page.Settings },
+                onTapRecorder = {
+                    if (state.phase == Phase.Listening) DictationService.instance?.finish() else activate(true)
+                },
+                onRetryPending = {
+                    retrying = true
+                    DictationService.retryPending(ctx) { result ->
+                        retrying = false
+                        result.onSuccess {
+                            Murmur.update { s -> s.copy(error = null) }
+                        }.onFailure { notify("Couldn’t transcribe. The clip is still saved.") }
                     }
-                }
-                item {
-                    Recorder(state, provider, configured, waiting || retrying) {
-                        if (state.phase == Phase.Listening) DictationService.instance?.finish() else activate(true)
+                },
+                onDiscardPending = { DictationService.dismissPendingRetry(ctx) },
+                onPrimaryKeyboard = {
+                    when {
+                        !configured -> page = Page.Settings
+                        !keyboard -> ctx.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                        else -> imm.showInputMethodPicker()
                     }
-                }
-                if (state.error != null) item { Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error) }
-                if (state.pendingRetryAudioMs != null && !state.phase.isActive) item {
-                    Panel {
-                        Text("A recording is saved for retry", fontWeight = FontWeight.SemiBold)
-                        Row {
-                            TextButton(enabled = !retrying, onClick = {
-                                retrying = true
-                                DictationService.retryPending(ctx) { result ->
-                                    retrying = false
-                                    result.onSuccess {
-                                        Murmur.update { s -> s.copy(error = null) }
-                                    }.onFailure { notify("Couldn’t transcribe. The clip is still saved.") }
-                                }
-                            }) { Text(if (retrying) "Retrying…" else "Retry") }
-                            TextButton(enabled = !retrying, onClick = { DictationService.dismissPendingRetry(ctx) }) {
-                                Text("Discard")
-                            }
-                        }
-                    }
-                }
-                if (!state.phase.isActive) item {
-                    Panel {
-                        Text("Voice keyboard", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                        Caption(when {
-                            !configured -> "Set up a transcription provider to start dictating."
-                            !keyboard -> "Type directly in apps, then return to your usual keyboard. No Accessibility service required."
-                            else -> "Switch to Murmur Voice to insert directly, or use Quick Dictate with Gboard."
-                        })
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(onClick = {
-                                when {
-                                    !configured -> page = Page.Settings
-                                    !keyboard -> ctx.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
-                                    else -> imm.showInputMethodPicker()
-                                }
-                            }) { Text(if (!configured) "Set up" else if (!keyboard) "Enable keyboard" else "Choose keyboard") }
-                            if (configured) TextButton(onClick = {
-                                if (state.phase == Phase.Off) activate(false) else DictationService.stop(ctx)
-                            }) { Text(if (state.phase == Phase.Off) "Enable mic" else "Turn off mic") }
-                        }
-                    }
-                }
-                item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Recent", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { page = Page.Dictionary }) { Text("Dictionary") }
-                        TextButton(onClick = { page = Page.History }) { Text("See all") }
-                    }
-                }
-                if (loaded && history.isEmpty()) item {
-                    Panel { Caption("Your dictations will appear here. Tap to copy or hold to edit and share.") }
-                }
-                items(history.take(5), key = { it.id }) { d ->
-                    DictationRow(d, Modifier.fillMaxWidth(), time, { copy(d) }, { edit(d, it) }, { delete(d) })
-                }
-            }
+                },
+                onToggleMic = {
+                    if (state.phase == Phase.Off) activate(false) else DictationService.stop(ctx)
+                },
+                onDictionary = { page = Page.Dictionary },
+                onHistory = { page = Page.History },
+                onCopy = ::copy,
+                onEdit = ::edit,
+                onDelete = ::delete,
+            )
         }
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
     }
     if (previewPill) PillPreview { previewPill = false }
+}
+
+@Composable
+internal fun HomeContent(
+    state: DictationState,
+    provider: Provider,
+    language: String,
+    configured: Boolean,
+    keyboard: Boolean,
+    waiting: Boolean,
+    retrying: Boolean,
+    loaded: Boolean,
+    history: List<Dictation>,
+    timeFormat: java.text.DateFormat,
+    onSettings: () -> Unit = {},
+    onTapRecorder: () -> Unit = {},
+    onRetryPending: () -> Unit = {},
+    onDiscardPending: () -> Unit = {},
+    onPrimaryKeyboard: () -> Unit = {},
+    onToggleMic: () -> Unit = {},
+    onDictionary: () -> Unit = {},
+    onHistory: () -> Unit = {},
+    onCopy: (Dictation) -> Unit = {},
+    onEdit: (Dictation, String) -> Unit = { _, _ -> },
+    onDelete: (Dictation) -> Unit = {},
+) {
+    LazyColumn(
+        Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Logo(Modifier.size(34.dp, 32.dp))
+                Spacer(Modifier.width(10.dp))
+                Text("Murmur", fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold, letterSpacing = (-0.9).sp, modifier = Modifier.weight(1f))
+                IconButton(onClick = onSettings, enabled = !state.phase.isActive && !waiting && !retrying) {
+                    Icon(Icons.Default.Settings, "Settings")
+                }
+            }
+        }
+        item {
+            Recorder(
+                state = state,
+                provider = provider,
+                configured = configured,
+                waiting = waiting || retrying,
+                language = language,
+                tap = onTapRecorder,
+            )
+        }
+        if (state.error != null) item { Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error) }
+        if (state.pendingRetryAudioMs != null && !state.phase.isActive) item {
+            Panel {
+                Text("A recording is saved for retry", fontWeight = FontWeight.SemiBold)
+                Row {
+                    TextButton(enabled = !retrying, onClick = onRetryPending) {
+                        Text(if (retrying) "Retrying…" else "Retry")
+                    }
+                    TextButton(enabled = !retrying, onClick = onDiscardPending) { Text("Discard") }
+                }
+            }
+        }
+        if (!state.phase.isActive) item {
+            Panel {
+                Text("Voice keyboard", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
+                Caption(when {
+                    !configured -> "Set up a transcription provider to start dictating."
+                    !keyboard -> "Type directly in apps, then return to your usual keyboard. No Accessibility service required."
+                    else -> "Switch to Murmur Voice to insert directly, or use Quick Dictate with Gboard."
+                })
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = onPrimaryKeyboard) {
+                        Text(if (!configured) "Set up" else if (!keyboard) "Enable keyboard" else "Choose keyboard")
+                    }
+                    if (configured) TextButton(onClick = onToggleMic) {
+                        Text(if (state.phase == Phase.Off) "Enable mic" else "Turn off mic")
+                    }
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Recent", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f))
+                TextButton(onClick = onDictionary) { Text("Dictionary") }
+                TextButton(onClick = onHistory) { Text("See all") }
+            }
+        }
+        if (loaded && history.isEmpty()) item {
+            Panel { Caption("Your dictations will appear here. Tap to copy or hold to edit and share.") }
+        }
+        items(history.take(5), key = { it.id }) { d ->
+            DictationRow(d, Modifier.fillMaxWidth(), timeFormat, { onCopy(d) }, { onEdit(d, it) }, { onDelete(d) })
+        }
+    }
 }
 
 @Composable
@@ -274,12 +334,13 @@ internal fun Recorder(
     configured: Boolean,
     waiting: Boolean,
     quick: Boolean = false,
+    language: String? = null,
     cancel: () -> Unit = { DictationService.instance?.cancel() },
     tap: () -> Unit,
 ) {
     val phase = state.phase
     val ctx = LocalContext.current
-    val language = remember(provider, configured, phase) { Prefs.language(ctx).label }
+    val languageLabel = language ?: remember(provider, configured, phase) { Prefs.language(ctx).label }
     val busy = waiting || phase == Phase.Finishing || phase == Phase.Busy || phase == Phase.Loading
     var seconds by remember { mutableLongStateOf(0) }
     LaunchedEffect(state.recordingStartedAt) {
@@ -296,7 +357,7 @@ internal fun Recorder(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(if (provider == Provider.Live) "Gemini Live" else provider.label, color = Color.White, fontWeight = FontWeight.Medium)
             Spacer(Modifier.weight(1f))
-            Text(if (phase.isActive) "%d:%02d".format(seconds / 60, seconds % 60) else language, color = Color(0xFFD4D0C8))
+            Text(if (phase.isActive) "%d:%02d".format(seconds / 60, seconds % 60) else languageLabel, color = Color(0xFFD4D0C8))
         }
         androidx.compose.ui.viewinterop.AndroidView(
             factory = { VoiceWaveView(it) },

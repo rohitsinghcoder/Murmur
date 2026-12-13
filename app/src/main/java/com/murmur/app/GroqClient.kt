@@ -473,22 +473,20 @@ object GroqClient {
         }
 
         val ctxLines = ArrayList<String>()
-        if (!appName.isNullOrBlank()) {
-            val toneHint = if (autoAdaptTone) {
-                when {
-                    appName.contains("Termux", true) || appName.contains("Code", true) || appName.contains("GitHub", true) ->
-                        " (preserve technical/CLI terms, paths, and identifiers accurately)"
-                    appName.contains("WhatsApp", true) || appName.contains("Telegram", true) ||
-                        appName.contains("Messages", true) || appName.contains("Discord", true) ||
-                        appName.contains("Instagram", true) ->
-                        " (keep natural, relaxed conversational chat tone)"
-                    appName.contains("Gmail", true) || appName.contains("Mail", true) ||
-                        appName.contains("Docs", true) || appName.contains("Notion", true) ||
-                        appName.contains("LinkedIn", true) ->
-                        " (use clean, well-structured prose)"
-                    else -> ""
-                }
-            } else ""
+        if (autoAdaptTone && !appName.isNullOrBlank()) {
+            val toneHint = when {
+                appName.contains("Termux", true) || appName.contains("Code", true) || appName.contains("GitHub", true) ->
+                    " (preserve technical/CLI terms, paths, and identifiers accurately)"
+                appName.contains("WhatsApp", true) || appName.contains("Telegram", true) ||
+                    appName.contains("Messages", true) || appName.contains("Discord", true) ||
+                    appName.contains("Instagram", true) ->
+                    " (keep natural, relaxed conversational chat tone)"
+                appName.contains("Gmail", true) || appName.contains("Mail", true) ||
+                    appName.contains("Docs", true) || appName.contains("Notion", true) ||
+                    appName.contains("LinkedIn", true) ->
+                    " (use clean, well-structured prose)"
+                else -> ""
+            }
             ctxLines += "Active app: $appName$toneHint"
         }
         val snippet = beforeCursor?.trim()?.takeLast(120).orEmpty()

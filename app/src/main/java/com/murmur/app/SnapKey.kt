@@ -2,6 +2,7 @@ package com.murmur.app
 
 import android.content.Context
 import android.view.KeyEvent
+import androidx.core.content.edit
 
 /** A device-local identity. Ignore keyboard text, normal phone controls and auto-repeat. */
 internal data class SideKey(val code: Int, val scan: Int) {
@@ -44,9 +45,13 @@ internal object SnapKey {
     }
 
     fun save(ctx: Context, key: SideKey?) {
-        val edit = ctx.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().clear()
-        if (key != null) edit.putInt("code", key.code).putInt("scan", key.scan)
-        edit.apply()
+        ctx.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit {
+            clear()
+            if (key != null) {
+                putInt("code", key.code)
+                putInt("scan", key.scan)
+            }
+        }
     }
 
     fun handle(ctx: Context, event: KeyEvent, action: () -> Unit): Boolean {

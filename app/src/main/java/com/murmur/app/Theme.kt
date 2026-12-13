@@ -49,7 +49,7 @@ object Prefs {
             ?: ThemeMode.System
 
     fun setTheme(ctx: Context, mode: ThemeMode) =
-        prefs(ctx).edit().putString("theme", mode.name).apply()
+        prefs(ctx).edit { putString("theme", mode.name) }
 
     fun micHaptics(ctx: Context) = prefs(ctx).getBoolean("quick_haptics", true)
 
@@ -71,7 +71,7 @@ object Prefs {
         Provider.entries.firstOrNull { it.name == prefs(ctx).getString("provider", null) } ?: Provider.Gemini
 
     fun setProvider(ctx: Context, value: Provider) =
-        prefs(ctx).edit().putString("provider", value.name).apply()
+        prefs(ctx).edit { putString("provider", value.name) }
 
     fun apiKey(ctx: Context, provider: Provider = provider(ctx)): String {
         if (provider == Provider.Offline) return ""
@@ -118,7 +118,7 @@ object Prefs {
             ?: CleanupStyle.Smart
 
     fun setCleanupStyle(ctx: Context, style: CleanupStyle) =
-        prefs(ctx).edit().putString("cleanup_style", style.name).apply()
+        prefs(ctx).edit { putString("cleanup_style", style.name) }
 
     fun cloudModel(ctx: Context): CloudModel =
         prefs(ctx).getString("cloud_model", null)
@@ -126,37 +126,40 @@ object Prefs {
             ?: CloudModel.Accurate
 
     fun setCloudModel(ctx: Context, model: CloudModel) =
-        prefs(ctx).edit().putString("cloud_model", model.name).apply()
+        prefs(ctx).edit { putString("cloud_model", model.name) }
 
     fun autoLearn(ctx: Context): Boolean = prefs(ctx).getBoolean("auto_learn", true)
 
     fun setAutoLearn(ctx: Context, enabled: Boolean) =
-        prefs(ctx).edit().putBoolean("auto_learn", enabled).apply()
+        prefs(ctx).edit { putBoolean("auto_learn", enabled) }
 
     /** Automatically adapts dictation tone by app (casual in chat, crisp in email, verbatim tech in terminals). */
     fun autoAdaptTone(ctx: Context): Boolean = prefs(ctx).getBoolean("auto_adapt_tone", true)
 
     fun setAutoAdaptTone(ctx: Context, enabled: Boolean) =
-        prefs(ctx).edit().putBoolean("auto_adapt_tone", enabled).apply()
+        prefs(ctx).edit { putBoolean("auto_adapt_tone", enabled) }
 
     /** Run the speech model on the NPU when the NPU model is installed. */
     fun useNpu(ctx: Context) = prefs(ctx).getBoolean("use_npu", true)
 
     /** Choosing a backend again also retries an NPU that failed before. */
     fun setUseNpu(ctx: Context, on: Boolean) =
-        prefs(ctx).edit().putBoolean("use_npu", on).putBoolean("npu_failed", false).apply()
+        prefs(ctx).edit {
+            putBoolean("use_npu", on)
+            putBoolean("npu_failed", false)
+        }
 
     /** The NPU couldn't load on this phone; the CPU model is used instead. */
     fun npuFailed(ctx: Context) = prefs(ctx).getBoolean("npu_failed", false)
 
     fun setNpuFailed(ctx: Context, failed: Boolean) =
-        prefs(ctx).edit().putBoolean("npu_failed", failed).commit()
+        prefs(ctx).edit(commit = true) { putBoolean("npu_failed", failed) }
 
     fun npuLoading(ctx: Context) = prefs(ctx).getBoolean("npu_loading", false)
 
     /** Written synchronously: it must be on disk before native code gets a chance to crash. */
     fun setNpuLoading(ctx: Context, loading: Boolean) =
-        prefs(ctx).edit().putBoolean("npu_loading", loading).commit()
+        prefs(ctx).edit(commit = true) { putBoolean("npu_loading", loading) }
 
     fun language(ctx: Context): Language =
         prefs(ctx).getString("language", null)
@@ -164,7 +167,7 @@ object Prefs {
             ?: Language.English
 
     fun setLanguage(ctx: Context, language: Language) =
-        prefs(ctx).edit().putString("language", language.code).apply()
+        prefs(ctx).edit { putString("language", language.code) }
 }
 
 @Composable
@@ -209,12 +212,13 @@ fun MurmurTheme(mode: ThemeMode, edgeToEdge: Boolean = true, content: @Composabl
     ) else base
 
     if (edgeToEdge) {
-        val activity = ctx as ComponentActivity
-        DisposableEffect(dark) {
-            val transparent = android.graphics.Color.TRANSPARENT
-            val style = if (dark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, transparent)
-            activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
-            onDispose {}
+        (ctx as? ComponentActivity)?.let { activity ->
+            DisposableEffect(dark) {
+                val transparent = android.graphics.Color.TRANSPARENT
+                val style = if (dark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, transparent)
+                activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+                onDispose {}
+            }
         }
     }
     MaterialTheme(colorScheme = scheme, content = content)

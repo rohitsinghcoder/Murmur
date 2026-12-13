@@ -8,6 +8,7 @@ import android.widget.Toast
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.core.net.toUri
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
@@ -171,31 +172,23 @@ internal fun SettingsPage(
                 }
             }
             item {
-                Panel {
-                    Text("Offline models", fontWeight = FontWeight.SemiBold)
-                    Caption("Optional fallback for cloud dictation. Keep Murmur open until the download finishes.")
-                    for (pack in ModelPack.entries) {
-                        if (pack == ModelPack.Npu && (Build.VERSION.SDK_INT < 31 ||
-                                !Build.SOC_MODEL.equals("SM8850", true) || !Engine.hasQnn(ctx))) continue
-                        val installed = if (pack == ModelPack.Npu) npuInstalled else cpuInstalled
-                        if (installed) Caption(pack.label + "  ·  Installed")
-                        else OutlinedButton(onClick = { ModelInstaller.start(ctx.applicationContext, pack) },
-                            enabled = !status.running) { Text("Download " + pack.label) }
-                    }
-                    if (status.message.isNotBlank()) Caption(status.message)
-                    if (status.running) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                        TextButton(onClick = ModelInstaller::cancel) { Text("Cancel") }
-                    }
-                    if (npuInstalled && cpuInstalled) Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Prefer Snapdragon NPU", Modifier.weight(1f))
-                        Switch(npu, {
-                            npu = it
-                            Prefs.setUseNpu(ctx, it)
-                            DictationService.instance?.reloadModel()
-                        })
-                    }
-                }
+                OfflineModelsPanel(
+                    state = OfflineModelsUiState(
+                        packs = ModelPack.entries
+                            .filter { it != ModelPack.Npu || Engine.canDownloadNpu(ctx) }
+                            .map { it to if (it == ModelPack.Npu) npuInstalled else cpuInstalled },
+                        status = status,
+                        showNpuToggle = npuInstalled && cpuInstalled,
+                        preferNpu = npu,
+                    ),
+                    onDownload = { pack -> ModelInstaller.start(ctx.applicationContext, pack) },
+                    onCancel = ModelInstaller::cancel,
+                    onPreferNpu = {
+                        npu = it
+                        Prefs.setUseNpu(ctx, it)
+                        DictationService.instance?.reloadModel()
+                    },
+                )
             }
             item {
                 Panel {
@@ -214,6 +207,80 @@ internal fun SettingsPage(
         hasKey = it
         keyDialog = false
         DictationService.instance?.syncEngineWithPrefs()
+    }
+}
+
+internal data class OfflineModelsUiState(
+    val packs: List<Pair<ModelPack, Boolean>>,
+    val status: ModelInstaller.Status = ModelInstaller.Status(),
+    val showNpuToggle: Boolean = false,
+    val preferNpu: Boolean = true,
+)
+
+@Composable
+internal fun OfflineModelsPanel(
+    state: OfflineModelsUiState,
+    onDownload: (ModelPack) -> Unit,
+    onCancel: () -> Unit,
+    onPreferNpu: (Boolean) -> Unit,
+) {
+    Panel {
+        Text("Offline models", fontWeight = FontWeight.SemiBold)
+        Caption("Optional fallback for cloud dictation. Keep Murmur open until the download finishes.")
+        for ((pack, installed) in state.packs) {
+            if (installed) Caption(pack.label + "  ·  Installed")
+            else OutlinedButton(
+                onClick = { onDownload(pack) },
+                enabled = !state.status.running,
+            ) { Text("Download " + pack.label) }
+        }
+        if (state.status.message.isNotBlank()) Caption(state.status.message)
+        if (state.status.running) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            TextButton(onClick = onCancel) { Text("Cancel") }
+        }
+        if (state.showNpuToggle) Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Prefer Snapdragon NPU", Modifier.weight(1f))
+            Switch(state.preferNpu, onPreferNpu)
+        }
+    }
+}
+
+@Composable
+internal fun OfflineSettingsView(
+    language: Language,
+    offlineModels: OfflineModelsUiState,
+    back: () -> Unit = {},
+    onProvider: (Provider) -> Unit = {},
+    onLanguage: (Language) -> Unit = {},
+    onDownload: (ModelPack) -> Unit = {},
+    onCancel: () -> Unit = {},
+    onPreferNpu: (Boolean) -> Unit = {},
+) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
+            IconButton(onClick = back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            Text("Settings", fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        }
+        LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Panel {
+                    Text("Transcription", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                    Choices(Provider.entries, Provider.Offline, { it.label }, onProvider)
+                    Caption("Uses only a downloaded model. Audio stays on your phone.")
+                    Text("Spoken language", fontWeight = FontWeight.SemiBold)
+                    Choices(Language.entries, language, { it.label }, onLanguage)
+                }
+            }
+            item {
+                OfflineModelsPanel(
+                    state = offlineModels,
+                    onDownload = onDownload,
+                    onCancel = onCancel,
+                    onPreferNpu = onPreferNpu,
+                )
+            }
+        }
     }
 }
 
@@ -259,7 +326,7 @@ private fun KeyDialog(provider: Provider, exists: Boolean, close: () -> Unit, sa
                 if (exists) TextButton(onClick = { save("") }, enabled = !busy) { Text("Remove key") }
                 else TextButton(onClick = {
                     val url = if (provider.google) "https://aistudio.google.com/apikey" else "https://console.groq.com/keys"
-                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
+                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, url.toUri())) }
                 }) { Text("Get an API key") }
             }
         },

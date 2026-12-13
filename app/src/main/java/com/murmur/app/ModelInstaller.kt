@@ -1,7 +1,10 @@
 package com.murmur.app
 
 import android.content.Context
+import android.os.StatFs
+import android.os.storage.StorageManager
 import java.io.File
+import java.io.InputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,84 +23,215 @@ internal enum class ModelPack(val label: String, val asset: String, val hash: St
 }
 
 internal object ModelInstaller {
-    data class Status(val running: Boolean = false, val message: String = "")
-    val status = MutableStateFlow(Status())
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private var job: Job? = null
+    private const val MIN_FREE_SPACE_BYTES = 1_800_000_000L
+    private const val MAX_ARCHIVE_BYTES = 500_000_000L
 
-    fun cancel() { job?.cancel() }
+    data class Status(val running: Boolean = false, val message: String = "")
+
+    internal class InstallRunner(
+        private val scope: CoroutineScope,
+        val status: MutableStateFlow<Status> = MutableStateFlow(Status()),
+    ) {
+        private val lock = Any()
+        private var job: Job? = null
+
+        fun cancel() {
+            val current = synchronized(lock) { job }
+            current?.cancel()
+        }
+
+        fun start(run: (checkActive: () -> Unit, onStatus: (Status) -> Unit) -> Status): Boolean {
+            val launched: Job
+            synchronized(lock) {
+                if (status.value.running) return false
+                status.value = Status(true, "Connecting…")
+                lateinit var created: Job
+                created = scope.launch(start = CoroutineStart.LAZY) {
+                    val finalStatus = run(
+                        { coroutineContext.ensureActive() },
+                        { update ->
+                            synchronized(lock) {
+                                if (job === created && coroutineContext.isActive) status.value = update
+                            }
+                        },
+                    )
+                    synchronized(lock) {
+                        if (job === created) {
+                            status.value = finalStatus
+                            job = null
+                        }
+                    }
+                }
+                launched = created
+                job = launched
+                launched.invokeOnCompletion { cause ->
+                    synchronized(lock) {
+                        if (job === launched) {
+                            if (status.value.running) {
+                                status.value = Status(
+                                    running = false,
+                                    message = if (cause is CancellationException) "Download cancelled"
+                                    else "Couldn’t install. Check space and connection, then try again.",
+                                )
+                            }
+                            job = null
+                        }
+                    }
+                }
+            }
+            launched.start()
+            return true
+        }
+    }
+
+    private val runner = InstallRunner(CoroutineScope(Dispatchers.IO + SupervisorJob()))
+    val status = runner.status
+
+    fun cancel() = runner.cancel()
+
+    private fun availableStorageBytes(ctx: Context, dir: File, requiredBytes: Long): Long {
+        val storage = ctx.getSystemService(StorageManager::class.java)
+        if (storage != null) {
+            val allocatable = runCatching {
+                val uuid = storage.getUuidForPath(dir)
+                val bytes = storage.getAllocatableBytes(uuid)
+                if (bytes >= requiredBytes) {
+                    runCatching { storage.allocateBytes(uuid, requiredBytes) }
+                }
+                bytes
+            }.getOrNull()
+            if (allocatable != null) return allocatable
+        }
+        return StatFs(dir.path).availableBytes
+    }
+
+    /**
+     * Atomically moves [stage] into [target]. If [target] already contains files (for example
+     * a previous install or partial directory), moves it to a sibling backup first and restores
+     * it if moving [stage] into place fails.
+     */
+    internal fun swapDirectory(stage: File, target: File): Boolean {
+        if (!target.exists()) return stage.renameTo(target)
+        if (target.isDirectory && target.list().isNullOrEmpty()) {
+            return target.delete() && stage.renameTo(target)
+        }
+        val backup = File(target.parentFile, "${target.name}-backup")
+        if (backup.exists() && !backup.deleteRecursively()) return false
+        if (!target.renameTo(backup)) return false
+        if (stage.renameTo(target)) {
+            backup.deleteRecursively()
+            return true
+        }
+        backup.renameTo(target)
+        return false
+    }
+
+    /**
+     * Downloads, verifies, unpacks, and commits [pack] without touching [target] until the
+     * archive digest and all required files have been verified in [stage].
+     */
+    internal fun installPack(
+        pack: ModelPack,
+        tmp: File,
+        stage: File,
+        target: File,
+        availableSpaceBytes: () -> Long,
+        openDownload: (String) -> InputStream,
+        onStatus: (Status) -> Unit = {},
+        checkActive: () -> Unit = {},
+        expectedHash: String = pack.hash,
+        minSpaceBytes: Long = MIN_FREE_SPACE_BYTES,
+        maxArchiveBytes: Long = MAX_ARCHIVE_BYTES,
+    ): Status {
+        return try {
+            check(availableSpaceBytes() > minSpaceBytes) { "Free up at least 1.8 GB and try again." }
+            stage.deleteRecursively()
+            check(stage.mkdirs()) { "Could not prepare offline storage." }
+            val digest = MessageDigest.getInstance("SHA-256")
+            val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/" + pack.asset + ".tar.bz2"
+            openDownload(url).use { input ->
+                tmp.outputStream().use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    var bytes = 0L
+                    while (true) {
+                        checkActive()
+                        val size = input.read(buffer)
+                        if (size < 0) break
+                        bytes += size
+                        check(bytes <= maxArchiveBytes) { "Unexpected model size." }
+                        output.write(buffer, 0, size)
+                        digest.update(buffer, 0, size)
+                        onStatus(Status(true, "Downloaded " + bytes / 1_000_000 + " MB"))
+                    }
+                }
+            }
+            check(digest.digest().joinToString("") { "%02x".format(it) } == expectedHash) {
+                "Download failed verification. Try again."
+            }
+            onStatus(Status(true, "Unpacking model…"))
+            val npu = pack == ModelPack.Npu
+            val suffix = if (npu) ".bin" else ".int8.onnx"
+            val files = mutableSetOf("encoder" + suffix, "decoder" + suffix, "joiner" + suffix, "tokens.txt")
+            TarArchiveInputStream(BZip2CompressorInputStream(tmp.inputStream().buffered())).use { tar ->
+                while (files.isNotEmpty()) {
+                    checkActive()
+                    val entry = tar.nextEntry ?: break
+                    val name = entry.name.substringAfterLast('/')
+                    if (!entry.isFile || !files.remove(name)) continue
+                    File(stage, name).outputStream().use { output ->
+                        val buffer = ByteArray(128 * 1024)
+                        while (true) {
+                            checkActive()
+                            val size = tar.read(buffer)
+                            if (size < 0) break
+                            output.write(buffer, 0, size)
+                        }
+                    }
+                }
+            }
+            check(files.isEmpty()) { "Missing model files." }
+            if (npu) File(stage, "soc.txt").writeText("SM8850")
+            checkActive()
+            check(swapDirectory(stage, target)) { "Could not install the offline files." }
+            Status(message = "Model installed")
+        } catch (_: CancellationException) {
+            Status(message = "Download cancelled")
+        } catch (e: Exception) {
+            Status(message = if (e is IllegalStateException) e.message.orEmpty()
+                else "Couldn’t install. Check space and connection, then try again.")
+        } finally {
+            tmp.delete()
+            stage.deleteRecursively()
+        }
+    }
 
     fun start(ctx: Context, pack: ModelPack) {
-        if (status.value.running) return
-        status.value = Status(true, "Connecting…")
-        job = scope.launch {
+        runner.start { checkActive, onStatus ->
             val tmp = File(ctx.cacheDir, "offline.tar.bz2")
             val stage = File(ctx.filesDir, "model-install")
-            try {
-                check(ctx.filesDir.usableSpace > 1_800_000_000L) { "Free up at least 1.8 GB and try again." }
-                stage.deleteRecursively()
-                stage.mkdirs()
-                val digest = MessageDigest.getInstance("SHA-256")
-                val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/" + pack.asset + ".tar.bz2"
-                val client = OkHttpClient.Builder().followSslRedirects(false).build()
-                client.newCall(Request.Builder().url(url).build()).execute().use { response ->
-                    check(response.isSuccessful) { "Download unavailable. Try again later." }
-                    response.body!!.byteStream().use { input ->
-                        tmp.outputStream().use { output ->
-                            val buffer = ByteArray(128 * 1024)
-                            var bytes = 0L
-                            while (true) {
-                                ensureActive()
-                                val size = input.read(buffer)
-                                if (size < 0) break
-                                bytes += size
-                                check(bytes <= 500_000_000) { "Unexpected model size." }
-                                output.write(buffer, 0, size)
-                                digest.update(buffer, 0, size)
-                                status.value = Status(true, "Downloaded " + bytes / 1_000_000 + " MB")
-                            }
-                        }
+            val target = if (pack == ModelPack.Npu) Engine.npuDir(ctx) else Engine.modelDir(ctx)
+            val client = OkHttpClient.Builder().followSslRedirects(false).build()
+            installPack(
+                pack = pack,
+                tmp = tmp,
+                stage = stage,
+                target = target,
+                availableSpaceBytes = { availableStorageBytes(ctx, ctx.filesDir, MIN_FREE_SPACE_BYTES) },
+                openDownload = { url ->
+                    val response = client.newCall(Request.Builder().url(url).build()).execute()
+                    if (!response.isSuccessful) {
+                        response.close()
+                        error("Download unavailable. Try again later.")
                     }
-                }
-                check(digest.digest().joinToString("") { "%02x".format(it) } == pack.hash) {
-                    "Download failed verification. Try again."
-                }
-                status.value = Status(true, "Unpacking model…")
-                val npu = pack == ModelPack.Npu
-                val suffix = if (npu) ".bin" else ".int8.onnx"
-                val files = mutableSetOf("encoder" + suffix, "decoder" + suffix, "joiner" + suffix, "tokens.txt")
-                TarArchiveInputStream(BZip2CompressorInputStream(tmp.inputStream().buffered())).use { tar ->
-                    while (files.isNotEmpty()) {
-                        ensureActive()
-                        val entry = tar.nextEntry ?: break
-                        val name = entry.name.substringAfterLast('/')
-                        if (!entry.isFile || !files.remove(name)) continue
-                        File(stage, name).outputStream().use { output ->
-                            val buffer = ByteArray(128 * 1024)
-                            while (true) {
-                                ensureActive()
-                                val size = tar.read(buffer)
-                                if (size < 0) break
-                                output.write(buffer, 0, size)
-                            }
-                        }
+                    val body = response.body ?: run {
+                        response.close()
+                        error("Download unavailable. Try again later.")
                     }
-                }
-                check(files.isEmpty()) { "Missing model files." }
-                if (npu) File(stage, "soc.txt").writeText("SM8850")
-                val target = if (npu) Engine.npuDir(ctx) else Engine.modelDir(ctx)
-                target.delete() // Only empty directories can be removed.
-                check(stage.renameTo(target)) { "Could not install the offline files." }
-                status.value = Status(message = "Model installed")
-            } catch (_: CancellationException) {
-                status.value = Status(message = "Download cancelled")
-            } catch (e: Exception) {
-                status.value = Status(message = if (e is IllegalStateException) e.message.orEmpty()
-                    else "Couldn’t install. Check space and connection, then try again.")
-            } finally {
-                tmp.delete()
-                stage.deleteRecursively()
-            }
+                    body.byteStream()
+                },
+                onStatus = onStatus,
+                checkActive = checkActive,
+            )
         }
     }
 }

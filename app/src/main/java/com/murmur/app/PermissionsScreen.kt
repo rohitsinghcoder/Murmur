@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
@@ -104,7 +105,7 @@ internal fun PermissionsScreen(
     )
 
     fun openOverlayList(pkg: String) = openSafe(
-        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$pkg")),
+        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:$pkg".toUri()),
         fallbackPkg = pkg,
     )
 

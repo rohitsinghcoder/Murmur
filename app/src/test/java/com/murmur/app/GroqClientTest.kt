@@ -73,6 +73,7 @@ class GroqClientTest {
             autoAdaptTone = false,
         )
         assertFalse(noTone.contains("conversational chat tone"))
+        assertFalse(noTone.contains("Active app:"))
     }
 
     @Test

@@ -51,8 +51,13 @@ internal object Gemini {
         JSONObject(it.body!!.string())
     }
 
-    fun test(key: String, live: Boolean) {
-        val data = response(client.newCall(request("$MODELS?pageSize=1000", key).build()))
+    fun test(
+        key: String,
+        live: Boolean,
+        callFactory: Call.Factory = client,
+        baseUrl: String = MODELS,
+    ) {
+        val data = response(callFactory.newCall(request("$baseUrl?pageSize=1000", key).build()))
         val models = data.getJSONArray("models")
         val names = (0 until models.length()).map { models.getJSONObject(it).getString("name") }
         check("models/$MODEL" in names && (!live || "models/$LIVE" in names)) {
@@ -72,7 +77,14 @@ internal object Gemini {
         }.trim()
     }
 
-    class Session(private val key: String, private val options: JSONObject) {
+    class Session(
+        private val key: String,
+        private val options: JSONObject,
+        private val callFactory: Call.Factory = client,
+        private val socketFactory: WebSocket.Factory = client,
+        private val baseUrl: String = MODELS,
+        private val socketUrl: String = SOCKET,
+    ) {
         @Volatile private var call: Call? = null
         @Volatile private var live: Stream? = null
         @Volatile private var cancelled = false
@@ -83,18 +95,20 @@ internal object Gemini {
             live?.close()
         }
 
-        fun stream(partial: (String) -> Unit): Stream = Stream(key, options, partial).also {
-            live = it
-            if (cancelled) it.close()
-        }
+        fun stream(partial: (String) -> Unit): Stream =
+            Stream(key, options, partial, socketFactory, socketUrl).also {
+                live = it
+                if (cancelled) it.close()
+            }
 
         fun transcribe(wav: ByteArray): String {
+            if (cancelled) throw IOException("Cancelled")
             val audio = JSONObject().put("mimeType", "audio/wav").put("data", Base64.getEncoder().encodeToString(wav))
             val content = JSONObject().put("parts", JSONArray().put(JSONObject().put("inlineData", audio)))
             val body = JSONObject().put("contents", JSONArray().put(content))
                 .put("generationConfig", JSONObject().put("audioTranscriptionConfig", options))
                 .toString().toRequestBody("application/json".toMediaType())
-            val task = client.newCall(request("$MODELS/$MODEL:generateContent", key).post(body).build())
+            val task = callFactory.newCall(request("$baseUrl/$MODEL:generateContent", key).post(body).build())
             call = task
             if (cancelled) task.cancel()
             return parse(response(task))
@@ -115,7 +129,13 @@ internal object Gemini {
     }
 
     // One manual turn. Only the mic worker waits for setup, while the reader queues audio.
-    class Stream(key: String, options: JSONObject, private val partial: (String) -> Unit) : WebSocketListener() {
+    class Stream(
+        key: String,
+        options: JSONObject,
+        private val partial: (String) -> Unit,
+        socketFactory: WebSocket.Factory = client,
+        socketUrl: String = SOCKET,
+    ) : WebSocketListener() {
         private val ready = CompletableFuture<Unit>()
         private val result = CompletableFuture<String>()
         private val transcript = LiveText(options.optString("mode") == "SMART")
@@ -124,9 +144,13 @@ internal object Gemini {
             .put("generationConfig", JSONObject("""{"responseModalities":["TEXT"]}"""))
             .put("realtimeInputConfig", JSONObject("""{"automaticActivityDetection":{"disabled":true}}"""))
             .put("inputAudioTranscription", options)
-        private val socket = client.newWebSocket(request(SOCKET, key).build(), this)
+        private val socket = socketFactory.newWebSocket(request(socketUrl, key).build(), this)
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (result.isDone) {
+                webSocket.cancel()
+                return
+            }
             webSocket.send(JSONObject().put("setup", setup).toString())
         }
 
@@ -168,6 +192,10 @@ internal object Gemini {
         // Called by the same queue consumer as send(), always after the last PCM frame.
         fun endInput() {
             if (ended || result.isDone) return
+            if (!ready.isDone) {
+                close()
+                return
+            }
             ended = true
             if (!socket.send("""{"realtimeInput":{"activityEnd":{}}}""")) close()
         }

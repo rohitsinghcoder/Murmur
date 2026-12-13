@@ -38,6 +38,74 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
 
+internal enum class SessionRoute {
+    Gemini,
+    Groq,
+    OfflineTranscribe,
+    OfflineCaptureForRetry,
+    RejectOfflineVoiceEdit,
+}
+
+internal fun chooseSessionRoute(
+    useCloud: Boolean,
+    networkAvailable: Boolean,
+    isGoogle: Boolean,
+    isVoiceEdit: Boolean,
+    modelInstalled: Boolean,
+): SessionRoute {
+    val cloudOnline = useCloud && networkAvailable
+    return when {
+        isVoiceEdit && !cloudOnline -> SessionRoute.RejectOfflineVoiceEdit
+        cloudOnline && isGoogle -> SessionRoute.Gemini
+        cloudOnline -> SessionRoute.Groq
+        modelInstalled -> SessionRoute.OfflineTranscribe
+        else -> SessionRoute.OfflineCaptureForRetry
+    }
+}
+
+/** App-private retry cache for a single failed clip. Never stores transcripts or editor text. */
+internal object FailedClipStore {
+    fun wavFile(cacheDir: File) = File(cacheDir, "last_failed.wav")
+    fun metaFile(cacheDir: File) = File(cacheDir, "last_failed.json")
+
+    fun pendingAudioMs(cacheDir: File): Long? {
+        val wav = wavFile(cacheDir)
+        val meta = metaFile(cacheDir)
+        if (!wav.isFile || !meta.isFile) return null
+        return runCatching {
+            JSONObject(meta.readText()).optLong("audioMs", 0L).takeIf { it > 0L }
+        }.getOrNull()
+    }
+
+    fun save(cacheDir: File, samples: FloatArray, audioMs: Long, appPackage: String?): Boolean {
+        if (samples.isEmpty() || audioMs < 500L) return false
+        val prepared = AudioEncoder.trimAndNormalize(samples)
+        if (prepared.samples.size < SAMPLE_RATE / 2) return false
+        return runCatching {
+            cacheDir.mkdirs()
+            wavFile(cacheDir).writeBytes(AudioEncoder.encodeWav(prepared.samples))
+            val meta = JSONObject()
+                .put("audioMs", audioMs)
+                .put("appPkg", appPackage ?: "")
+                .toString()
+            metaFile(cacheDir).writeText(meta)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun clear(cacheDir: File) {
+        runCatching { wavFile(cacheDir).delete() }
+        runCatching { metaFile(cacheDir).delete() }
+    }
+
+    fun wavBytesToFloats(bytes: ByteArray): FloatArray {
+        if (bytes.size <= 44) return FloatArray(0)
+        val count = (bytes.size - 44) / 2
+        val buf = ByteBuffer.wrap(bytes, 44, count * 2).order(ByteOrder.LITTLE_ENDIAN)
+        return FloatArray(count) { buf.short / 32768f }
+    }
+}
+
 /** Shares the recording and transcription lifecycle between the activity and voice keyboard. */
 class DictationService : Service() {
 
@@ -86,22 +154,17 @@ class DictationService : Service() {
         fun stop(ctx: Context) =
             ctx.startService(Intent(ctx, DictationService::class.java).setAction(ACTION_STOP))
 
-        private fun failedWav(ctx: Context) = File(ctx.cacheDir, "last_failed.wav")
-        private fun failedMeta(ctx: Context) = File(ctx.cacheDir, "last_failed.json")
+        private fun failedWav(ctx: Context) = FailedClipStore.wavFile(ctx.cacheDir)
+        private fun failedMeta(ctx: Context) = FailedClipStore.metaFile(ctx.cacheDir)
 
         /** Restores pending-retry indicator on app start if a failed recording is cached. */
         fun refreshPendingRetry(ctx: Context) {
-            val wav = failedWav(ctx)
-            val meta = failedMeta(ctx)
-            val ms = if (wav.exists() && meta.exists()) {
-                runCatching { JSONObject(meta.readText()).optLong("audioMs", 0L).takeIf { it > 0L } }.getOrNull()
-            } else null
+            val ms = FailedClipStore.pendingAudioMs(ctx.cacheDir)
             Murmur.update { it.copy(pendingRetryAudioMs = ms) }
         }
 
         fun dismissPendingRetry(ctx: Context) {
-            runCatching { failedWav(ctx).delete() }
-            runCatching { failedMeta(ctx).delete() }
+            FailedClipStore.clear(ctx.cacheDir)
             Murmur.update { it.copy(pendingRetryAudioMs = null) }
         }
 
@@ -197,12 +260,7 @@ class DictationService : Service() {
             }
         }
 
-        private fun wavBytesToFloats(bytes: ByteArray): FloatArray {
-            if (bytes.size <= 44) return FloatArray(0)
-            val count = (bytes.size - 44) / 2
-            val buf = ByteBuffer.wrap(bytes, 44, count * 2).order(ByteOrder.LITTLE_ENDIAN)
-            return FloatArray(count) { buf.short / 32768f }
-        }
+        private fun wavBytesToFloats(bytes: ByteArray): FloatArray = FailedClipStore.wavBytesToFloats(bytes)
 
         internal fun notifyTile(ctx: Context) {
             runCatching {
@@ -516,18 +574,27 @@ class DictationService : Service() {
         runCatching { audioManager.requestAudioFocus(focus) }
 
         try {
-            val useCloud = Prefs.useCloud(this) && isNetworkAvailable()
-            if (selectedText != null && !useCloud) {
-                cancel()
-                fail("Voice editing needs a connection. Selection unchanged.")
-            } else if (useCloud && Prefs.provider(this).google) {
-                runGemini(s, queue, appPackage, selectedText, onText)
-            } else if (useCloud) {
-                s.trace?.provider = SnapTrace.GROQ
-                runCloudSession(s, queue, reader, appPackage, beforeCursor, selectedText, onText)
-            } else {
-                s.trace?.provider = SnapTrace.OFFLINE
-                runOfflineSession(s, queue, reader, appPackage, onText)
+            when (chooseSessionRoute(
+                useCloud = Prefs.useCloud(this),
+                networkAvailable = isNetworkAvailable(),
+                isGoogle = Prefs.provider(this).google,
+                isVoiceEdit = selectedText != null,
+                modelInstalled = Engine.isModelInstalled(this),
+            )) {
+                SessionRoute.RejectOfflineVoiceEdit -> {
+                    cancel()
+                    reader.join(500)
+                    fail("Voice editing needs a connection. Selection unchanged.")
+                }
+                SessionRoute.Gemini -> runGemini(s, queue, appPackage, selectedText, onText)
+                SessionRoute.Groq -> {
+                    s.trace?.provider = SnapTrace.GROQ
+                    runCloudSession(s, queue, reader, appPackage, beforeCursor, selectedText, onText)
+                }
+                SessionRoute.OfflineTranscribe, SessionRoute.OfflineCaptureForRetry -> {
+                    s.trace?.provider = SnapTrace.OFFLINE
+                    runOfflineSession(s, queue, reader, appPackage, onText)
+                }
             }
         } catch (e: Throwable) {
             s.cancelled = true
@@ -807,7 +874,7 @@ class DictationService : Service() {
                         instruction = rawTranscript,
                         apiKey = apiKey,
                         language = language,
-                        appName = appLabel,
+                        appName = appLabel.takeIf { autoTone },
                         memoryContext = memoryCtx,
                         cancel = s.cancelHandle,
                     )
@@ -911,17 +978,8 @@ class DictationService : Service() {
         audioMs: Long,
         appPackage: String?,
     ) {
-        if (chunks.isEmpty() || audioMs < 500L) return
-        val prepared = AudioEncoder.trimAndNormalize(concat(chunks))
-        if (prepared.samples.size < SAMPLE_RATE / 2) return
-        runCatching {
-            val wav = AudioEncoder.encodeWav(prepared.samples)
-            failedWav(this).writeBytes(wav)
-            val meta = JSONObject()
-                .put("audioMs", audioMs)
-                .put("appPkg", appPackage ?: "")
-                .toString()
-            failedMeta(this).writeText(meta)
+        if (chunks.isEmpty()) return
+        if (FailedClipStore.save(cacheDir, concat(chunks), audioMs, appPackage)) {
             report { it.copy(pendingRetryAudioMs = audioMs) }
         }
     }

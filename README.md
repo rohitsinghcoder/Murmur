@@ -4,12 +4,11 @@ Fast, smart voice typing for Android (Wispr Flow style). A small floating bubble
 keyboard in any app: tap it, speak naturally — even fast — tap again, and clean, punctuated text
 is typed straight into the active text field.
 
-> **Active Beta (`3.0-beta.20` + Murmur Key):** Looking for the latest Android build with
-> **Gemini Transcribe 1 & Gemini Live**, Groq, offline Nemotron, **Quick Dictate Live Alerts**
-> (Android 16+ / ColorOS 17), a **voice keyboard** (no Accessibility service), and OnePlus
-> **Snap Key** support via the optional **Murmur Key** companion? Switch to the
-> [`codex/android-beta`](https://github.com/rohitsinghcoder/Murmur/tree/codex/android-beta) branch.
-> The `main` branch below remains the standalone floating-bubble release (Murmur 2.1).
+> **[Download the signed Android Beta 21 APK](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.21)** for arm64 Android 10+. Dictate with the voice keyboard or Quick Settings tile without an Accessibility service. Choose English offline recognition on the CPU or provide your own Gemini or Groq key. The optional QNN runtime and Snap Key helper are separate developer builds.
+>
+> [Beta setup and source](https://github.com/rohitsinghcoder/Murmur/tree/codex/android-beta) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose) · [Contribute](CONTRIBUTING.md)
+>
+> The instructions below cover the original floating bubble on `main` (Murmur 2.1).
 >
 > **Windows:** See [Murmur Desktop](https://github.com/rohitsinghcoder/murmur-desktop) (x64 & ARM64).
 

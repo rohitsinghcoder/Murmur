@@ -1,0 +1,27 @@
+name: Bug report
+description: Describe a reproducible problem with installation or dictation.
+body:
+  - type: markdown
+    attributes:
+      value: Use fictional text. Omit personal transcripts, recordings, API keys, screenshots of private apps and full logs. Report sensitive issues privately.
+  - type: input
+    id: setup
+    attributes:
+      label: App version, device, engine and language
+      placeholder: "Beta 21, phone model, Android version, voice keyboard or tile, English CPU or cloud provider"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the target app, a made-up phrase and how often it happens.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result
+      description: Include any workaround or the last version that worked.
+    validations:
+      required: true

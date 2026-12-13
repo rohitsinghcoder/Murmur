@@ -1,0 +1,17 @@
+name: Feature request
+description: Explain a task you would like to complete with Murmur.
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: What are you trying to do?
+      description: Mention your platform and the part of your workflow that is difficult. Use made-up examples.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: How would you know the change works?
+      description: Describe the behavior you want and any workaround you already use.
+    validations:
+      required: true

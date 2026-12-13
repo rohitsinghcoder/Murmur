@@ -64,8 +64,14 @@ object Engine {
             File(dir, "tokens.txt").exists()
     }
 
-    /** The NPU model is installed and was compiled for this phone's chip. */
+    // A CPU-only update can leave a previous QNN install's model files behind.
+    fun hasQnn(ctx: Context): Boolean =
+        File(ctx.applicationInfo.nativeLibraryDir, "libQnnHtp.so").isFile &&
+            File(ctx.applicationInfo.nativeLibraryDir, "libQnnSystem.so").isFile
+
+    /** The NPU runtime is available and the model matches this phone's chip. */
     fun isNpuInstalled(ctx: Context): Boolean {
+        if (!hasQnn(ctx)) return false
         val dir = npuDir(ctx)
         val files = listOf("encoder.bin", "decoder.bin", "joiner.bin", "tokens.txt")
         if (!files.all { File(dir, it).exists() }) return false

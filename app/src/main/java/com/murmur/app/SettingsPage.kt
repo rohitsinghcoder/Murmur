@@ -175,7 +175,8 @@ internal fun SettingsPage(
                     Text("Offline models", fontWeight = FontWeight.SemiBold)
                     Caption("Optional fallback for cloud dictation. Keep Murmur open until the download finishes.")
                     for (pack in ModelPack.entries) {
-                        if (pack == ModelPack.Npu && (Build.VERSION.SDK_INT < 31 || !Build.SOC_MODEL.equals("SM8850", true))) continue
+                        if (pack == ModelPack.Npu && (Build.VERSION.SDK_INT < 31 ||
+                                !Build.SOC_MODEL.equals("SM8850", true) || !Engine.hasQnn(ctx))) continue
                         val installed = if (pack == ModelPack.Npu) npuInstalled else cpuInstalled
                         if (installed) Caption(pack.label + "  ·  Installed")
                         else OutlinedButton(onClick = { ModelInstaller.start(ctx.applicationContext, pack) },

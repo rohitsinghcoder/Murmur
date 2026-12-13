@@ -1,6 +1,8 @@
 # Murmur Beta for Android
 
-Fast AI voice typing for Android (`3.0-beta.20`, package `com.murmur.app.beta`) with Gemini Transcribe 1 & Gemini Live, Groq Whisper, optional offline NVIDIA Nemotron (Snapdragon NPU or CPU), a voice keyboard, Quick Dictate Live Alerts (Android 16+ / ColorOS 17), and the optional **Murmur Key** (`com.murmur.snap`) OnePlus Snap Key companion.
+[Download Murmur Beta 21 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.21) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
+
+Dictate into a text field with the voice keyboard or use Quick Dictate to copy a transcript. The signed APK supports arm64 Android 10+, English offline recognition on the CPU, Gemini and Groq. It uses the separate package `com.murmur.app.beta`. The optional Snapdragon QNN runtime and Murmur Key companion are separate developer builds.
 
 > Looking for the older floating-bubble release (Murmur 2.1)? See the [`main`](https://github.com/rohitsinghcoder/Murmur/tree/main) branch. For Windows (x64 & ARM64), see [Murmur Desktop](https://github.com/rohitsinghcoder/murmur-desktop).
 
@@ -86,7 +88,7 @@ The foreground-only test cannot launch Murmur from other apps. Use the Quick Dic
 
 ## Build on Windows
 
-Use JDK 17, Android SDK platform 36 and build-tools 36.0.0. Set `sdk.dir` in local.properties. On a fresh checkout, run `bash scripts/fetch-deps.sh --npu SM8850` with curl, sha256sum, zip and unzip installed to get `sherpa-onnx 2.0.2`, Qualcomm QNN runtime libraries and model archives. The APK excludes the model files.
+Use JDK 17, Android SDK platform 36 and build-tools 36.0.0. Set `sdk.dir` in local.properties. For the public build, place the [sherpa-onnx 2.0.2 AAR](https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.2/sherpa-onnx-2.0.2.aar) in `app/libs/` on a clean checkout. Verify its SHA-256 against `6420cfb86c2ef8462dadd77b2202b7430487bdfb2bc715e9ce2864871209a80e`. Gradle prefers a QNN AAR if present. Only for an optional QNN build, run `bash scripts/fetch-deps.sh --npu SM8850` with curl, sha256sum, zip and unzip installed. The APK excludes the model files.
 
 Run these commands in PowerShell 7.
 

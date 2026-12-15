@@ -1,5 +1,6 @@
 package com.murmur.app
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,6 +9,7 @@ import android.app.Service
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -106,6 +108,9 @@ internal object TranscriptionCascade {
                 return CascadeOutcome(CascadeTier.GeminiBatch, raw, cleaned, "Gemini")
             }
             onBatchFailure(null)
+            // Batch Gemini succeeded (HTTP 200, finishReason=STOP) and confirmed no words;
+            // do not waste time cascading silence/noise into Groq or cold-loading Offline.
+            return CascadeOutcome()
         } catch (e: Throwable) {
             if (isCancelled()) return CascadeOutcome(cancelled = true)
             batchFailure = e
@@ -655,6 +660,15 @@ class DictationService : Service() {
         }
     }
 
+    private data class PreparedGemini(
+        val provider: Provider,
+        val language: Language,
+        val style: CleanupStyle,
+        val session: Gemini.Session,
+        val stream: Gemini.Stream?,
+        val hadPartial: () -> Boolean,
+    )
+
     private fun runSession(
         s: Session,
         appPackage: String?,
@@ -664,6 +678,51 @@ class DictationService : Service() {
     ) {
         s.trace?.let { it.worker = it.elapsed() }
         if (s.cancelled) return resetToIdle()
+
+        val route = chooseSessionRoute(
+            useCloud = Prefs.useCloud(this),
+            networkAvailable = isNetworkAvailable(),
+            isGoogle = Prefs.provider(this).google,
+            isVoiceEdit = selectedText != null,
+            modelInstalled = Engine.isModelInstalled(this),
+        )
+        if (route == SessionRoute.RejectOfflineVoiceEdit) {
+            fail("Voice editing needs a connection. Selection unchanged.")
+            return
+        }
+
+        // Open Gemini Live WebSocket in parallel with AudioRecord allocation & startRecording()
+        // so TLS/WS/setupComplete overlaps with mic hardware bring-up (~70-550 ms head start).
+        var preparedGemini: PreparedGemini? = null
+        if (route == SessionRoute.Gemini &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            PersonalMemory.load(this)
+            val provider = Prefs.provider(this)
+            val language = Prefs.language(this)
+            val style = Prefs.cleanupStyle(this)
+            val options = Gemini.options(
+                language,
+                selectedText != null || style != CleanupStyle.Exact,
+                PersonalMemory.snapshot.value.vocab.map { it.word },
+                selectedText,
+            )
+            val google = Gemini.Session(Prefs.apiKey(this, provider), options)
+            s.google = google
+            if (s.cancelled) {
+                google.cancel()
+                return resetToIdle()
+            }
+            var sawPartial = false
+            val stream = if (provider == Provider.Live && selectedText == null) {
+                google.stream { partial ->
+                    if (partial.isNotBlank()) sawPartial = true
+                    if (session === s && !s.cancelled) report { it.copy(partial = partial) }
+                }
+            } else null
+            preparedGemini = PreparedGemini(provider, language, style, google, stream) { sawPartial }
+        }
+
         val audio = try {
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -673,14 +732,17 @@ class DictationService : Service() {
                 inputBufferBytes,
             )
         } catch (e: SecurityException) {
+            preparedGemini?.session?.cancel()
             fail("Microphone permission is missing.")
             return
         } catch (e: IllegalArgumentException) {
+            preparedGemini?.session?.cancel()
             fail("The microphone is busy or unavailable.")
             return
         }
         if (audio.state != AudioRecord.STATE_INITIALIZED) {
             audio.release()
+            preparedGemini?.session?.cancel()
             fail("The microphone is busy or unavailable.")
             return
         }
@@ -702,19 +764,9 @@ class DictationService : Service() {
         runCatching { audioManager.requestAudioFocus(focus) }
 
         try {
-            when (chooseSessionRoute(
-                useCloud = Prefs.useCloud(this),
-                networkAvailable = isNetworkAvailable(),
-                isGoogle = Prefs.provider(this).google,
-                isVoiceEdit = selectedText != null,
-                modelInstalled = Engine.isModelInstalled(this),
-            )) {
-                SessionRoute.RejectOfflineVoiceEdit -> {
-                    cancel()
-                    reader.join(500)
-                    fail("Voice editing needs a connection. Selection unchanged.")
-                }
-                SessionRoute.Gemini -> runGemini(s, queue, appPackage, beforeCursor, selectedText, onText)
+            when (route) {
+                SessionRoute.RejectOfflineVoiceEdit -> Unit
+                SessionRoute.Gemini -> runGemini(s, queue, appPackage, beforeCursor, selectedText, preparedGemini, onText)
                 SessionRoute.Groq -> {
                     s.trace?.provider = SnapTrace.GROQ
                     runCloudSession(s, queue, reader, appPackage, beforeCursor, selectedText, onText)
@@ -727,6 +779,7 @@ class DictationService : Service() {
         } catch (e: Throwable) {
             s.cancelled = true
             s.recording = false
+            s.google?.cancel()
             s.cancelHandle.cancel()
             reader.join(500)
             throw e
@@ -741,20 +794,44 @@ class DictationService : Service() {
         appPackage: String?,
         beforeCursor: String?,
         selection: String?,
+        prestarted: PreparedGemini?,
         onText: (String) -> Unit,
     ) {
-        PersonalMemory.load(this)
-        val provider = Prefs.provider(this)
-        val language = Prefs.language(this)
-        val style = Prefs.cleanupStyle(this)
-        val options = Gemini.options(language, selection != null || style != CleanupStyle.Exact,
-            PersonalMemory.snapshot.value.vocab.map { it.word }, selection)
-        val google = Gemini.Session(Prefs.apiKey(this, provider), options)
-        s.google = google
-        if (s.cancelled) return resetToIdle()
-        var stream = if (provider == Provider.Live && selection == null) google.stream { partial ->
-            if (session === s && !s.cancelled) report { it.copy(partial = partial) }
-        } else null
+        val provider: Provider
+        val language: Language
+        val style: CleanupStyle
+        val google: Gemini.Session
+        var sawPartial = false
+        var stream: Gemini.Stream?
+        val hadPartial: () -> Boolean
+
+        if (prestarted != null) {
+            provider = prestarted.provider
+            language = prestarted.language
+            style = prestarted.style
+            google = prestarted.session
+            stream = prestarted.stream
+            hadPartial = prestarted.hadPartial
+        } else {
+            PersonalMemory.load(this)
+            provider = Prefs.provider(this)
+            language = Prefs.language(this)
+            style = Prefs.cleanupStyle(this)
+            val options = Gemini.options(language, selection != null || style != CleanupStyle.Exact,
+                PersonalMemory.snapshot.value.vocab.map { it.word }, selection)
+            google = Gemini.Session(Prefs.apiKey(this, provider), options)
+            s.google = google
+            if (s.cancelled) return resetToIdle()
+            stream = if (provider == Provider.Live && selection == null) google.stream { partial ->
+                if (partial.isNotBlank()) sawPartial = true
+                if (session === s && !s.cancelled) report { it.copy(partial = partial) }
+            } else null
+            hadPartial = { sawPartial }
+        }
+        if (s.cancelled) {
+            stream?.close()
+            return resetToIdle()
+        }
         s.trace?.provider = if (stream != null) SnapTrace.LIVE else SnapTrace.GEMINI
         val blocks = ArrayList<FloatArray>()
         var lastSpeech = SystemClock.elapsedRealtime()
@@ -764,6 +841,7 @@ class DictationService : Service() {
         var finalText = ""
         var error: String? = null
         var stopped = lastSpeech
+        var speechDetected: Boolean? = null
         try {
             while (true) {
                 val block = queue.take()
@@ -771,8 +849,16 @@ class DictationService : Service() {
                 if (s.cancelled) continue
                 if (block === LIVE_INPUT_ENDED) {
                     if (stream != null && count > 0) {
-                        if (stream.endInput()) s.trace?.let { it.liveEnd = it.sinceStop() }
-                        else s.trace?.liveErr = stream.failCode
+                        val hasAudioSpeech = hadPartial() || AudioEncoder.hasSpeech(blocks)
+                        speechDetected = hasAudioSpeech
+                        if (!hasAudioSpeech) {
+                            stream.close()
+                            stream = null
+                        } else if (stream.endInput()) {
+                            s.trace?.let { it.liveEnd = it.sinceStop() }
+                        } else {
+                            s.trace?.liveErr = stream.failCode
+                        }
                     }
                     continue
                 }
@@ -791,17 +877,26 @@ class DictationService : Service() {
             stopped = SystemClock.elapsedRealtime()
             val duration = count * 1000 / SAMPLE_RATE
             s.trace?.audioMs = duration
-            report { it.copy(phase = Phase.Finishing, statusHint = "Transcribing…") }
-            val prepared = AudioEncoder.trimAndNormalize(concat(blocks))
-            if (s.micError != null || prepared.samples.isEmpty() || prepared.peakRms < 0.005f) {
+            val hasAudioSpeech = hadPartial() || speechDetected ?: AudioEncoder.hasSpeech(blocks)
+            if (s.micError != null || !hasAudioSpeech) {
                 error = s.micError ?: "Didn't catch any words"
             } else {
+                report { it.copy(phase = Phase.Finishing, statusHint = "Transcribing…") }
                 s.trace?.let { it.prepared = it.sinceStop() }
                 val activeStream = stream
                 val groqKey = Prefs.groqApiKey(this)
+                // Lazily trim/normalize & encode ONLY when a batch/fallback tier actually needs it,
+                // keeping the happy Gemini Live path zero-copy after stop.
+                var preparedAudio: AudioEncoder.PreparedAudio? = null
+                fun getPrepared(): AudioEncoder.PreparedAudio =
+                    preparedAudio ?: AudioEncoder.trimAndNormalize(concat(blocks)).also { preparedAudio = it }
                 var encodedAudio: EncodedAudio? = null
-                fun getEncoded(): EncodedAudio =
-                    encodedAudio ?: AudioEncoder.encodeForUpload(this, prepared).also { encodedAudio = it }
+                fun getEncoded(): EncodedAudio? {
+                    encodedAudio?.let { return it }
+                    val prep = getPrepared()
+                    if (prep.samples.isEmpty()) return null
+                    return AudioEncoder.encodeForUpload(this, prep).also { encodedAudio = it }
+                }
 
                 val outcome = TranscriptionCascade.run(
                     hasLive = activeStream != null,
@@ -828,43 +923,57 @@ class DictationService : Service() {
                             report { it.copy(statusHint = "Retrying with Gemini…") }
                         }
                         val upload = getEncoded()
-                        val batchRaw = google.transcribe(upload.bytes, upload.mimeType, upload.durationMs)
-                        if (batchRaw.isBlank()) "" to ""
-                        else {
-                            s.trace?.let { it.recognized = it.sinceStop() }
-                            batchRaw to PersonalMemory.applyDeterministic(this, batchRaw)
+                        if (upload == null) {
+                            "" to ""
+                        } else {
+                            val batchRaw = google.transcribe(upload.bytes, upload.mimeType, upload.durationMs)
+                            if (batchRaw.isBlank()) "" to ""
+                            else {
+                                s.trace?.let { it.recognized = it.sinceStop() }
+                                batchRaw to PersonalMemory.applyDeterministic(this, batchRaw)
+                            }
                         }
                     },
                     onBatchFailure = { e -> s.trace?.batchErr = classifyGeminiError(e) },
                     tryGroq = {
-                        report { it.copy(statusHint = "Trying Groq…") }
-                        s.trace?.groqRetry = true
-                        s.trace?.let { it.groqStart = it.sinceStop() }
-                        val groqOut = transcribeWithGroqFallback(
-                            audio = getEncoded(),
-                            apiKey = groqKey,
-                            language = language,
-                            style = style,
-                            appPackage = appPackage,
-                            beforeCursor = beforeCursor,
-                            selectedText = selection,
-                            cancel = s.cancelHandle,
-                        )
-                        if (groqOut.second.isNotBlank()) s.trace?.let { it.recognized = it.sinceStop() }
-                        groqOut
+                        val upload = getEncoded()
+                        if (upload == null) {
+                            Triple("", "", "Groq")
+                        } else {
+                            report { it.copy(statusHint = "Trying Groq…") }
+                            s.trace?.groqRetry = true
+                            s.trace?.let { it.groqStart = it.sinceStop() }
+                            val groqOut = transcribeWithGroqFallback(
+                                audio = upload,
+                                apiKey = groqKey,
+                                language = language,
+                                style = style,
+                                appPackage = appPackage,
+                                beforeCursor = beforeCursor,
+                                selectedText = selection,
+                                cancel = s.cancelHandle,
+                            )
+                            if (groqOut.second.isNotBlank()) s.trace?.let { it.recognized = it.sinceStop() }
+                            groqOut
+                        }
                     },
                     onGroqFailure = { e -> s.trace?.groqErr = classifyGroqError(e) },
                     tryOffline = {
-                        report { it.copy(statusHint = "Trying offline…") }
-                        s.trace?.let { it.fallback = it.sinceStop() }
-                        val local = transcribeLocally(prepared.samples, language, unloadAfter = false)
-                        s.trace?.offlineMode = when (local.backend) {
-                            Backend.Npu -> SnapTrace.OFFLINE_NPU
-                            Backend.Cpu -> SnapTrace.OFFLINE_CPU
-                            null -> 0
+                        val prep = getPrepared()
+                        if (prep.samples.isEmpty()) {
+                            "" to ""
+                        } else {
+                            report { it.copy(statusHint = "Trying offline…") }
+                            s.trace?.let { it.fallback = it.sinceStop() }
+                            val local = transcribeLocally(prep.samples, language, unloadAfter = false)
+                            s.trace?.offlineMode = when (local.backend) {
+                                Backend.Npu -> SnapTrace.OFFLINE_NPU
+                                Backend.Cpu -> SnapTrace.OFFLINE_CPU
+                                null -> 0
+                            }
+                            if (local.cleaned.isNotBlank()) s.trace?.let { it.recognized = it.sinceStop() }
+                            local.raw to local.cleaned
                         }
-                        if (local.cleaned.isNotBlank()) s.trace?.let { it.recognized = it.sinceStop() }
-                        local.raw to local.cleaned
                     },
                     onOfflineFinally = { Engine.unload() },
                 )

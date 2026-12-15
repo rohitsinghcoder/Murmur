@@ -104,9 +104,11 @@ internal object Gemini {
     }
 
     fun parse(data: JSONObject): String {
-        val result = data.getJSONArray("candidates").getJSONObject(0)
+        val candidates = data.optJSONArray("candidates") ?: return ""
+        if (candidates.length() == 0) return ""
+        val result = candidates.getJSONObject(0)
         check(result.optString("finishReason") == "STOP") { "Incomplete transcript" }
-        val parts = result.getJSONObject("content").getJSONArray("parts")
+        val parts = result.optJSONObject("content")?.optJSONArray("parts") ?: return ""
         return buildString {
             for (i in 0 until parts.length()) {
                 val part = parts.getJSONObject(i)

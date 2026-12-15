@@ -139,7 +139,10 @@ internal class QuickLiveSession(
                     showProcessing()
                     end = awaitEnd(started)
                 }
-                if (!actions.cancelled && end.error != null) toast("Dictation failed. Open Murmur for details.")
+                if (!actions.cancelled && end.error != null) {
+                    toast(if (end.error == "Didn't catch any words") "Didn't catch any words"
+                        else "Dictation failed. Open Murmur for details.")
+                }
                 confirmCopy = actions.copied && end.phase == Phase.Ready && end.error == null
             } catch (e: SecurityException) {
                 if (detached) cancel()

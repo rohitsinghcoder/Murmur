@@ -226,6 +226,28 @@ class FallbackAndLiveOptimizationTest {
     }
 
     @Test
+    fun cascadeStopsImmediatelyWhenBatchGeminiCleanlyConfirmsNoSpeech() {
+        val calls = mutableListOf<String>()
+        var unloaded = 0
+        var batchCode = -1
+
+        val out = TranscriptionCascade.run(
+            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            tryLive = { calls += "live"; "" to "" },
+            tryGeminiBatch = { calls += "batch"; "" to "" },
+            tryGroq = { calls += "groq"; Triple("g", "G", "Groq") },
+            tryOffline = { calls += "offline"; "o" to "O" },
+            onBatchFailure = { batchCode = classifyGeminiError(it) },
+            onOfflineFinally = { unloaded++ },
+        )
+        assertNull(out.tier)
+        assertNull(out.primaryFailure)
+        assertEquals(Gemini.ERR_BATCH_EMPTY, batchCode)
+        assertEquals(listOf("live", "batch"), calls)
+        assertEquals(0, unloaded)
+    }
+
+    @Test
     fun errorClassifiersReturnExpectedNumericCodes() {
         assertEquals(Gemini.ERR_BATCH_EMPTY, classifyGeminiError(null))
         assertEquals(429, classifyGeminiError(Gemini.Failure(429)))

@@ -51,6 +51,12 @@ class GeminiTest {
         assertEquals("Hello world!", Gemini.parse(data))
     }
 
+    @Test fun parseReturnsBlankForCleanNoSpeechStopResponse() {
+        assertEquals("", Gemini.parse(JSONObject("""{"candidates":[{"finishReason":"STOP","content":{"role":"model"}}]}""")))
+        assertEquals("", Gemini.parse(JSONObject("""{"candidates":[{"finishReason":"STOP"}]}""")))
+        assertEquals("", Gemini.parse(JSONObject("""{"candidates":[]}""")))
+    }
+
     @Test(expected = IllegalStateException::class) fun refusesIncompleteTranscript() {
         Gemini.parse(JSONObject("""{"candidates":[{"finishReason":"MAX_TOKENS"}]}"""))
     }

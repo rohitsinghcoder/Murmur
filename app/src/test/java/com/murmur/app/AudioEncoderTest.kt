@@ -45,6 +45,38 @@ class AudioEncoderTest {
     }
 
     @Test
+    fun rejectsButtonClicksAndSteadyAmbientHum() {
+        // Mechanical side-button clicks at start & end (40 ms each) separated by 2 s silence.
+        val click = sineWave(0.04f, amp = 0.08f)
+        val quiet = FloatArray(SAMPLE_RATE * 2) { 0.001f }
+        val clickOnly = click + quiet + click
+        val chunks = clickOnly.toList().chunked(800).map { it.toFloatArray() }
+        assertEquals(false, AudioEncoder.hasSpeech(chunks))
+        assertEquals(0, AudioEncoder.trimAndNormalize(clickOnly).samples.size)
+
+        // Steady room/fan hum (~0.015 RMS flat) for 3 s without vocal modulation.
+        val hum = sineWave(3.0f, amp = 0.020f, freqHz = 120f)
+        val humChunks = hum.toList().chunked(800).map { it.toFloatArray() }
+        assertEquals(false, AudioEncoder.hasSpeech(humChunks))
+        assertEquals(0, AudioEncoder.trimAndNormalize(hum).samples.size)
+    }
+
+    @Test
+    fun acceptsSoftShortSpeechAndContinuousSpeech() {
+        val room = FloatArray(SAMPLE_RATE) { 0.002f }
+        val softWord = sineWave(0.25f, amp = 0.025f)
+        val clip = room + softWord + room
+        val chunks = clip.toList().chunked(800).map { it.toFloatArray() }
+        assertTrue(AudioEncoder.hasSpeech(chunks))
+        assertTrue(AudioEncoder.trimAndNormalize(clip).samples.isNotEmpty())
+
+        // Short nonstop speech with zero leading/trailing silence.
+        val continuous = sineWave(0.5f, amp = 0.25f)
+        assertTrue(AudioEncoder.hasSpeech(listOf(continuous)))
+        assertTrue(AudioEncoder.trimAndNormalize(continuous).samples.isNotEmpty())
+    }
+
+    @Test
     fun wavHeaderAndPcmSamplesAreValid() {
         val samples = floatArrayOf(0f, 0.5f, -0.5f, 1.0f, -1.0f)
         val wav = AudioEncoder.encodeWav(samples, SAMPLE_RATE)

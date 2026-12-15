@@ -33,7 +33,11 @@ object AudioEncoder {
     private const val HEAD_PAD_MS = 200
     private const val TAIL_PAD_MS = 250
     private const val SPEECH_RMS_THRESHOLD = 0.0055f
-    private const val MIN_PEAK_RMS = 0.008f
+    private const val MIN_PEAK_RMS = 0.012f
+    private const val MIN_ACTIVE_FRAMES = 4
+    private const val MIN_CONTIGUOUS_FRAMES = 3
+    private const val NOISE_FLOOR_MULTIPLIER = 1.8f
+    private const val MAX_ADAPTIVE_THRESHOLD = 0.020f
     private const val M4A_THRESHOLD_SECONDS = 8
     private const val AAC_BITRATE = 48_000
 
@@ -41,6 +45,80 @@ object AudioEncoder {
         val samples: FloatArray,
         val peakRms: Float,
     )
+
+    private data class SpeechBounds(
+        val firstFrame: Int,
+        val lastFrame: Int,
+        val maxRms: Float,
+        val hasSpeech: Boolean,
+    )
+
+    private fun analyzeFrameRms(rmsValues: FloatArray): SpeechBounds {
+        if (rmsValues.isEmpty()) return SpeechBounds(-1, -1, 0f, false)
+        var maxRms = 0f
+        for (r in rmsValues) if (r > maxRms) maxRms = r
+        if (maxRms < MIN_PEAK_RMS) return SpeechBounds(-1, -1, maxRms, false)
+
+        val threshold = if (rmsValues.size >= 10) {
+            val sorted = rmsValues.copyOf().also { it.sort() }
+            val floor = sorted[(sorted.size * 20) / 100]
+            maxOf(SPEECH_RMS_THRESHOLD, minOf(floor * NOISE_FLOOR_MULTIPLIER, MAX_ADAPTIVE_THRESHOLD))
+        } else {
+            SPEECH_RMS_THRESHOLD
+        }
+
+        var firstSpeech = -1
+        var lastSpeech = -1
+        var activeFrames = 0
+        var run = 0
+        var maxRun = 0
+        for (f in rmsValues.indices) {
+            if (rmsValues[f] >= threshold) {
+                if (firstSpeech < 0) firstSpeech = f
+                lastSpeech = f
+                activeFrames++
+                run++
+                if (run > maxRun) maxRun = run
+            } else {
+                run = 0
+            }
+        }
+        val detected = firstSpeech >= 0 &&
+            activeFrames >= MIN_ACTIVE_FRAMES &&
+            maxRun >= MIN_CONTIGUOUS_FRAMES
+        return SpeechBounds(firstSpeech, lastSpeech, maxRms, detected)
+    }
+
+    /**
+     * Fast zero-copy speech presence check over recorded PCM blocks.
+     * Rejects pure silence, steady ambient hum, and brief hardware button clicks
+     * without allocating or normalizing the full recording.
+     */
+    fun hasSpeech(chunks: List<FloatArray>, sampleRate: Int = SAMPLE_RATE): Boolean {
+        val total = chunks.sumOf { it.size }
+        if (total == 0) return false
+        val frameSize = (sampleRate * FRAME_MS / 1000).coerceAtLeast(1)
+        val frameCount = (total + frameSize - 1) / frameSize
+        val rmsValues = FloatArray(frameCount)
+        var frameIdx = 0
+        var inFrame = 0
+        var sumSq = 0.0
+        for (chunk in chunks) {
+            for (s in chunk) {
+                sumSq += s * s
+                inFrame++
+                if (inFrame == frameSize) {
+                    rmsValues[frameIdx++] = sqrt(sumSq / frameSize).toFloat()
+                    inFrame = 0
+                    sumSq = 0.0
+                }
+            }
+        }
+        if (inFrame > 0 && frameIdx < frameCount) {
+            rmsValues[frameIdx] = sqrt(sumSq / inFrame).toFloat()
+        }
+        return analyzeFrameRms(rmsValues).hasSpeech
+    }
 
     /**
      * Removes leading/trailing silence and gently normalizes quiet speech.
@@ -50,10 +128,7 @@ object AudioEncoder {
         if (samples.isEmpty()) return PreparedAudio(FloatArray(0), 0f)
         val frameSize = (sampleRate * FRAME_MS / 1000).coerceAtLeast(1)
         val frameCount = (samples.size + frameSize - 1) / frameSize
-
-        var firstSpeech = -1
-        var lastSpeech = -1
-        var maxRms = 0f
+        val rmsValues = FloatArray(frameCount)
 
         for (f in 0 until frameCount) {
             val start = f * frameSize
@@ -63,22 +138,18 @@ object AudioEncoder {
                 val s = samples[i]
                 sumSq += s * s
             }
-            val rms = sqrt(sumSq / (end - start)).toFloat()
-            if (rms > maxRms) maxRms = rms
-            if (rms >= SPEECH_RMS_THRESHOLD) {
-                if (firstSpeech < 0) firstSpeech = f
-                lastSpeech = f
-            }
+            rmsValues[f] = sqrt(sumSq / (end - start)).toFloat()
         }
 
-        if (firstSpeech < 0 || maxRms < MIN_PEAK_RMS) {
-            return PreparedAudio(FloatArray(0), maxRms)
+        val bounds = analyzeFrameRms(rmsValues)
+        if (!bounds.hasSpeech) {
+            return PreparedAudio(FloatArray(0), bounds.maxRms)
         }
 
         val headPad = sampleRate * HEAD_PAD_MS / 1000
         val tailPad = sampleRate * TAIL_PAD_MS / 1000
-        val startSample = (firstSpeech * frameSize - headPad).coerceAtLeast(0)
-        val endSample = ((lastSpeech + 1) * frameSize + tailPad).coerceAtMost(samples.size)
+        val startSample = (bounds.firstFrame * frameSize - headPad).coerceAtLeast(0)
+        val endSample = ((bounds.lastFrame + 1) * frameSize + tailPad).coerceAtMost(samples.size)
         val slice = samples.copyOfRange(startSample, endSample)
 
         // Gently boost quiet/distant recordings without amplifying pure background hiss.
@@ -94,7 +165,7 @@ object AudioEncoder {
             }
         }
 
-        return PreparedAudio(slice, maxRms)
+        return PreparedAudio(slice, bounds.maxRms)
     }
 
     /** Encodes trimmed PCM into the fastest compact upload format (WAV for short, M4A for long). */

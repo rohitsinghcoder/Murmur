@@ -179,7 +179,10 @@ class SnapBridge : ContentProvider() {
                     if (keyOnly) return@runCatching
                     History.load(appCtx)
                     PersonalMemory.load(appCtx)
-                    if (Prefs.provider(appCtx).google) Gemini.warmUp()
+                    if (Prefs.provider(appCtx).google) {
+                        Gemini.warmUp()
+                        if (Prefs.useCloud(appCtx)) Gemini.warmUpNetwork()
+                    }
                 }
             }
         }

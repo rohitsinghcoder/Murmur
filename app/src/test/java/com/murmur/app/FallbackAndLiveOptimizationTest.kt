@@ -387,4 +387,36 @@ class FallbackAndLiveOptimizationTest {
             .getJSONArray("parts").getJSONObject(0).getJSONObject("inlineData")
         assertEquals("audio/mp4", inline.getString("mimeType"))
     }
+
+    @Test
+    fun geminiNetworkWarmupUsesUnauthenticatedHeadAndHonorsCooldown() {
+        Gemini.resetWarmupForTest()
+        val clock = AtomicLong(1_000_000_000L)
+        val calls = FakeCallFactory { req, _ ->
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(404)
+                .message("Not Found")
+                .body("".toResponseBody("text/plain".toMediaType()))
+                .build()
+        }
+
+        assertTrue(Gemini.warmUpNetwork(calls, "https://fake.local/", { clock.get() }, cooldownMs = 45_000L))
+        assertEquals(1, calls.requests.size)
+        val (req, body) = calls.requests[0]
+        assertEquals("HEAD", req.method)
+        assertEquals("", body)
+        assertNull(req.header("x-goog-api-key"))
+
+        // Second call inside 45 s cooldown is skipped with zero traffic.
+        clock.addAndGet(10_000_000_000L)
+        assertFalse(Gemini.warmUpNetwork(calls, "https://fake.local/", { clock.get() }, cooldownMs = 45_000L))
+        assertEquals(1, calls.requests.size)
+
+        // After 45 s cooldown elapses, it warms again.
+        clock.addAndGet(40_000_000_000L)
+        assertTrue(Gemini.warmUpNetwork(calls, "https://fake.local/", { clock.get() }, cooldownMs = 45_000L))
+        assertEquals(2, calls.requests.size)
+    }
 }

@@ -460,7 +460,10 @@ class DictationService : Service() {
             History.load(applicationContext)
             PersonalMemory.load(applicationContext)
             refreshPendingRetry(applicationContext)
-            if (Prefs.provider(applicationContext).google) Gemini.warmUp()
+            if (Prefs.provider(applicationContext).google) {
+                Gemini.warmUp()
+                if (Prefs.useCloud(applicationContext)) Gemini.warmUpNetwork()
+            }
         }
 
         val phase = Murmur.state.value.phase
@@ -485,7 +488,9 @@ class DictationService : Service() {
         val cloudReady = Prefs.useCloud(this)
         if (cloudReady) {
             if (Engine.isLoaded) worker.execute { Engine.unload() }
-            if (Prefs.provider(this) == Provider.Groq) netPool.execute { GroqClient.warmUp(Prefs.groqApiKey(this)) }
+            val active = Prefs.provider(this)
+            if (active == Provider.Groq) netPool.execute { GroqClient.warmUp(Prefs.groqApiKey(this)) }
+            else if (active.google) netPool.execute { Gemini.warmUpNetwork() }
             report { it.copy(backend = null) }
         } else if (!Engine.isLoaded && Engine.isModelInstalled(this)) {
             loadModel()

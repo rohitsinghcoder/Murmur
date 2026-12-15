@@ -196,6 +196,28 @@ object Engine {
         }
     }
 
+    internal fun npuVerificationKey(
+        npuDir: File,
+        osFingerprint: String = Build.FINGERPRINT.orEmpty(),
+        appVersionCode: Long = 0L,
+    ): String {
+        val soc = File(npuDir, "soc.txt").takeIf { it.isFile }?.readText()?.trim().orEmpty()
+        val files = listOf("encoder.bin", "decoder.bin", "joiner.bin", "tokens.txt")
+            .joinToString(",") { name ->
+                val f = File(npuDir, name)
+                "${f.length()}:${f.lastModified()}"
+            }
+        return "$soc|$appVersionCode|$osFingerprint|$files"
+    }
+
+    internal fun shouldRunNpuProbe(currentKey: String, verifiedKey: String?): Boolean =
+        currentKey.isBlank() || currentKey != verifiedKey
+
+    private fun appVersionCode(ctx: Context): Long = runCatching {
+        val info = ctx.packageManager.getPackageInfo(ctx.packageName, 0)
+        if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
+    }.getOrDefault(0L)
+
     private fun loadNpu(ctx: Context): OnlineRecognizer {
         // A broken NPU setup aborts the whole process inside native code rather than throwing,
         // so remember that a load is in progress: if it never finishes, the next start uses
@@ -220,17 +242,21 @@ object Engine {
             modelType = "nemo_transducer",
         )
         val rec = OnlineRecognizer(config = config(model))
-        // A broken setup can also abort on the first decode rather than at load, so run one
-        // before clearing the flag; otherwise every start would crash the app again.
-        try {
-            val probe = rec.createStream("")
-            probe.acceptWaveform(FloatArray(SAMPLE_RATE), SAMPLE_RATE)
-            probe.inputFinished()
-            while (rec.isReady(probe)) rec.decode(probe)
-            probe.release()
-        } catch (e: Throwable) {
-            rec.release()
-            throw e
+        val verifyKey = npuVerificationKey(dir, Build.FINGERPRINT.orEmpty(), appVersionCode(ctx))
+        // A broken setup can abort on the first decode rather than at load; run the 1-second
+        // safety probe once per model + OS + app build, then skip it on subsequent reloads.
+        if (shouldRunNpuProbe(verifyKey, Prefs.npuVerifiedKey(ctx))) {
+            try {
+                val probe = rec.createStream("")
+                probe.acceptWaveform(FloatArray(SAMPLE_RATE), SAMPLE_RATE)
+                probe.inputFinished()
+                while (rec.isReady(probe)) rec.decode(probe)
+                probe.release()
+                Prefs.setNpuVerifiedKey(ctx, verifyKey)
+            } catch (e: Throwable) {
+                rec.release()
+                throw e
+            }
         }
         Prefs.setNpuLoading(ctx, false)
         return rec

@@ -172,4 +172,23 @@ class EngineDecisionTest {
         }
         assertFalse(Engine.isCpuInstalled(cpuDirMasquerading))
     }
+
+    @Test
+    fun npuProbeSkipsOnlyWhenVerifiedFingerprintMatchesExactly() {
+        val npuDir = createNpuModel(File(tmp.root, "model-npu-verify"), soc = "SM8850")
+        val k1 = Engine.npuVerificationKey(npuDir, osFingerprint = "OnePlus/CPH2745:17", appVersionCode = 26L)
+        assertTrue(Engine.shouldRunNpuProbe(k1, verifiedKey = null))
+        assertFalse(Engine.shouldRunNpuProbe(k1, verifiedKey = k1))
+
+        // App update, OS update, or replaced model file invalidates the verified key.
+        val kNewApp = Engine.npuVerificationKey(npuDir, osFingerprint = "OnePlus/CPH2745:17", appVersionCode = 27L)
+        assertTrue(Engine.shouldRunNpuProbe(kNewApp, verifiedKey = k1))
+
+        val kNewOs = Engine.npuVerificationKey(npuDir, osFingerprint = "OnePlus/CPH2745:17.1", appVersionCode = 26L)
+        assertTrue(Engine.shouldRunNpuProbe(kNewOs, verifiedKey = k1))
+
+        File(npuDir, "encoder.bin").writeText("encoder-updated")
+        val kNewModel = Engine.npuVerificationKey(npuDir, osFingerprint = "OnePlus/CPH2745:17", appVersionCode = 26L)
+        assertTrue(Engine.shouldRunNpuProbe(kNewModel, verifiedKey = k1))
+    }
 }

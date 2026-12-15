@@ -24,10 +24,13 @@ internal object Gemini {
     private const val WRITE_TIMEOUT_MS = 10_000L
     private const val MAX_READ_TIMEOUT_MS = 25_000L
     private const val WS_PING_INTERVAL_SEC = 20L
+    private const val WARMUP_COOLDOWN_MS = 45_000L
+    private const val WARMUP_TIMEOUT_MS = 2_500L
     internal const val DEFAULT_SETUP_TIMEOUT_MS = 3_000L
     internal const val LIVE_CHUNK_SAMPLES = SAMPLE_RATE * 160 / 1000
     private const val MAX_FRAME_SAMPLES = SAMPLE_RATE
     private const val MAX_PENDING_SETUP_SAMPLES = SAMPLE_RATE * 4
+    @Volatile private var lastWarmupNs = 0L
 
     // Numeric-only failure codes for SnapTrace diagnostics (no PII or raw payloads).
     const val ERR_LIVE_NOT_READY = 10
@@ -65,6 +68,35 @@ internal object Gemini {
     /** Pre-initializes the local HTTP client off the UI thread without sending network traffic. */
     fun warmUp() {
         client
+    }
+
+    /**
+     * Best-effort DNS + TCP + TLS 1.3 pre-warm against the Gemini host with a 45 s cooldown.
+     * Sends an unauthenticated HEAD request (zero API key, audio, or user text) so the first
+     * dictation after idle can resume the cached TLS session immediately.
+     */
+    fun warmUpNetwork(
+        callFactory: Call.Factory = client,
+        url: String = "https://$HOST/",
+        nowNs: () -> Long = System::nanoTime,
+        cooldownMs: Long = WARMUP_COOLDOWN_MS,
+    ): Boolean {
+        val now = nowNs()
+        val prev = lastWarmupNs
+        if (prev != 0L && (now - prev) / 1_000_000L < cooldownMs) return false
+        lastWarmupNs = now
+        return runCatching {
+            val task = callFactory.newCall(Request.Builder().url(url).head().build())
+            if (task.timeout() !== okio.Timeout.NONE) {
+                task.timeout().timeout(WARMUP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            }
+            task.execute().use { /* Connection and TLS session are now warm. */ }
+            true
+        }.getOrDefault(false)
+    }
+
+    internal fun resetWarmupForTest() {
+        lastWarmupNs = 0L
     }
 
     class Failure(val status: Int) : IOException(when (status) {

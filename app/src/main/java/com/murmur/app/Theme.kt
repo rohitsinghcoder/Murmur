@@ -148,13 +148,25 @@ object Prefs {
         prefs(ctx).edit {
             putBoolean("use_npu", on)
             putBoolean("npu_failed", false)
+            remove("npu_verified_key")
         }
 
     /** The NPU couldn't load on this phone; the CPU model is used instead. */
     fun npuFailed(ctx: Context) = prefs(ctx).getBoolean("npu_failed", false)
 
     fun setNpuFailed(ctx: Context, failed: Boolean) =
-        prefs(ctx).edit(commit = true) { putBoolean("npu_failed", failed) }
+        prefs(ctx).edit(commit = true) {
+            putBoolean("npu_failed", failed)
+            if (failed) remove("npu_verified_key")
+        }
+
+    fun npuVerifiedKey(ctx: Context): String? = prefs(ctx).getString("npu_verified_key", null)
+
+    fun setNpuVerifiedKey(ctx: Context, key: String?) =
+        prefs(ctx).edit {
+            if (key.isNullOrBlank()) remove("npu_verified_key")
+            else putString("npu_verified_key", key)
+        }
 
     fun npuLoading(ctx: Context) = prefs(ctx).getBoolean("npu_loading", false)
 

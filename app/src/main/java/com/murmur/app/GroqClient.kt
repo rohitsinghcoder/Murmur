@@ -625,7 +625,7 @@ object GroqClient {
             JSONObject(body).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
-    private class HttpException(
+    internal class HttpException(
         val code: Int,
         message: String,
         val retryAfterSec: Long? = null,

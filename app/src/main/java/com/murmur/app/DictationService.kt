@@ -38,6 +38,116 @@ import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.sqrt
 
+internal enum class CascadeTier {
+    Live,
+    GeminiBatch,
+    Groq,
+    Offline,
+}
+
+internal data class CascadeOutcome(
+    val tier: CascadeTier? = null,
+    val raw: String = "",
+    val finalText: String = "",
+    val source: String = "",
+    val primaryFailure: Throwable? = null,
+    val cancelled: Boolean = false,
+)
+
+internal fun classifyGeminiError(error: Throwable?): Int = when (error) {
+    null -> Gemini.ERR_BATCH_EMPTY
+    is Gemini.Failure -> error.status
+    is IllegalStateException -> Gemini.ERR_BATCH_INCOMPLETE
+    else -> Gemini.ERR_BATCH_IO
+}
+
+internal fun classifyGroqError(error: Throwable?): Int = when (error) {
+    null -> Gemini.ERR_BATCH_EMPTY
+    is GroqClient.HttpException -> error.code
+    else -> Gemini.ERR_BATCH_IO
+}
+
+/**
+ * Enforces the deterministic cloud-first fallback order:
+ * Gemini Live -> Gemini normal -> Groq -> Local offline (last resort, unloaded in finally).
+ */
+internal object TranscriptionCascade {
+    fun run(
+        hasLive: Boolean,
+        hasGroq: Boolean,
+        canOffline: Boolean,
+        isCancelled: () -> Boolean,
+        tryLive: () -> Pair<String, String>,
+        tryGeminiBatch: () -> Pair<String, String>,
+        tryGroq: () -> Triple<String, String, String>,
+        tryOffline: () -> Pair<String, String>,
+        onLiveDone: (ok: Boolean) -> Unit = {},
+        onBatchFailure: (Throwable?) -> Unit = {},
+        onGroqFailure: (Throwable?) -> Unit = {},
+        onOfflineFinally: () -> Unit = {},
+    ): CascadeOutcome {
+        if (hasLive) {
+            if (isCancelled()) return CascadeOutcome(cancelled = true)
+            val (liveRaw, liveFinal) = tryLive()
+            if (isCancelled()) return CascadeOutcome(cancelled = true)
+            if (liveFinal.isNotBlank()) {
+                onLiveDone(true)
+                return CascadeOutcome(CascadeTier.Live, liveRaw, liveFinal, "Gemini Live")
+            }
+            onLiveDone(false)
+        }
+
+        if (isCancelled()) return CascadeOutcome(cancelled = true)
+        var batchFailure: Throwable? = null
+        try {
+            val (raw, cleaned) = tryGeminiBatch()
+            if (isCancelled()) return CascadeOutcome(cancelled = true)
+            if (cleaned.isNotBlank()) {
+                return CascadeOutcome(CascadeTier.GeminiBatch, raw, cleaned, "Gemini")
+            }
+            onBatchFailure(null)
+        } catch (e: Throwable) {
+            if (isCancelled()) return CascadeOutcome(cancelled = true)
+            batchFailure = e
+            onBatchFailure(e)
+        }
+
+        if (hasGroq) {
+            if (isCancelled()) return CascadeOutcome(cancelled = true)
+            try {
+                val (raw, cleaned, src) = tryGroq()
+                if (isCancelled()) return CascadeOutcome(cancelled = true)
+                if (cleaned.isNotBlank()) {
+                    return CascadeOutcome(CascadeTier.Groq, raw, cleaned, src)
+                }
+                onGroqFailure(null)
+            } catch (_: GroqClient.CancelledException) {
+                return CascadeOutcome(cancelled = true)
+            } catch (e: Throwable) {
+                if (isCancelled()) return CascadeOutcome(cancelled = true)
+                onGroqFailure(e)
+            }
+        }
+
+        if (canOffline) {
+            if (isCancelled()) return CascadeOutcome(cancelled = true)
+            try {
+                val (raw, cleaned) = tryOffline()
+                if (isCancelled()) return CascadeOutcome(cancelled = true)
+                if (cleaned.isNotBlank()) {
+                    return CascadeOutcome(CascadeTier.Offline, raw, cleaned, "Offline")
+                }
+            } catch (_: Throwable) {
+                // Surface the primary cloud error below.
+            } finally {
+                onOfflineFinally()
+            }
+        }
+
+        return CascadeOutcome(primaryFailure = batchFailure)
+    }
+}
+
 internal enum class SessionRoute {
     Gemini,
     Groq,
@@ -189,48 +299,61 @@ class DictationService : Service() {
                     var finalText = ""
                     var source = "Cloud"
 
+                    val groqKey = Prefs.groqApiKey(appCtx)
+                    val unloadOffline = Prefs.useCloud(appCtx)
+                    var lastErr: Throwable? = null
+
                     if (provider.google && key.isNotBlank()) {
-                        val options = Gemini.options(language, style != CleanupStyle.Exact,
-                            PersonalMemory.snapshot.value.vocab.map { it.word })
-                        val raw = Gemini.Session(key, options).transcribe(wavBytes)
-                        finalText = PersonalMemory.applyDeterministic(appCtx, raw)
-                        source = "Gemini"
-                    } else if (provider == Provider.Groq && key.isNotBlank()) {
-                        val audio = EncodedAudio(
-                            bytes = wavBytes,
-                            fileName = "retry.wav",
-                            mimeType = "audio/wav",
-                            durationMs = audioMs,
-                            peakRms = 0.2f,
-                        )
-                        val stt = GroqClient.transcribeAudio(
-                            audio = audio,
-                            apiKey = key,
-                            language = language,
-                            prompt = PersonalMemory.whisperPrompt(appCtx),
-                            preferFast = Prefs.cloudModel(appCtx) == CloudModel.Fast,
-                        )
-                        val raw = stt.text.trim()
-                        if (raw.isNotBlank()) {
-                            finalText = if (style != CleanupStyle.Exact) {
-                                runCatching {
-                                    GroqClient.cleanTranscript(
-                                        raw = raw,
-                                        apiKey = key,
-                                        style = style,
-                                        language = language,
-                                        appName = History.resolveAppLabel(appCtx, appPkg),
-                                        beforeCursor = null,
-                                        memoryContext = PersonalMemory.llmContext(appCtx),
-                                        autoAdaptTone = Prefs.autoAdaptTone(appCtx),
-                                    ).text
-                                }.getOrElse { Cleanup.tidy(raw, english = language != Language.Hindi) }
-                            } else {
-                                Cleanup.tidy(raw, english = language != Language.Hindi)
+                        runCatching {
+                            val options = Gemini.options(language, style != CleanupStyle.Exact,
+                                PersonalMemory.snapshot.value.vocab.map { it.word })
+                            val raw = Gemini.Session(key, options).transcribe(wavBytes, "audio/wav", audioMs)
+                            if (raw.isNotBlank()) {
+                                finalText = PersonalMemory.applyDeterministic(appCtx, raw)
+                                source = "Gemini"
                             }
-                            finalText = PersonalMemory.applyDeterministic(appCtx, finalText)
-                        }
-                    } else if (Engine.isModelInstalled(appCtx)) {
+                        }.onFailure { lastErr = it }
+                    }
+                    if (finalText.isBlank() && groqKey.isNotBlank() && (provider == Provider.Groq || provider.google)) {
+                        runCatching {
+                            val audio = EncodedAudio(
+                                bytes = wavBytes,
+                                fileName = "retry.wav",
+                                mimeType = "audio/wav",
+                                durationMs = audioMs,
+                                peakRms = 0.2f,
+                            )
+                            val stt = GroqClient.transcribeAudio(
+                                audio = audio,
+                                apiKey = groqKey,
+                                language = language,
+                                prompt = PersonalMemory.whisperPrompt(appCtx),
+                                preferFast = Prefs.cloudModel(appCtx) == CloudModel.Fast,
+                            )
+                            val raw = stt.text.trim()
+                            if (raw.isNotBlank()) {
+                                finalText = if (style != CleanupStyle.Exact) {
+                                    runCatching {
+                                        GroqClient.cleanTranscript(
+                                            raw = raw,
+                                            apiKey = groqKey,
+                                            style = style,
+                                            language = language,
+                                            appName = History.resolveAppLabel(appCtx, appPkg),
+                                            beforeCursor = null,
+                                            memoryContext = PersonalMemory.llmContext(appCtx),
+                                            autoAdaptTone = Prefs.autoAdaptTone(appCtx),
+                                        ).text
+                                    }.getOrElse { Cleanup.tidy(raw, english = language != Language.Hindi) }
+                                } else {
+                                    Cleanup.tidy(raw, english = language != Language.Hindi)
+                                }
+                                finalText = PersonalMemory.applyDeterministic(appCtx, finalText)
+                                source = if (provider.google) "Groq" else "Cloud"
+                            }
+                        }.onFailure { if (lastErr == null) lastErr = it }
+                    }
+                    if (finalText.isBlank() && Engine.isModelInstalled(appCtx)) {
                         val samples = wavBytesToFloats(wavBytes)
                         val t = Engine.transcriber(appCtx)
                         val english = Engine.backend != Backend.Npu || language == Language.English
@@ -244,10 +367,13 @@ class DictationService : Service() {
                             t.finish()
                         } finally {
                             t.release()
+                            if (unloadOffline) Engine.unload()
                         }
                         finalText = PersonalMemory.applyDeterministic(appCtx, Cleanup.tidy(raw, english))
                         source = "Offline"
-                    } else {
+                    } else if (finalText.isBlank() && lastErr != null) {
+                        throw lastErr!!
+                    } else if (finalText.isBlank() && !provider.google && provider != Provider.Groq) {
                         error("Connect to the internet or install an offline model first")
                     }
 
@@ -353,7 +479,9 @@ class DictationService : Service() {
         if (destroyed || Murmur.state.value.phase != Phase.Ready) return
         val cloudReady = Prefs.useCloud(this)
         if (cloudReady) {
+            if (Engine.isLoaded) worker.execute { Engine.unload() }
             if (Prefs.provider(this) == Provider.Groq) netPool.execute { GroqClient.warmUp(Prefs.groqApiKey(this)) }
+            report { it.copy(backend = null) }
         } else if (!Engine.isLoaded && Engine.isModelInstalled(this)) {
             loadModel()
         }
@@ -586,7 +714,7 @@ class DictationService : Service() {
                     reader.join(500)
                     fail("Voice editing needs a connection. Selection unchanged.")
                 }
-                SessionRoute.Gemini -> runGemini(s, queue, appPackage, selectedText, onText)
+                SessionRoute.Gemini -> runGemini(s, queue, appPackage, beforeCursor, selectedText, onText)
                 SessionRoute.Groq -> {
                     s.trace?.provider = SnapTrace.GROQ
                     runCloudSession(s, queue, reader, appPackage, beforeCursor, selectedText, onText)
@@ -611,13 +739,15 @@ class DictationService : Service() {
         s: Session,
         queue: LinkedBlockingQueue<FloatArray>,
         appPackage: String?,
+        beforeCursor: String?,
         selection: String?,
         onText: (String) -> Unit,
     ) {
         PersonalMemory.load(this)
         val provider = Prefs.provider(this)
         val language = Prefs.language(this)
-        val options = Gemini.options(language, selection != null || Prefs.cleanupStyle(this) != CleanupStyle.Exact,
+        val style = Prefs.cleanupStyle(this)
+        val options = Gemini.options(language, selection != null || style != CleanupStyle.Exact,
             PersonalMemory.snapshot.value.vocab.map { it.word }, selection)
         val google = Gemini.Session(Prefs.apiKey(this, provider), options)
         s.google = google
@@ -641,8 +771,8 @@ class DictationService : Service() {
                 if (s.cancelled) continue
                 if (block === LIVE_INPUT_ENDED) {
                     if (stream != null && count > 0) {
-                        stream.endInput()
-                        s.trace?.let { it.liveEnd = it.sinceStop() }
+                        if (stream.endInput()) s.trace?.let { it.liveEnd = it.sinceStop() }
+                        else s.trace?.liveErr = stream.failCode
                     }
                     continue
                 }
@@ -651,6 +781,7 @@ class DictationService : Service() {
                 if (rms(block) >= SILENCE_RMS) lastSpeech = SystemClock.elapsedRealtime()
                 if (SystemClock.elapsedRealtime() - lastSpeech >= AUTO_STOP_MS) s.recording = false
                 if (stream?.send(block) == false) {
+                    s.trace?.liveErr = stream.failCode
                     stream.close()
                     stream = null
                     report { it.copy(partial = "", statusHint = "Live unavailable · using Gemini") }
@@ -658,37 +789,100 @@ class DictationService : Service() {
             }
             if (s.cancelled) return resetToIdle()
             stopped = SystemClock.elapsedRealtime()
+            val duration = count * 1000 / SAMPLE_RATE
+            s.trace?.audioMs = duration
             report { it.copy(phase = Phase.Finishing, statusHint = "Transcribing…") }
             val prepared = AudioEncoder.trimAndNormalize(concat(blocks))
             if (s.micError != null || prepared.samples.isEmpty() || prepared.peakRms < 0.005f) {
                 error = s.micError ?: "Didn't catch any words"
             } else {
                 s.trace?.let { it.prepared = it.sinceStop() }
-                raw = stream?.finish().orEmpty()
-                if (s.cancelled) return resetToIdle()
-                if (raw.isBlank()) {
-                    if (provider == Provider.Live && selection == null) s.trace?.batchRetry = true
-                    raw = google.transcribe(AudioEncoder.encodeWav(prepared.samples))
-                } else source = "Gemini Live"
-                s.trace?.let { it.recognized = it.sinceStop() }
-                if (selection != null) source = "Gemini Edit"
-                finalText = PersonalMemory.applyDeterministic(this, raw)
-            }
-        } catch (e: Exception) {
-            if (s.cancelled) return resetToIdle()
-            if (selection == null && Engine.isModelInstalled(this)) {
-                report { it.copy(statusHint = "Trying offline…") }
-                s.trace?.let { it.fallback = it.sinceStop() }
-                runCatching { transcribeLocally(concat(blocks), language) }.onSuccess {
-                    s.trace?.let { it.recognized = it.sinceStop() }
-                    raw = it.first
-                    finalText = it.second
-                    source = "Offline"
+                val activeStream = stream
+                val groqKey = Prefs.groqApiKey(this)
+                var encodedAudio: EncodedAudio? = null
+                fun getEncoded(): EncodedAudio =
+                    encodedAudio ?: AudioEncoder.encodeForUpload(this, prepared).also { encodedAudio = it }
+
+                val outcome = TranscriptionCascade.run(
+                    hasLive = activeStream != null,
+                    hasGroq = groqKey.isNotBlank(),
+                    canOffline = selection == null && Engine.isModelInstalled(this),
+                    isCancelled = { s.cancelled },
+                    tryLive = {
+                        val liveRaw = activeStream!!.finish(duration)
+                        s.trace?.let { it.liveDone = it.sinceStop() }
+                        if (liveRaw.isBlank()) "" to ""
+                        else liveRaw to PersonalMemory.applyDeterministic(this, liveRaw)
+                    },
+                    onLiveDone = { ok ->
+                        if (ok) {
+                            s.trace?.let { it.recognized = it.sinceStop() }
+                        } else {
+                            s.trace?.liveErr = activeStream?.failCode?.takeIf { it != 0 }
+                                ?: Gemini.ERR_LIVE_EMPTY_RESULT
+                        }
+                    },
+                    tryGeminiBatch = {
+                        if (provider == Provider.Live && selection == null) {
+                            s.trace?.batchRetry = true
+                            report { it.copy(statusHint = "Retrying with Gemini…") }
+                        }
+                        val upload = getEncoded()
+                        val batchRaw = google.transcribe(upload.bytes, upload.mimeType, upload.durationMs)
+                        if (batchRaw.isBlank()) "" to ""
+                        else {
+                            s.trace?.let { it.recognized = it.sinceStop() }
+                            batchRaw to PersonalMemory.applyDeterministic(this, batchRaw)
+                        }
+                    },
+                    onBatchFailure = { e -> s.trace?.batchErr = classifyGeminiError(e) },
+                    tryGroq = {
+                        report { it.copy(statusHint = "Trying Groq…") }
+                        s.trace?.groqRetry = true
+                        s.trace?.let { it.groqStart = it.sinceStop() }
+                        val groqOut = transcribeWithGroqFallback(
+                            audio = getEncoded(),
+                            apiKey = groqKey,
+                            language = language,
+                            style = style,
+                            appPackage = appPackage,
+                            beforeCursor = beforeCursor,
+                            selectedText = selection,
+                            cancel = s.cancelHandle,
+                        )
+                        if (groqOut.second.isNotBlank()) s.trace?.let { it.recognized = it.sinceStop() }
+                        groqOut
+                    },
+                    onGroqFailure = { e -> s.trace?.groqErr = classifyGroqError(e) },
+                    tryOffline = {
+                        report { it.copy(statusHint = "Trying offline…") }
+                        s.trace?.let { it.fallback = it.sinceStop() }
+                        val local = transcribeLocally(prepared.samples, language, unloadAfter = false)
+                        s.trace?.offlineMode = when (local.backend) {
+                            Backend.Npu -> SnapTrace.OFFLINE_NPU
+                            Backend.Cpu -> SnapTrace.OFFLINE_CPU
+                            null -> 0
+                        }
+                        if (local.cleaned.isNotBlank()) s.trace?.let { it.recognized = it.sinceStop() }
+                        local.raw to local.cleaned
+                    },
+                    onOfflineFinally = { Engine.unload() },
+                )
+
+                if (outcome.cancelled || s.cancelled) return resetToIdle()
+                if (outcome.finalText.isNotBlank()) {
+                    raw = outcome.raw
+                    finalText = outcome.finalText
+                    source = if (selection != null && outcome.tier == CascadeTier.GeminiBatch) {
+                        "Gemini Edit"
+                    } else {
+                        outcome.source
+                    }
+                } else if (outcome.primaryFailure != null) {
+                    error = (outcome.primaryFailure as? Gemini.Failure)?.message
+                        ?: "Gemini couldn't transcribe. Check your connection."
+                    if (selection == null && !s.cancelled) saveFailedRecording(blocks, duration, appPackage)
                 }
-            }
-            if (finalText.isBlank()) {
-                error = (e as? Gemini.Failure)?.message ?: "Gemini couldn't transcribe. Check your connection."
-                if (selection == null && !s.cancelled) saveFailedRecording(blocks, count * 1000 / SAMPLE_RATE, appPackage)
             }
         } finally {
             stream?.close()
@@ -705,10 +899,71 @@ class DictationService : Service() {
             report {
                 it.copy(phase = idle, partial = "", statusHint = "", levels = emptyList(),
                     recordingStartedAt = null, isVoiceEdit = false, error = error,
+                    backend = Engine.backend,
                     lastSource = if (finalText.isBlank()) it.lastSource else source,
                     lastRawText = raw, lastLatencyMs = latency, lastAudioMs = duration)
             }
         }
+    }
+
+    private fun transcribeWithGroqFallback(
+        audio: EncodedAudio,
+        apiKey: String,
+        language: Language,
+        style: CleanupStyle,
+        appPackage: String?,
+        beforeCursor: String?,
+        selectedText: String?,
+        cancel: GroqClient.CancelHandle,
+    ): Triple<String, String, String> {
+        val preferFast = Prefs.cloudModel(this) == CloudModel.Fast
+        val autoTone = Prefs.autoAdaptTone(this)
+        val appLabel = History.resolveAppLabel(this, appPackage)
+        val stt = GroqClient.transcribeAudio(
+            audio = audio,
+            apiKey = apiKey,
+            language = language,
+            prompt = PersonalMemory.whisperPrompt(this),
+            preferFast = preferFast,
+            cancel = cancel,
+        )
+        val rawText = stt.text.trim()
+        if (rawText.isBlank()) return Triple("", "", "Groq")
+        val memoryCtx = PersonalMemory.llmContext(this)
+        val cleaned = when {
+            selectedText != null -> {
+                report { it.copy(statusHint = "Editing selection…") }
+                GroqClient.applyVoiceEdit(
+                    selectedText = selectedText,
+                    instruction = rawText,
+                    apiKey = apiKey,
+                    language = language,
+                    appName = appLabel.takeIf { autoTone },
+                    memoryContext = memoryCtx,
+                    cancel = cancel,
+                ).text
+            }
+            style != CleanupStyle.Exact -> {
+                report { it.copy(statusHint = "Polishing…") }
+                runCatching {
+                    GroqClient.cleanTranscript(
+                        raw = rawText,
+                        apiKey = apiKey,
+                        style = style,
+                        language = language,
+                        appName = appLabel,
+                        beforeCursor = beforeCursor,
+                        memoryContext = memoryCtx,
+                        autoAdaptTone = autoTone,
+                        cancel = cancel,
+                    ).text
+                }.getOrElse { Cleanup.tidy(rawText, english = language != Language.Hindi) }
+            }
+            else -> Cleanup.tidy(rawText, english = language != Language.Hindi)
+        }
+        val finalText = PersonalMemory.applyDeterministic(this, cleaned)
+        val src = if (selectedText != null) "Groq Edit" else "Groq"
+        return Triple(rawText, finalText, src)
     }
 
     private fun runCloudSession(
@@ -824,6 +1079,7 @@ class DictationService : Service() {
         }
 
         val audioMs = totalSamples * 1000L / SAMPLE_RATE
+        s.trace?.audioMs = audioMs
         report { it.copy(phase = Phase.Finishing, statusHint = if (isVoiceEdit) "Editing…" else "Transcribing…") }
         val t0 = SystemClock.elapsedRealtime()
 
@@ -921,15 +1177,23 @@ class DictationService : Service() {
                 resetToIdle()
                 return
             }
+            s.trace?.groqErr = classifyGroqError(e)
             if (!isVoiceEdit && Engine.isModelInstalled(this) && allChunks.isNotEmpty()) {
                 report { it.copy(statusHint = "Offline fallback…") }
                 s.trace?.let { it.fallback = it.sinceStop() }
-                val fallback = runCatching { transcribeLocally(concat(allChunks), language) }.getOrNull()
+                val fallback = runCatching {
+                    transcribeLocally(concat(allChunks), language, unloadAfter = Prefs.useCloud(this))
+                }.getOrNull()
                 if (fallback != null) {
+                    s.trace?.offlineMode = when (fallback.backend) {
+                        Backend.Npu -> SnapTrace.OFFLINE_NPU
+                        Backend.Cpu -> SnapTrace.OFFLINE_CPU
+                        null -> 0
+                    }
                     s.trace?.let { it.recognized = it.sinceStop() }
-                    rawTranscript = fallback.first
-                    finalText = fallback.second
-                    sourceLabel = "Offline fallback · ${Engine.backend?.label ?: "Local"}"
+                    rawTranscript = fallback.raw
+                    finalText = fallback.cleaned
+                    sourceLabel = "Offline fallback · ${fallback.backend?.label ?: "Local"}"
                     shortSource = "Offline"
                 } else {
                     cloudFailure = friendlyCloudError(e)
@@ -963,6 +1227,7 @@ class DictationService : Service() {
                     recordingStartedAt = null,
                     levels = emptyList(),
                     isVoiceEdit = false,
+                    backend = Engine.backend,
                     error = if (s.cancelled) null else problem,
                     lastSource = if (finalText.isNotBlank()) sourceLabel else it.lastSource,
                     lastRawText = if (finalText.isNotBlank()) rawTranscript else it.lastRawText,
@@ -984,9 +1249,16 @@ class DictationService : Service() {
         }
     }
 
-    private fun transcribeLocally(samples: FloatArray, language: Language): Pair<String, String> {
+    private data class LocalResult(val raw: String, val cleaned: String, val backend: Backend?)
+
+    private fun transcribeLocally(
+        samples: FloatArray,
+        language: Language,
+        unloadAfter: Boolean = false,
+    ): LocalResult {
         val t = Engine.transcriber(this)
-        val english = Engine.backend != Backend.Npu || language == Language.English
+        val backend = Engine.backend
+        val english = backend != Backend.Npu || language == Language.English
         val step = SAMPLE_RATE / 20
         val raw = try {
             var pos = 0
@@ -998,9 +1270,10 @@ class DictationService : Service() {
             t.finish()
         } finally {
             t.release()
+            if (unloadAfter) Engine.unload()
         }
         val cleaned = PersonalMemory.applyDeterministic(this, Cleanup.tidy(raw, english))
-        return raw to cleaned
+        return LocalResult(raw, cleaned, backend)
     }
 
     private fun runOfflineSession(
@@ -1037,10 +1310,12 @@ class DictationService : Service() {
             return
         }
         PersonalMemory.load(this)
+        val unloadAfter = Prefs.useCloud(this)
         var transcriber: Transcriber? = null
         try {
             val t = Engine.transcriber(this).also { transcriber = it }
-            val english = Engine.backend != Backend.Npu || Prefs.language(this) == Language.English
+            val loadedBackend = Engine.backend
+            val english = loadedBackend != Backend.Npu || Prefs.language(this) == Language.English
             var samples = 0L
             var lastText = ""
             var lastChange = SystemClock.elapsedRealtime()
@@ -1079,14 +1354,20 @@ class DictationService : Service() {
             }
             report { it.copy(phase = Phase.Finishing, statusHint = "Finishing…") }
             val t0 = SystemClock.elapsedRealtime()
+            val audioMs = samples * 1000 / SAMPLE_RATE
+            s.trace?.audioMs = audioMs
+            s.trace?.offlineMode = when (loadedBackend) {
+                Backend.Npu -> SnapTrace.OFFLINE_NPU
+                Backend.Cpu -> SnapTrace.OFFLINE_CPU
+                null -> 0
+            }
             s.trace?.let { it.prepared = it.sinceStop() }
             val raw = t.finish()
             s.trace?.let { it.recognized = it.sinceStop() }
             val text = PersonalMemory.applyDeterministic(this, Cleanup.tidy(raw, english))
             val latency = SystemClock.elapsedRealtime() - t0
             val problem = if (text.isBlank()) s.micError ?: "Didn't catch any words" else null
-            val audioMs = samples * 1000 / SAMPLE_RATE
-            val srcLabel = "Offline · ${Engine.backend?.label ?: "Local"}"
+            val srcLabel = "Offline · ${loadedBackend?.label ?: "Local"}"
 
             main.post {
                 if (text.isNotBlank() && !s.cancelled) {
@@ -1102,6 +1383,7 @@ class DictationService : Service() {
                         recordingStartedAt = null,
                         levels = emptyList(),
                         isVoiceEdit = false,
+                        backend = if (unloadAfter) null else Engine.backend,
                         error = if (s.cancelled) null else problem,
                         lastSource = if (text.isNotBlank()) srcLabel else it.lastSource,
                         lastRawText = if (text.isNotBlank()) raw else it.lastRawText,
@@ -1112,6 +1394,7 @@ class DictationService : Service() {
             }
         } finally {
             transcriber?.release()
+            if (unloadAfter) Engine.unload()
         }
     }
 

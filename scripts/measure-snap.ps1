@@ -1,5 +1,5 @@
 # Read-only. Works over USB or wireless ADB. Only numeric Murmur diagnostics leave the phone.
-param([string]$Serial, [switch]$SelfTest, [ValidateRange(1,24)][int]$Last = 24)
+param([string]$Serial, [switch]$SelfTest, [ValidateRange(1,48)][int]$Last = 48)
 $ErrorActionPreference = 'Stop'
 
 function Get-StageDuration([long]$EndMs, [long]$StartMs) {
@@ -22,7 +22,17 @@ function Convert-SnapSample([string]$Line) {
         default {'Unknown'}
     }
     if ($v.batchRetry -eq 1) { $provider += '>Gemini' }
+    if ($v.ContainsKey('groqRetry') -and $v.groqRetry -eq 1) { $provider += '>Groq' }
     if ($v.ContainsKey('fallback') -and $v.fallback -ge 0) { $provider += '>Offline' }
+    $hasLiveDone = $v.ContainsKey('liveDone') -and $v.liveDone -ge 0
+    $hasGroq = $v.ContainsKey('groqStart') -and $v.groqStart -ge 0
+    $hasFallback = $v.ContainsKey('fallback') -and $v.fallback -ge 0
+    $batchOrigin = if ($hasLiveDone -and $v.batchRetry -eq 1) { $v.liveDone } elseif ($v.ContainsKey('prepared')) { $v.prepared } else { -1 }
+    $cloudEnd = if ($hasGroq) { $v.groqStart } elseif ($hasFallback) { $v.fallback } elseif ($v.ContainsKey('recognized')) { $v.recognized } else { -1 }
+    $groqEnd = if ($hasFallback) { $v.fallback } elseif ($v.ContainsKey('recognized')) { $v.recognized } else { -1 }
+    $offMode = if ($v.ContainsKey('offlineMode')) {
+        switch ($v.offlineMode) { 1 {'NPU'} 2 {'CPU'} default {$null} }
+    }
     [pscustomobject]@{
         Provider=$provider
         Build=if ($v.ContainsKey('build')) {$v.build} else {18}
@@ -39,14 +49,20 @@ function Convert-SnapSample([string]$Line) {
         FirstAudio=Get-StageDuration $v.firstAudio 0
         Posted=Get-StageDuration $v.posted 0
         Handoff=Get-StageDuration $v.handoff 0
+        AudioMs=if ($v.ContainsKey('audioMs')) {Get-StageDuration $v.audioMs 0}
         StopKey=Get-StageDuration $v.stopDispatch 0
         LiveEnd=if ($v.ContainsKey('liveEnd')) {Get-StageDuration $v.liveEnd 0}
         LastRead=Get-StageDuration $v.lastBuffer 0
         Release=Get-StageDuration $v.released $v.lastBuffer
         Prep=if ($v.ContainsKey('prepared')) {Get-StageDuration $v.prepared $v.released}
-        Recognize=if ($v.fallback -ge 0 -and $v.ContainsKey('fallback')) {Get-StageDuration $v.fallback $v.prepared}
-            elseif ($v.ContainsKey('recognized')) {Get-StageDuration $v.recognized $v.prepared}
-        OfflineRetry=if ($v.ContainsKey('fallback')) {Get-StageDuration $v.recognized $v.fallback}
+        LiveWait=if ($hasLiveDone -and $v.ContainsKey('prepared')) {Get-StageDuration $v.liveDone $v.prepared}
+        Recognize=if ($batchOrigin -ge 0 -and $cloudEnd -ge 0) {Get-StageDuration $cloudEnd $batchOrigin}
+        GroqRetry=if ($hasGroq -and $groqEnd -ge 0) {Get-StageDuration $groqEnd $v.groqStart}
+        OfflineRetry=if ($hasFallback -and $v.ContainsKey('recognized')) {Get-StageDuration $v.recognized $v.fallback}
+        OffMode=$offMode
+        LiveErr=if ($v.ContainsKey('liveErr') -and $v.liveErr -ne 0) {$v.liveErr}
+        BatchErr=if ($v.ContainsKey('batchErr') -and $v.batchErr -ne 0) {$v.batchErr}
+        GroqErr=if ($v.ContainsKey('groqErr') -and $v.groqErr -ne 0) {$v.groqErr}
         Finalize=if ($v.ContainsKey('delivering')) {Get-StageDuration $v.delivering $v.recognized}
         Write=if ($v.ContainsKey('delivering')) {Get-StageDuration $v.copied $v.delivering}
         AfterRelease=Get-StageDuration $v.copied $v.released
@@ -64,6 +80,8 @@ if ($SelfTest) {
     if ($next.Prep -ne 11 -or $next.Recognize -ne 205 -or $next.Finalize -ne 7 -or $next.Write -ne 3) {throw 'Bad stop breakdown'}
     $retry = Convert-SnapSample ($sample + ' build=20 provider=2 liveEnd=80 batchRetry=1 prepared=95 fallback=120 recognized=300 delivering=307')
     if ($retry.LiveEnd -ne 80 -or $retry.Provider -ne 'Live>Gemini>Offline' -or $retry.Recognize -ne 25 -or $retry.OfflineRetry -ne 180) {throw 'Bad retry breakdown'}
+    $cascade = Convert-SnapSample ($sample + ' build=22 provider=2 liveEnd=80 liveDone=140 liveErr=12 batchRetry=1 batchErr=503 groqRetry=1 groqStart=190 groqErr=429 fallback=240 offlineMode=1 audioMs=4200 prepared=95 recognized=300 delivering=307')
+    if ($cascade.Provider -ne 'Live>Gemini>Groq>Offline' -or $cascade.LiveWait -ne 45 -or $cascade.Recognize -ne 50 -or $cascade.GroqRetry -ne 50 -or $cascade.OfflineRetry -ne 60 -or $cascade.OffMode -ne 'NPU' -or $cascade.LiveErr -ne 12 -or $cascade.BatchErr -ne 503 -or $cascade.GroqErr -ne 429 -or $cascade.AudioMs -ne 4200) {throw 'Bad cascade breakdown'}
     'Snap timing self-test passed'
     return
 }
@@ -76,8 +94,8 @@ $lines | Where-Object { $_.Trim() -match '^Key(Launch|Finish) (?:[a-zA-Z]+=-?\d+
 $rows = @($lines | ForEach-Object { Convert-SnapSample $_ } | Select-Object -Last $Last)
 if (!$rows.Count) { 'No completed system Live Alert samples available. Start and finish a real Snap Key session, then rerun.'; return }
 'Milliseconds, oldest to newest. Blanks indicate unavailable timings.'
-$rows | Format-Table Build,Provider,Kind,Idle,Detect,Checks,Bridge,Activity,Setup,Queue,Allocate,Thread,StartCall,Mic,FirstAudio,Posted,Handoff -AutoSize | Out-String -Width 220
-$rows | Format-Table Build,Provider,Kind,StopKey,LiveEnd,LastRead,Release,Prep,Recognize,OfflineRetry,Finalize,Write,AfterRelease,Clipboard -AutoSize | Out-String -Width 220
+$rows | Format-Table Build,Provider,Kind,AudioMs,Detect,Checks,Bridge,Activity,Setup,Queue,Allocate,Thread,StartCall,Mic,FirstAudio,Posted,Handoff -AutoSize | Out-String -Width 220
+$rows | Format-Table Build,Provider,Kind,StopKey,LiveEnd,LastRead,Release,Prep,LiveWait,Recognize,GroqRetry,OfflineRetry,OffMode,LiveErr,BatchErr,GroqErr,Finalize,Write,AfterRelease,Clipboard -AutoSize | Out-String -Width 240
 foreach ($group in ($rows | Group-Object Build,Provider,Kind)) {
     foreach ($name in 'Mic','FirstAudio','Handoff','Clipboard') {
         $numbers = @($group.Group | ForEach-Object { if($null -ne $_.$name){ $_.$name } } | Sort-Object)

@@ -52,12 +52,37 @@ class SnapTraceTest {
     @Test fun independentWorstCasesAndLatestSurviveBoundedHistory() {
         val peaks = listOf("mic=1000 handoff=18 copied=100", "mic=10 handoff=800 copied=200",
             "mic=50 handoff=15 copied=5000")
-        val samples = (1..60).map { "mic=$it handoff=50 copied=300" }
+        val samples = (1..80).map { "mic=$it handoff=50 copied=300" }
         val result = (peaks + samples).fold(emptyList<String>()) { rows, sample ->
             SnapTrace.retain(rows + sample)
         }
-        assertEquals(24, result.size)
+        assertEquals(SnapTrace.MAX_SAMPLES, result.size)
         assertEquals(peaks, result.take(3))
-        assertEquals(samples.takeLast(21), result.drop(3))
+        assertEquals(samples.takeLast(SnapTrace.MAX_SAMPLES - 3), result.drop(3))
+    }
+
+    @Test fun traceRowRemainsStrictlyNumericAndIncludesCascadeDiagnostics() {
+        val trace = SnapTrace(1000L, 1L, false, 3, 6, 12, 30)
+        trace.audioMs = 4200L
+        trace.provider = SnapTrace.LIVE
+        trace.liveDone = 140L
+        trace.liveErr = Gemini.ERR_LIVE_FINISH_TIMEOUT
+        trace.batchRetry = true
+        trace.batchErr = 503
+        trace.groqRetry = true
+        trace.groqStart = 190L
+        trace.groqErr = 429
+        trace.fallback = 240L
+        trace.offlineMode = SnapTrace.OFFLINE_NPU
+        val row = "SnapTiming ${trace.row()}"
+        assertTrue(Regex("^SnapTiming (?:[a-zA-Z]+=-?\\d+ *)+$").matches(row))
+        assertTrue("liveDone=140" in row)
+        assertTrue("liveErr=12" in row)
+        assertTrue("batchErr=503" in row)
+        assertTrue("groqRetry=1" in row)
+        assertTrue("groqStart=190" in row)
+        assertTrue("groqErr=429" in row)
+        assertTrue("offlineMode=1" in row)
+        assertTrue("audioMs=4200" in row)
     }
 }

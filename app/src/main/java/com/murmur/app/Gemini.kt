@@ -19,9 +19,47 @@ internal object Gemini {
     private const val SOCKET = "wss://$HOST/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     private const val MODEL = "gemini-transcribe-1"
     private const val LIVE = "gemini-transcribe-live-1"
+
+    private const val CONNECT_TIMEOUT_MS = 5_000L
+    private const val WRITE_TIMEOUT_MS = 10_000L
+    private const val MAX_READ_TIMEOUT_MS = 25_000L
+    private const val WS_PING_INTERVAL_SEC = 20L
+    internal const val DEFAULT_SETUP_TIMEOUT_MS = 3_000L
+    internal const val LIVE_CHUNK_SAMPLES = SAMPLE_RATE * 160 / 1000
+    private const val MAX_FRAME_SAMPLES = SAMPLE_RATE
+    private const val MAX_PENDING_SETUP_SAMPLES = SAMPLE_RATE * 4
+
+    // Numeric-only failure codes for SnapTrace diagnostics (no PII or raw payloads).
+    const val ERR_LIVE_NOT_READY = 10
+    const val ERR_LIVE_SETUP_TIMEOUT = 11
+    const val ERR_LIVE_FINISH_TIMEOUT = 12
+    const val ERR_LIVE_PREMATURE_TURN = 13
+    const val ERR_LIVE_SERVER_ERROR = 14
+    const val ERR_LIVE_GO_AWAY = 15
+    const val ERR_LIVE_SOCKET_FAILURE = 16
+    const val ERR_LIVE_SOCKET_CLOSED = 17
+    const val ERR_LIVE_EMPTY_RESULT = 18
+    const val ERR_LIVE_SEND_FAILED = 19
+    const val ERR_BATCH_INCOMPLETE = 20
+    const val ERR_BATCH_IO = 21
+    const val ERR_BATCH_EMPTY = 22
+
+    internal fun batchTimeoutMs(audioMs: Long): Long =
+        (8_000L + audioMs.coerceAtLeast(0L) / 4L).coerceIn(8_000L, MAX_READ_TIMEOUT_MS)
+
+    internal fun liveFinishTimeoutMs(audioMs: Long): Long =
+        (3_000L + audioMs.coerceAtLeast(0L) / 15L).coerceIn(3_000L, 6_000L)
+
     private val client by lazy {
-        OkHttpClient.Builder().followRedirects(false)
-            .retryOnConnectionFailure(false).readTimeout(60, TimeUnit.SECONDS).build()
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(true)
+            .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(MAX_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .pingInterval(WS_PING_INTERVAL_SEC, TimeUnit.SECONDS)
+            .build()
     }
 
     /** Pre-initializes the local HTTP client off the UI thread without sending network traffic. */
@@ -95,20 +133,44 @@ internal object Gemini {
             live?.close()
         }
 
-        fun stream(partial: (String) -> Unit): Stream =
-            Stream(key, options, partial, socketFactory, socketUrl).also {
+        fun stream(
+            setupTimeoutMs: Long = DEFAULT_SETUP_TIMEOUT_MS,
+            finishTimeoutMs: Long? = null,
+            chunkSamples: Int = LIVE_CHUNK_SAMPLES,
+            nowNs: () -> Long = System::nanoTime,
+            partial: (String) -> Unit,
+        ): Stream =
+            Stream(
+                key = key,
+                options = options,
+                partial = partial,
+                socketFactory = socketFactory,
+                socketUrl = socketUrl,
+                setupTimeoutMs = setupTimeoutMs,
+                finishTimeoutMs = finishTimeoutMs,
+                chunkSamples = chunkSamples,
+                nowNs = nowNs,
+            ).also {
                 live = it
                 if (cancelled) it.close()
             }
 
-        fun transcribe(wav: ByteArray): String {
+        fun transcribe(
+            audioBytes: ByteArray,
+            mimeType: String = "audio/wav",
+            audioMs: Long = 0L,
+        ): String {
             if (cancelled) throw IOException("Cancelled")
-            val audio = JSONObject().put("mimeType", "audio/wav").put("data", Base64.getEncoder().encodeToString(wav))
+            val audio = JSONObject().put("mimeType", mimeType)
+                .put("data", Base64.getEncoder().encodeToString(audioBytes))
             val content = JSONObject().put("parts", JSONArray().put(JSONObject().put("inlineData", audio)))
             val body = JSONObject().put("contents", JSONArray().put(content))
                 .put("generationConfig", JSONObject().put("audioTranscriptionConfig", options))
                 .toString().toRequestBody("application/json".toMediaType())
             val task = callFactory.newCall(request("$baseUrl/$MODEL:generateContent", key).post(body).build())
+            if (task.timeout() !== okio.Timeout.NONE) {
+                task.timeout().timeout(batchTimeoutMs(audioMs), TimeUnit.MILLISECONDS)
+            }
             call = task
             if (cancelled) task.cancel()
             return parse(response(task))
@@ -128,30 +190,88 @@ internal object Gemini {
         fun text() = committed.toString().trim()
     }
 
-    // One manual turn. Only the mic worker waits for setup, while the reader queues audio.
+    // One manual turn. Buffers early PCM while the socket sets up and batches ~160 ms frames
+    // so the mic consumer never blocks and trailing syllables always flush before activityEnd.
     class Stream(
         key: String,
         options: JSONObject,
         private val partial: (String) -> Unit,
         socketFactory: WebSocket.Factory = client,
         socketUrl: String = SOCKET,
+        private val setupTimeoutMs: Long = DEFAULT_SETUP_TIMEOUT_MS,
+        private val finishTimeoutMs: Long? = null,
+        private val chunkSamples: Int = LIVE_CHUNK_SAMPLES,
+        private val nowNs: () -> Long = System::nanoTime,
     ) : WebSocketListener() {
+        private val stateLock = Any()
+        private val createdNs = nowNs()
         private val ready = CompletableFuture<Unit>()
         private val result = CompletableFuture<String>()
         private val transcript = LiveText(options.optString("mode") == "SMART")
+        private val pendingChunks = ArrayList<FloatArray>()
+        private var pendingSampleCount = 0
+        private var socketReady = false
         @Volatile private var ended = false
+        @Volatile var failCode: Int = 0
+            private set
+
         private val setup = JSONObject().put("model", "models/$LIVE")
             .put("generationConfig", JSONObject("""{"responseModalities":["TEXT"]}"""))
             .put("realtimeInputConfig", JSONObject("""{"automaticActivityDetection":{"disabled":true}}"""))
             .put("inputAudioTranscription", options)
         private val socket = socketFactory.newWebSocket(request(socketUrl, key).build(), this)
 
-        override fun onOpen(webSocket: WebSocket, response: Response) {
-            if (result.isDone) {
-                webSocket.cancel()
-                return
+        private fun recordFailLocked(code: Int) {
+            if (code != 0 && failCode == 0) failCode = code
+        }
+
+        private fun sendPcmFrameLocked(webSocket: WebSocket, samples: FloatArray, start: Int, count: Int): Boolean {
+            val pcm = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in start until start + count) {
+                pcm.putShort((samples[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort())
             }
-            webSocket.send(JSONObject().put("setup", setup).toString())
+            val audio = JSONObject().put("mimeType", "audio/pcm;rate=16000")
+                .put("data", Base64.getEncoder().encodeToString(pcm.array()))
+            return webSocket.send(JSONObject().put("realtimeInput", JSONObject().put("audio", audio)).toString())
+        }
+
+        private fun flushPendingLocked(webSocket: WebSocket): Boolean {
+            if (pendingSampleCount == 0) return true
+            val combined = if (pendingChunks.size == 1) {
+                pendingChunks[0]
+            } else {
+                FloatArray(pendingSampleCount).also { out ->
+                    var at = 0
+                    for (c in pendingChunks) {
+                        c.copyInto(out, at)
+                        at += c.size
+                    }
+                }
+            }
+            pendingChunks.clear()
+            pendingSampleCount = 0
+            var offset = 0
+            while (offset < combined.size) {
+                val len = minOf(MAX_FRAME_SAMPLES, combined.size - offset)
+                if (!sendPcmFrameLocked(webSocket, combined, offset, len)) {
+                    closeLocked(ERR_LIVE_SEND_FAILED)
+                    return false
+                }
+                offset += len
+            }
+            return true
+        }
+
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            synchronized(stateLock) {
+                if (result.isDone) {
+                    webSocket.cancel()
+                    return
+                }
+                if (!webSocket.send(JSONObject().put("setup", setup).toString())) {
+                    closeLocked(ERR_LIVE_SEND_FAILED)
+                }
+            }
         }
 
         override fun onMessage(webSocket: WebSocket, bytes: ByteString) = onMessage(webSocket, bytes.utf8())
@@ -160,52 +280,114 @@ internal object Gemini {
             if (result.isDone) return
             runCatching {
                 val msg = JSONObject(text)
-                if (msg.has("error") || msg.has("goAway")) return close()
+                if (msg.has("error")) {
+                    val code = msg.optJSONObject("error")?.optInt("code", 0) ?: 0
+                    return close(if (code in 400..599) code else ERR_LIVE_SERVER_ERROR)
+                }
+                if (msg.has("goAway")) return close(ERR_LIVE_GO_AWAY)
                 if (msg.has("setupComplete")) {
-                    webSocket.send("""{"realtimeInput":{"activityStart":{}}}""")
-                    ready.complete(Unit)
+                    synchronized(stateLock) {
+                        if (result.isDone) return
+                        if (!webSocket.send("""{"realtimeInput":{"activityStart":{}}}""")) {
+                            closeLocked(ERR_LIVE_SEND_FAILED)
+                            return
+                        }
+                        socketReady = true
+                        ready.complete(Unit)
+                        if (!flushPendingLocked(webSocket)) return
+                    }
                 }
                 val content = msg.optJSONObject("serverContent") ?: return
-                if (content.has("inputTranscription")) {
-                    transcript.accept(content)
-                    if (!ended) partial(transcript.text())
+                var emitPartial: String? = null
+                synchronized(stateLock) {
+                    if (result.isDone) return
+                    if (content.has("inputTranscription")) {
+                        transcript.accept(content)
+                        if (!ended) emitPartial = transcript.text()
+                    }
+                    val turnDone = content.optBoolean("turnComplete")
+                    val genDone = content.optBoolean("generationComplete")
+                    if (turnDone) {
+                        if (ended) {
+                            val finalText = transcript.text()
+                            if (finalText.isEmpty()) recordFailLocked(ERR_LIVE_EMPTY_RESULT)
+                            result.complete(finalText)
+                        } else {
+                            recordFailLocked(ERR_LIVE_PREMATURE_TURN)
+                            result.complete("")
+                        }
+                    } else if (genDone && ended) {
+                        val finalText = transcript.text()
+                        if (finalText.isNotEmpty()) result.complete(finalText)
+                    }
                 }
-                if (content.optBoolean("turnComplete") || content.optBoolean("generationComplete")) {
-                    result.complete(if (ended) transcript.text() else "")
-                }
-            }.onFailure { close() }
+                emitPartial?.let(partial)
+            }.onFailure { close(ERR_LIVE_SOCKET_FAILURE) }
         }
 
-        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) = close()
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) = close()
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+            close(response?.code?.takeIf { it in 400..599 } ?: ERR_LIVE_SOCKET_FAILURE)
 
-        fun send(samples: FloatArray): Boolean = runCatching {
-            ready.get(10, TimeUnit.SECONDS)
-            if (result.isDone) return false
-            val pcm = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
-            for (sample in samples) pcm.putShort((sample.coerceIn(-1f, 1f) * 32767).toInt().toShort())
-            val audio = JSONObject().put("mimeType", "audio/pcm;rate=16000")
-                .put("data", Base64.getEncoder().encodeToString(pcm.array()))
-            socket.send(JSONObject().put("realtimeInput", JSONObject().put("audio", audio)).toString())
-        }.getOrDefault(false)
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) =
+            close(if (code in 1000..4999) code else ERR_LIVE_SOCKET_CLOSED)
+
+        fun send(samples: FloatArray): Boolean {
+            if (samples.isEmpty()) return !result.isDone
+            synchronized(stateLock) {
+                if (result.isDone || ended) return false
+                if (!socketReady) {
+                    val elapsedMs = (nowNs() - createdNs) / 1_000_000L
+                    if (elapsedMs >= setupTimeoutMs || pendingSampleCount + samples.size > MAX_PENDING_SETUP_SAMPLES) {
+                        closeLocked(ERR_LIVE_SETUP_TIMEOUT)
+                        return false
+                    }
+                    pendingChunks.add(samples)
+                    pendingSampleCount += samples.size
+                    return true
+                }
+                pendingChunks.add(samples)
+                pendingSampleCount += samples.size
+                return if (pendingSampleCount >= chunkSamples) flushPendingLocked(socket) else true
+            }
+        }
 
         // Called by the same queue consumer as send(), always after the last PCM frame.
-        fun endInput() {
-            if (ended || result.isDone) return
-            if (!ready.isDone) {
-                close()
-                return
+        fun endInput(): Boolean {
+            synchronized(stateLock) {
+                if (ended || result.isDone) return ended
+                if (!socketReady) {
+                    closeLocked(ERR_LIVE_NOT_READY)
+                    return false
+                }
+                if (!flushPendingLocked(socket)) return false
+                ended = true
+                if (!socket.send("""{"realtimeInput":{"activityEnd":{}}}""")) {
+                    closeLocked(ERR_LIVE_SEND_FAILED)
+                    return false
+                }
+                return true
             }
-            ended = true
-            if (!socket.send("""{"realtimeInput":{"activityEnd":{}}}""")) close()
         }
 
-        fun finish(): String {
-            endInput()
-            return runCatching { result.get(15, TimeUnit.SECONDS) }.getOrDefault("")
+        fun finish(audioMs: Long = 0L): String {
+            if (!endInput() && !result.isDone) return ""
+            val waitMs = finishTimeoutMs ?: liveFinishTimeoutMs(audioMs)
+            return try {
+                result.get(waitMs, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+                close(ERR_LIVE_FINISH_TIMEOUT)
+                ""
+            }
         }
 
-        fun close() {
+        fun close(code: Int = 0) {
+            synchronized(stateLock) { closeLocked(code) }
+        }
+
+        private fun closeLocked(code: Int) {
+            recordFailLocked(code)
+            pendingChunks.clear()
+            pendingSampleCount = 0
             result.complete("")
             ready.complete(Unit)
             socket.cancel()

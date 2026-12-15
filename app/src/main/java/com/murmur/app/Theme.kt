@@ -103,10 +103,11 @@ object Prefs {
         return ok
     }
 
-    /** Pre-loads SharedPreferences and decrypts the active provider key off the UI thread. */
+    /** Pre-loads SharedPreferences and decrypts the active (and fallback) provider keys off the UI thread. */
     fun warmCache(ctx: Context) {
         val p = provider(ctx)
         if (p != Provider.Offline) apiKey(ctx, p)
+        if (p.google) apiKey(ctx, Provider.Groq)
     }
 
     fun groqApiKey(ctx: Context) = apiKey(ctx, Provider.Groq)

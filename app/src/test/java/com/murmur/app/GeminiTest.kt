@@ -55,6 +55,18 @@ class GeminiTest {
         Gemini.parse(JSONObject("""{"candidates":[{"finishReason":"MAX_TOKENS"}]}"""))
     }
 
+    @Test fun adaptiveTimeoutsScaleWithAudioDurationWithinBounds() {
+        assertEquals(8_000L, Gemini.batchTimeoutMs(0L))
+        assertEquals(9_000L, Gemini.batchTimeoutMs(4_000L))
+        assertEquals(18_000L, Gemini.batchTimeoutMs(40_000L))
+        assertEquals(25_000L, Gemini.batchTimeoutMs(180_000L))
+
+        assertEquals(3_000L, Gemini.liveFinishTimeoutMs(0L))
+        assertEquals(3_200L, Gemini.liveFinishTimeoutMs(3_000L))
+        assertEquals(4_000L, Gemini.liveFinishTimeoutMs(15_000L))
+        assertEquals(6_000L, Gemini.liveFinishTimeoutMs(90_000L))
+    }
+
     @Test fun blocksPrivateEditors() {
         for (variation in listOf(InputType.TYPE_TEXT_VARIATION_PASSWORD,
                 InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD, InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)) {

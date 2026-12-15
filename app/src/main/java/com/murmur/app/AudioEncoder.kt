@@ -35,7 +35,7 @@ object AudioEncoder {
     private const val SPEECH_RMS_THRESHOLD = 0.0055f
     private const val MIN_PEAK_RMS = 0.008f
     private const val M4A_THRESHOLD_SECONDS = 8
-    private const val AAC_BITRATE = 32_000
+    private const val AAC_BITRATE = 48_000
 
     data class PreparedAudio(
         val samples: FloatArray,

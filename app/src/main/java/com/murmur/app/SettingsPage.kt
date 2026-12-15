@@ -77,8 +77,8 @@ internal fun SettingsPage(
                         DictationService.instance?.syncEngineWithPrefs()
                     }
                     Caption(when (provider) {
-                        Provider.Gemini -> "Gemini Transcribe 1 processes your recording when you finish."
-                        Provider.Live -> "Gemini Live streams as you speak, so there is less to send after you stop. Cancelling cannot recall audio already sent. If interrupted, Murmur retries with Gemini Transcribe 1."
+                        Provider.Gemini -> "Gemini Transcribe 1 processes your recording when you finish. If unavailable, Murmur falls back to Groq (if saved) and then Offline."
+                        Provider.Live -> "Gemini Live streams as you speak, so there is less to send after you stop. Cancelling cannot recall audio already sent. Fallback order: Gemini → Groq (if saved) → Offline."
                         Provider.Groq -> "Groq Whisper transcribes speech and can polish the result."
                         Provider.Offline -> "Uses only a downloaded model. Audio stays on your phone."
                     })

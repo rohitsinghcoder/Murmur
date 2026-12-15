@@ -30,10 +30,18 @@ internal class SnapTrace(
     private var stopDispatch = -1L
     @Volatile var lastBuffer = -1L
     @Volatile var released = -1L
+    @Volatile var audioMs = -1L
     @Volatile var provider = 0
     @Volatile var liveEnd = -1L
+    @Volatile var liveDone = -1L
+    @Volatile var liveErr = 0
     @Volatile var batchRetry = false
+    @Volatile var batchErr = 0
+    @Volatile var groqRetry = false
+    @Volatile var groqStart = -1L
+    @Volatile var groqErr = 0
     @Volatile var fallback = -1L
+    @Volatile var offlineMode = 0
     @Volatile var prepared = -1L
     @Volatile var recognized = -1L
     var delivering = -1L
@@ -54,8 +62,10 @@ internal class SnapTrace(
     fun row() = "idle=$idle cold=${if (cold) 1 else 0} detect=$detect checked=$checked launch=$launch " +
         "create=$create ready=$ready worker=$worker allocated=$allocated startCall=$startCall mic=$mic " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=20 provider=$provider fallback=$fallback " +
-        "liveEnd=$liveEnd batchRetry=${if (batchRetry) 1 else 0} " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=22 provider=$provider fallback=$fallback " +
+        "liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
+        "batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
+        "offlineMode=$offlineMode audioMs=$audioMs " +
         "prepared=$prepared recognized=$recognized delivering=$delivering"
 
     fun persist(app: Context) {
@@ -68,6 +78,9 @@ internal class SnapTrace(
         const val LIVE = 2
         const val GROQ = 3
         const val OFFLINE = 4
+        const val OFFLINE_NPU = 1
+        const val OFFLINE_CPU = 2
+        const val MAX_SAMPLES = 48
         private const val FILE = "snap_timings"
         private const val KEY = "beta18"
         fun from(intent: Intent, press: Long, created: Long, cold: Boolean): SnapTrace? {
@@ -79,11 +92,11 @@ internal class SnapTrace(
 
         // Preserve separate peaks, even when a quick second press follows a slow first one.
         fun retain(rows: List<String>): List<String> {
-            if (rows.size <= 24) return rows
+            if (rows.size <= MAX_SAMPLES) return rows
             val peaks = listOf("mic", "handoff", "copied").map { field ->
                 rows.indices.maxBy { i -> rows[i].substringAfter("$field=", "-1").substringBefore(' ').toLongOrNull() ?: -1L }
             }.distinct()
-            val recent = rows.indices.reversed().asSequence().filter { it !in peaks }.take(24 - peaks.size)
+            val recent = rows.indices.reversed().asSequence().filter { it !in peaks }.take(MAX_SAMPLES - peaks.size)
             return (peaks + recent).sorted().map { rows[it] }
         }
 

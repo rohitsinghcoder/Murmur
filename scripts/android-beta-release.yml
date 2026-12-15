@@ -1,0 +1,175 @@
+name: Android Beta Release
+
+on:
+  push:
+    tags:
+      - 'v3.0-beta.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (defaults to v<versionName>, e.g. v3.0-beta.23)'
+        required: false
+        default: ''
+      include_snap:
+        description: 'Also build, sign, and attach Murmur Key (snap)'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-beta-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK (API 36 & build-tools 36.0.0)
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Cache sherpa-onnx QNN AAR
+        id: cache-qnn
+        uses: actions/cache@v4
+        with:
+          path: app/libs/sherpa-onnx-2.0.2-qnn.aar
+          key: sherpa-onnx-2.0.2-qnn-02488c09
+
+      - name: Build sherpa-onnx 2.0.2 QNN AAR
+        if: steps.cache-qnn.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p app/libs
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          curl -fL -o "$work/plain.aar" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.2/sherpa-onnx-2.0.2.aar"
+          curl -fL -o "$work/qnn.apk" \
+            "https://huggingface.co/csukuangfj2/sherpa-onnx-apk/resolve/09728f4d11587dc56296a98dd4c90630b1203d6a/qnn-vad-asr-simulated-streaming/2.0.2/sherpa-onnx-2.0.2-qnn-arm64-v8a-simulated_streaming_asr-zh-SM8850_5-seconds-paraformer_zh_2023_03_28_int8.apk"
+          echo "02488c090b313ebde1ada9f127d9c9539ddfe742c20bc42f5698d13616eddd7a  $work/qnn.apk" | sha256sum -c -
+
+          mkdir -p "$work/jni/arm64-v8a"
+          unzip -q -j "$work/qnn.apk" -d "$work/jni/arm64-v8a" \
+            'lib/arm64-v8a/libsherpa-onnx-jni.so' 'lib/arm64-v8a/libonnxruntime.so' \
+            'lib/arm64-v8a/libQnnHtp.so' 'lib/arm64-v8a/libQnnSystem.so' \
+            'lib/arm64-v8a/libQnnHtpV*Stub.so' 'lib/arm64-v8a/libQnnHtpV*Skel.so'
+
+          cp "$work/plain.aar" "$work/qnn.aar"
+          (cd "$work" && zip -q -d qnn.aar 'jni/*' && zip -q -0 qnn.aar jni/arm64-v8a/*.so)
+          mv "$work/qnn.aar" app/libs/sherpa-onnx-2.0.2-qnn.aar
+          ls -lh app/libs/sherpa-onnx-2.0.2-qnn.aar
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests, lint, and build release APK
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          tasks=":app:testReleaseUnitTest :app:lintRelease :app:assembleRelease"
+          if [ "${{ inputs.include_snap }}" = "true" ]; then
+            tasks="$tasks :snap:testReleaseUnitTest :snap:lintRelease :snap:assembleRelease"
+          fi
+          ./gradlew --console=plain --max-workers=4 $tasks
+
+      - name: Sign and verify release APK
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.MURMUR_BETA_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.MURMUR_BETA_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo "Missing MURMUR_BETA_KEYSTORE_B64 or MURMUR_BETA_KEYSTORE_PASSWORD repository secrets." >&2
+            exit 1
+          fi
+
+          VERSION="$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$VERSION" ]; then
+            echo "Could not read versionName from app/build.gradle.kts" >&2
+            exit 1
+          fi
+
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+              TAG="${GITHUB_REF#refs/tags/}"
+            else
+              TAG="v${VERSION}"
+            fi
+          fi
+
+          TOOLS="${ANDROID_HOME}/build-tools/36.0.0"
+          KS_FILE="${RUNNER_TEMP}/beta.p12"
+          OUT_DIR="${RUNNER_TEMP}/release"
+          mkdir -p "$OUT_DIR"
+
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 -d > "$KS_FILE"
+          chmod 600 "$KS_FILE"
+
+          APP_IN="app/build/outputs/apk/release/app-release-unsigned.apk"
+          APP_OUT="${OUT_DIR}/Murmur-${VERSION}-arm64.apk"
+          "${TOOLS}/zipalign" -c -P 16 4 "$APP_IN"
+          "${TOOLS}/apksigner" sign \
+            --ks "$KS_FILE" \
+            --ks-pass env:KEYSTORE_PASS \
+            --v4-signing-enabled false \
+            --out "$APP_OUT" \
+            "$APP_IN"
+          "${TOOLS}/apksigner" verify --verbose --print-certs "$APP_OUT"
+
+          if [ "${{ inputs.include_snap }}" = "true" ]; then
+            SNAP_IN="snap/build/outputs/apk/release/snap-release-unsigned.apk"
+            SNAP_OUT="${OUT_DIR}/Murmur-Key.apk"
+            "${TOOLS}/zipalign" -c -P 16 4 "$SNAP_IN"
+            "${TOOLS}/apksigner" sign \
+              --ks "$KS_FILE" \
+              --ks-pass env:KEYSTORE_PASS \
+              --v4-signing-enabled false \
+              --out "$SNAP_OUT" \
+              "$SNAP_IN"
+            "${TOOLS}/apksigner" verify --verbose --print-certs "$SNAP_OUT"
+          fi
+
+          (cd "$OUT_DIR" && sha256sum *.apk > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/beta.p12"
+
+      - name: Publish GitHub prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.sign.outputs.tag }}"
+          VERSION="${{ steps.sign.outputs.version }}"
+          OUT_DIR="${{ steps.sign.outputs.out_dir }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${OUT_DIR}"/*.apk "${OUT_DIR}/SHA256SUMS.txt" --clobber
+          else
+            gh release create "$TAG" "${OUT_DIR}"/*.apk "${OUT_DIR}/SHA256SUMS.txt" \
+              --prerelease \
+              --title "Murmur ${VERSION}" \
+              --generate-notes
+          fi

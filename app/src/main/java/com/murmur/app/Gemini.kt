@@ -23,6 +23,7 @@ internal object Gemini {
     private const val CONNECT_TIMEOUT_MS = 5_000L
     private const val WRITE_TIMEOUT_MS = 10_000L
     private const val MAX_READ_TIMEOUT_MS = 25_000L
+    private const val MAX_FALLBACK_READ_TIMEOUT_MS = 12_000L
     private const val WS_PING_INTERVAL_SEC = 20L
     private const val WARMUP_COOLDOWN_MS = 45_000L
     private const val WARMUP_TIMEOUT_MS = 2_500L
@@ -47,8 +48,10 @@ internal object Gemini {
     const val ERR_BATCH_IO = 21
     const val ERR_BATCH_EMPTY = 22
 
-    internal fun batchTimeoutMs(audioMs: Long): Long =
-        (8_000L + audioMs.coerceAtLeast(0L) / 4L).coerceIn(8_000L, MAX_READ_TIMEOUT_MS)
+    internal fun batchTimeoutMs(audioMs: Long, fallbackWithGroq: Boolean = false): Long {
+        val cap = if (fallbackWithGroq) MAX_FALLBACK_READ_TIMEOUT_MS else MAX_READ_TIMEOUT_MS
+        return (8_000L + audioMs.coerceAtLeast(0L) / 4L).coerceIn(8_000L, cap)
+    }
 
     internal fun liveFinishTimeoutMs(audioMs: Long): Long =
         (3_000L + audioMs.coerceAtLeast(0L) / 15L).coerceIn(3_000L, 6_000L)
@@ -193,6 +196,7 @@ internal object Gemini {
             audioBytes: ByteArray,
             mimeType: String = "audio/wav",
             audioMs: Long = 0L,
+            timeoutMs: Long = batchTimeoutMs(audioMs),
         ): String {
             if (cancelled) throw IOException("Cancelled")
             val audio = JSONObject().put("mimeType", mimeType)
@@ -203,7 +207,7 @@ internal object Gemini {
                 .toString().toRequestBody("application/json".toMediaType())
             val task = callFactory.newCall(request("$baseUrl/$MODEL:generateContent", key).post(body).build())
             if (task.timeout() !== okio.Timeout.NONE) {
-                task.timeout().timeout(batchTimeoutMs(audioMs), TimeUnit.MILLISECONDS)
+                task.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
             }
             call = task
             if (cancelled) task.cancel()

@@ -248,6 +248,69 @@ class FallbackAndLiveOptimizationTest {
     }
 
     @Test
+    fun cascadePrefersGroqFirstOnLiveServerFaultButKeepsGeminiBatchAsBackup() {
+        assertTrue(isLiveServerFault(1011))
+        assertTrue(isLiveServerFault(1012))
+        assertTrue(isLiveServerFault(1013))
+        assertTrue(isLiveServerFault(429))
+        assertTrue(isLiveServerFault(503))
+        assertTrue(isLiveServerFault(Gemini.ERR_LIVE_SERVER_ERROR))
+        assertFalse(isLiveServerFault(Gemini.ERR_LIVE_FINISH_TIMEOUT))
+        assertFalse(isLiveServerFault(Gemini.ERR_LIVE_GO_AWAY))
+        assertFalse(isLiveServerFault(Gemini.ERR_LIVE_EMPTY_RESULT))
+        assertFalse(isLiveServerFault(0))
+
+        val calls = mutableListOf<String>()
+        var unloaded = 0
+
+        // Live server fault (e.g. 1011) with Groq configured -> Groq runs before Gemini Batch.
+        val groqFastWin = TranscriptionCascade.run(
+            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            preferGroqAfterLiveFailure = { isLiveServerFault(1011) },
+            tryLive = { calls += "live"; "" to "" },
+            tryGeminiBatch = { calls += "batch"; "b" to "B" },
+            tryGroq = { calls += "groq"; Triple("raw", "Fast groq.", "Groq") },
+            tryOffline = { calls += "offline"; "o" to "O" },
+            onOfflineFinally = { unloaded++ },
+        )
+        assertEquals(CascadeTier.Groq, groqFastWin.tier)
+        assertEquals("Fast groq.", groqFastWin.finalText)
+        assertEquals(listOf("live", "groq"), calls)
+        assertEquals(0, unloaded)
+
+        // If Groq also fails on a Live server fault, Gemini Batch still runs before Offline.
+        calls.clear()
+        val batchBackupWin = TranscriptionCascade.run(
+            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            preferGroqAfterLiveFailure = { isLiveServerFault(503) },
+            tryLive = { calls += "live"; "" to "" },
+            tryGeminiBatch = { calls += "batch"; "raw" to "Gemini backup." },
+            tryGroq = { calls += "groq"; throw GroqClient.HttpException(429, "limit") },
+            tryOffline = { calls += "offline"; "o" to "O" },
+            onOfflineFinally = { unloaded++ },
+        )
+        assertEquals(CascadeTier.GeminiBatch, batchBackupWin.tier)
+        assertEquals("Gemini backup.", batchBackupWin.finalText)
+        assertEquals(listOf("live", "groq", "batch"), calls)
+        assertEquals(0, unloaded)
+
+        // Non-server Live glitch (e.g. finish timeout) keeps Gemini Batch ahead of Groq.
+        calls.clear()
+        val geminiStillFirst = TranscriptionCascade.run(
+            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            preferGroqAfterLiveFailure = { isLiveServerFault(Gemini.ERR_LIVE_FINISH_TIMEOUT) },
+            tryLive = { calls += "live"; "" to "" },
+            tryGeminiBatch = { calls += "batch"; "raw" to "Gemini kept first." },
+            tryGroq = { calls += "groq"; Triple("g", "G", "Groq") },
+            tryOffline = { calls += "offline"; "o" to "O" },
+            onOfflineFinally = { unloaded++ },
+        )
+        assertEquals(CascadeTier.GeminiBatch, geminiStillFirst.tier)
+        assertEquals(listOf("live", "batch"), calls)
+        assertEquals(0, unloaded)
+    }
+
+    @Test
     fun errorClassifiersReturnExpectedNumericCodes() {
         assertEquals(Gemini.ERR_BATCH_EMPTY, classifyGeminiError(null))
         assertEquals(429, classifyGeminiError(Gemini.Failure(429)))

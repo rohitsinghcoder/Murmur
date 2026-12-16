@@ -69,9 +69,17 @@ internal fun classifyGroqError(error: Throwable?): Int = when (error) {
     else -> Gemini.ERR_BATCH_IO
 }
 
+internal fun isLiveServerFault(failCode: Int): Boolean =
+    failCode == Gemini.ERR_LIVE_SERVER_ERROR ||
+        failCode == 429 ||
+        failCode in 500..599 ||
+        failCode in 1011..1013
+
 /**
  * Enforces the deterministic cloud-first fallback order:
  * Gemini Live -> Gemini normal -> Groq -> Local offline (last resort, unloaded in finally).
+ * When Gemini Live fails with a server-side fault (1011-1013 / 429 / 5xx) and Groq is configured,
+ * Groq is tried before Gemini normal to avoid stalling behind an overloaded Gemini backend.
  */
 internal object TranscriptionCascade {
     fun run(
@@ -83,11 +91,13 @@ internal object TranscriptionCascade {
         tryGeminiBatch: () -> Pair<String, String>,
         tryGroq: () -> Triple<String, String, String>,
         tryOffline: () -> Pair<String, String>,
+        preferGroqAfterLiveFailure: () -> Boolean = { false },
         onLiveDone: (ok: Boolean) -> Unit = {},
         onBatchFailure: (Throwable?) -> Unit = {},
         onGroqFailure: (Throwable?) -> Unit = {},
         onOfflineFinally: () -> Unit = {},
     ): CascadeOutcome {
+        var groqFirst = false
         if (hasLive) {
             if (isCancelled()) return CascadeOutcome(cancelled = true)
             val (liveRaw, liveFinal) = tryLive()
@@ -97,27 +107,33 @@ internal object TranscriptionCascade {
                 return CascadeOutcome(CascadeTier.Live, liveRaw, liveFinal, "Gemini Live")
             }
             onLiveDone(false)
+            groqFirst = hasGroq && preferGroqAfterLiveFailure()
         }
 
-        if (isCancelled()) return CascadeOutcome(cancelled = true)
         var batchFailure: Throwable? = null
-        try {
-            val (raw, cleaned) = tryGeminiBatch()
+
+        fun runBatch(): CascadeOutcome? {
             if (isCancelled()) return CascadeOutcome(cancelled = true)
-            if (cleaned.isNotBlank()) {
-                return CascadeOutcome(CascadeTier.GeminiBatch, raw, cleaned, "Gemini")
+            try {
+                val (raw, cleaned) = tryGeminiBatch()
+                if (isCancelled()) return CascadeOutcome(cancelled = true)
+                if (cleaned.isNotBlank()) {
+                    return CascadeOutcome(CascadeTier.GeminiBatch, raw, cleaned, "Gemini")
+                }
+                onBatchFailure(null)
+                // Batch Gemini succeeded (HTTP 200, finishReason=STOP) and confirmed no words;
+                // do not waste time cascading silence/noise into Groq or cold-loading Offline.
+                return CascadeOutcome()
+            } catch (e: Throwable) {
+                if (isCancelled()) return CascadeOutcome(cancelled = true)
+                batchFailure = e
+                onBatchFailure(e)
+                return null
             }
-            onBatchFailure(null)
-            // Batch Gemini succeeded (HTTP 200, finishReason=STOP) and confirmed no words;
-            // do not waste time cascading silence/noise into Groq or cold-loading Offline.
-            return CascadeOutcome()
-        } catch (e: Throwable) {
-            if (isCancelled()) return CascadeOutcome(cancelled = true)
-            batchFailure = e
-            onBatchFailure(e)
         }
 
-        if (hasGroq) {
+        fun runGroq(): CascadeOutcome? {
+            if (!hasGroq) return null
             if (isCancelled()) return CascadeOutcome(cancelled = true)
             try {
                 val (raw, cleaned, src) = tryGroq()
@@ -132,6 +148,15 @@ internal object TranscriptionCascade {
                 if (isCancelled()) return CascadeOutcome(cancelled = true)
                 onGroqFailure(e)
             }
+            return null
+        }
+
+        if (groqFirst) {
+            runGroq()?.let { return it }
+            runBatch()?.let { return it }
+        } else {
+            runBatch()?.let { return it }
+            runGroq()?.let { return it }
         }
 
         if (canOffline) {
@@ -908,6 +933,7 @@ class DictationService : Service() {
                     hasGroq = groqKey.isNotBlank(),
                     canOffline = selection == null && Engine.isModelInstalled(this),
                     isCancelled = { s.cancelled },
+                    preferGroqAfterLiveFailure = { isLiveServerFault(activeStream?.failCode ?: 0) },
                     tryLive = {
                         val liveRaw = activeStream!!.finish(duration)
                         s.trace?.let { it.liveDone = it.sinceStop() }
@@ -931,7 +957,11 @@ class DictationService : Service() {
                         if (upload == null) {
                             "" to ""
                         } else {
-                            val batchRaw = google.transcribe(upload.bytes, upload.mimeType, upload.durationMs)
+                            val batchTimeout = Gemini.batchTimeoutMs(
+                                audioMs = upload.durationMs,
+                                fallbackWithGroq = activeStream != null && groqKey.isNotBlank(),
+                            )
+                            val batchRaw = google.transcribe(upload.bytes, upload.mimeType, upload.durationMs, batchTimeout)
                             if (batchRaw.isBlank()) "" to ""
                             else {
                                 s.trace?.let { it.recognized = it.sinceStop() }

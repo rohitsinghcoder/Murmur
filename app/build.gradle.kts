@@ -16,8 +16,8 @@ android {
         applicationId = "com.murmur.app"
         minSdk = 29
         targetSdk = 36
-        versionCode = 30
-        versionName = "3.0-beta.27"
+        versionCode = 31
+        versionName = "3.0-beta.28"
         applicationIdSuffix = ".beta"
         // sherpa-onnx ships native libs for several ABIs; the phone only needs arm64.
         ndk { abiFilters += "arm64-v8a" }

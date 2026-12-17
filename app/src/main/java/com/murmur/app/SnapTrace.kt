@@ -23,12 +23,15 @@ internal class SnapTrace(
     var handoff = -1L
     @Volatile var worker = -1L
     @Volatile var allocStart = -1L
+    @Volatile var setupDone = -1L
     @Volatile var allocated = -1L
     @Volatile var startCall = -1L
     @Volatile var mic = -1L
     @Volatile var firstAudio = -1L
     @Volatile private var stop = -1L
     private var stopDispatch = -1L
+    @Volatile var tailMs = -1L
+    @Volatile var localSilence = false
     @Volatile var lastBuffer = -1L
     @Volatile var released = -1L
     @Volatile var audioMs = -1L
@@ -63,8 +66,9 @@ internal class SnapTrace(
 
     fun row() = "idle=$idle cold=${if (cold) 1 else 0} detect=$detect checked=$checked launch=$launch " +
         "create=$create ready=$ready worker=$worker allocStart=$allocStart allocated=$allocated startCall=$startCall mic=$mic " +
+        "setupDone=$setupDone tailMs=$tailMs localSilence=${if (localSilence) 1 else 0} " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=27 provider=$provider fallback=$fallback " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=28 provider=$provider fallback=$fallback " +
         "livePartial=$livePartial liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
         "batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
         "offlineMode=$offlineMode audioMs=$audioMs " +
@@ -125,6 +129,8 @@ internal object StopTail {
     fun duration(quick: Boolean, quietMs: Long): Long =
         when {
             !quick -> FULL_MS
+            // Seven quiet 50 ms blocks already cover the end of the last syllable.
+            quietMs >= 350 -> 0L
             quietMs >= 150 -> 50L
             else -> 120L
         }

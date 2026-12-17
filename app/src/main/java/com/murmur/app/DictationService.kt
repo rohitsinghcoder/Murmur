@@ -35,6 +35,7 @@ import java.nio.ByteOrder
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.math.log10
 import kotlin.math.max
@@ -723,34 +724,21 @@ class DictationService : Service() {
             return
         }
 
-        // Open Gemini Live WebSocket in parallel with AudioRecord allocation & startRecording()
-        // so TLS/WS/setupComplete overlaps with mic hardware bring-up (~70-550 ms head start).
-        var preparedGemini: PreparedGemini? = null
-        if (route == SessionRoute.Gemini &&
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        ) {
-            PersonalMemory.load(this)
-            val provider = Prefs.provider(this)
-            val language = Prefs.language(this)
-            val style = Prefs.cleanupStyle(this)
-            val options = Gemini.options(
-                language,
-                selectedText != null || style != CleanupStyle.Exact,
-                PersonalMemory.snapshot.value.vocab.map { it.word },
-                selectedText,
-            )
-            val google = Gemini.Session(Prefs.apiKey(this, provider), options)
-            s.google = google
-            if (s.cancelled) {
-                google.cancel()
-                return resetToIdle()
-            }
-            val stream = if (provider == Provider.Live && selectedText == null) {
-                google.stream { partial ->
-                    if (session === s && !s.cancelled) report { it.copy(partial = partial) }
-                }
-            } else null
-            preparedGemini = PreparedGemini(provider, language, style, google, stream)
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            fail("Microphone permission is missing.")
+            return
+        }
+        // Prepare vocabulary, credentials and the socket while Android opens the mic.
+        // The reader can queue early PCM even if setup is still running.
+        val setup = if (route == SessionRoute.Gemini) {
+            FutureTask { prepareGemini(s, selectedText) }.also(netPool::execute)
+        } else null
+
+        fun micUnavailable(message: String) {
+            s.cancelled = true
+            setup?.cancel(false)
+            s.google?.cancel()
+            fail(message)
         }
 
         s.trace?.let { it.allocStart = it.elapsed() }
@@ -763,24 +751,18 @@ class DictationService : Service() {
                 inputBufferBytes,
             )
         } catch (e: SecurityException) {
-            preparedGemini?.session?.cancel()
-            fail("Microphone permission is missing.")
-            return
+            return micUnavailable("Microphone permission is missing.")
         } catch (e: IllegalArgumentException) {
-            preparedGemini?.session?.cancel()
-            fail("The microphone is busy or unavailable.")
-            return
+            return micUnavailable("The microphone is busy or unavailable.")
         }
         if (audio.state != AudioRecord.STATE_INITIALIZED) {
             audio.release()
-            preparedGemini?.session?.cancel()
-            fail("The microphone is busy or unavailable.")
-            return
+            return micUnavailable("The microphone is busy or unavailable.")
         }
 
         s.trace?.let { it.allocated = it.elapsed() }
         val queue = LinkedBlockingQueue<FloatArray>()
-        val reader = Thread({ record(s, audio, queue) }, "murmur-mic")
+        val reader = Thread({ record(s, audio, queue, forGemini = setup != null) }, "murmur-mic")
         reader.start()
 
         val audioManager = getSystemService(AudioManager::class.java)
@@ -797,7 +779,12 @@ class DictationService : Service() {
         try {
             when (route) {
                 SessionRoute.RejectOfflineVoiceEdit -> Unit
-                SessionRoute.Gemini -> runGemini(s, queue, appPackage, beforeCursor, selectedText, preparedGemini, onText)
+                SessionRoute.Gemini -> {
+                    // FutureTask runs once. If the pool is busy we can take over a queued task.
+                    checkNotNull(setup).run()
+                    val prepared = setup.get() ?: return resetToIdle()
+                    runGemini(s, queue, appPackage, beforeCursor, selectedText, prepared, onText)
+                }
                 SessionRoute.Groq -> {
                     s.trace?.provider = SnapTrace.GROQ
                     runCloudSession(s, queue, reader, appPackage, beforeCursor, selectedText, onText)
@@ -819,41 +806,39 @@ class DictationService : Service() {
         }
     }
 
+    private fun prepareGemini(s: Session, selection: String?): PreparedGemini? {
+        if (s.cancelled) return null
+        PersonalMemory.load(this)
+        val provider = Prefs.provider(this)
+        val language = Prefs.language(this)
+        val style = Prefs.cleanupStyle(this)
+        val options = Gemini.options(language, selection != null || style != CleanupStyle.Exact,
+            PersonalMemory.snapshot.value.vocab.map { it.word }, selection)
+        val google = Gemini.Session(Prefs.apiKey(this, provider), options)
+        s.google = google
+        // A mic failure or cancel can race with the creation of the session.
+        if (s.cancelled) {
+            google.cancel()
+            return null
+        }
+        val stream = if (provider == Provider.Live && selection == null) google.stream { partial ->
+            if (session === s && !s.cancelled) report { it.copy(partial = partial) }
+        } else null
+        s.trace?.let { it.setupDone = it.elapsed() }
+        return PreparedGemini(provider, language, style, google, stream)
+    }
+
     private fun runGemini(
         s: Session,
         queue: LinkedBlockingQueue<FloatArray>,
         appPackage: String?,
         beforeCursor: String?,
         selection: String?,
-        prestarted: PreparedGemini?,
+        prepared: PreparedGemini,
         onText: (String) -> Unit,
     ) {
-        val provider: Provider
-        val language: Language
-        val style: CleanupStyle
-        val google: Gemini.Session
-        var stream: Gemini.Stream?
-
-        if (prestarted != null) {
-            provider = prestarted.provider
-            language = prestarted.language
-            style = prestarted.style
-            google = prestarted.session
-            stream = prestarted.stream
-        } else {
-            PersonalMemory.load(this)
-            provider = Prefs.provider(this)
-            language = Prefs.language(this)
-            style = Prefs.cleanupStyle(this)
-            val options = Gemini.options(language, selection != null || style != CleanupStyle.Exact,
-                PersonalMemory.snapshot.value.vocab.map { it.word }, selection)
-            google = Gemini.Session(Prefs.apiKey(this, provider), options)
-            s.google = google
-            if (s.cancelled) return resetToIdle()
-            stream = if (provider == Provider.Live && selection == null) google.stream { partial ->
-                if (session === s && !s.cancelled) report { it.copy(partial = partial) }
-            } else null
-        }
+        val (provider, language, style, google, initialStream) = prepared
+        var stream = initialStream
         if (s.cancelled) {
             stream?.close()
             return resetToIdle()
@@ -907,6 +892,7 @@ class DictationService : Service() {
             s.trace?.audioMs = duration
             val hasAudioSpeech = speechDetected ?: (stream?.hasPartial == true || AudioEncoder.hasSpeech(blocks))
             if (s.micError != null || !hasAudioSpeech) {
+                s.trace?.localSilence = s.micError == null
                 error = s.micError ?: "Didn't catch any words"
             } else {
                 report { it.copy(phase = Phase.Finishing, statusHint = "Transcribing…") }
@@ -1553,7 +1539,7 @@ class DictationService : Service() {
         }
     }
 
-    private fun record(s: Session, audio: AudioRecord, queue: LinkedBlockingQueue<FloatArray>) {
+    private fun record(s: Session, audio: AudioRecord, queue: LinkedBlockingQueue<FloatArray>, forGemini: Boolean) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
         val buf = FloatArray(SAMPLE_RATE / 20)
         val levels = ArrayDeque<Float>()
@@ -1583,7 +1569,9 @@ class DictationService : Service() {
                     val finishAt = s.finishAt
                     val explicit = s.quick && finishAt >= 0L
                     val origin = if (explicit) finishAt else SystemClock.elapsedRealtime()
-                    stopAt = origin + StopTail.duration(explicit, quietMs)
+                    val tail = StopTail.duration(explicit, quietMs)
+                    s.trace?.tailMs = tail
+                    stopAt = origin + tail
                 }
                 val request = StopTail.samplesToRead(buf.size, stopAt, SystemClock.elapsedRealtime())
                 if (request == 0) break
@@ -1609,7 +1597,7 @@ class DictationService : Service() {
             s.trace?.let { it.lastBuffer = it.sinceStop() }
             // The Gemini worker consumes this marker in FIFO order. Still wait for END
             // and the usual audio validity checks before accepting any transcript.
-            if (s.google != null && !s.cancelled) queue.offer(LIVE_INPUT_ENDED)
+            if (forGemini && !s.cancelled) queue.offer(LIVE_INPUT_ENDED)
             if (s.quick && s.finishAt >= 0L && !first && !s.cancelled) main.post {
                 if (session === s && !s.cancelled && !destroyed) MicHaptics.tick(this)
             }

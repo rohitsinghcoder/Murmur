@@ -1,6 +1,6 @@
 # Murmur Beta for Android
 
-[Download Murmur Beta 21 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.21) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
+[Download Murmur Beta 28 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.28) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
 
 Dictate into a text field with the voice keyboard or use Quick Dictate to copy a transcript. The signed APK supports arm64 Android 10+, English offline recognition on the CPU, Gemini and Groq. It uses the separate package `com.murmur.app.beta`. The optional Snapdragon QNN runtime and Murmur Key companion are separate developer builds.
 
@@ -37,13 +37,14 @@ Gemini sends the full clip after recording stops. Live streams during recording,
 
 ### Measuring Snap Key latency
 
-Use Beta 27 and Murmur Key 1.4 with the system Live Alert. After installing Key, restart listening and allow the one-time prompt. Use the physical button to record and finish a short phrase. Repeat twice, then compare with a real start after 30+ minutes of inactivity. To avoid keeping either process awake, run the harness after the test.
+Use Beta 28 and Murmur Key 1.4 with the system Live Alert. After installing Key, restart listening and allow the one-time prompt. Use the physical button to record and finish a short phrase. Repeat twice, then compare with a real start after 30+ minutes of inactivity. To avoid keeping either process awake, run the harness after the test.
 
+- In Termux, run `python3 scripts/measure-snap.py --last 10` to compare recent sessions by build. Use `--serial localhost:5555` if that is the target in `adb devices`. Missing timings appear as dashes.
 - Run `./scripts/measure-snap.ps1 -SelfTest` for synthetic checks or `./scripts/measure-snap.ps1 -Last 3` to read the latest three samples. Pass `-Serial <device>` with multiple USB or wireless targets.
 - The app keeps up to 48 numeric samples locally for Snap Key sessions, including peaks for mic start, handoff and copy. Use recent samples for representative medians because the retained history favors peaks. No audio, transcript, package names or timestamps go into the samples.
 - Cold means the recorder service was absent. Idle 1 means Key went at least 30 minutes without a press. Idle -1 means the interval is unknown. The first nine stage columns after Idle are individual durations. Mic, FirstAudio, Posted and Handoff are totals from key down. Handoff ends when Murmur requests activity closure. Actual ColorOS animation time is outside the measurement.
 - StopKey, LastRead and Clipboard are totals from the finish press. Release and AfterRelease are individual durations. AfterRelease includes transcription and clipboard delivery. The harness separates preparation, recognition, local retry, final processing, and the clipboard write when available. Beta 20 also identifies the provider and any fallback. LiveEnd measures when the Gemini Live finish signal was queued relative to the stop press. Signal delivery can overlap mic release. Older samples have an unknown provider. An in-alert finish uses the local action time and leaves StopKey blank.
-- In raw Beta 27 `SnapTiming` rows, subtract `worker` from `allocStart` for session setup and `allocStart` from `allocated` for microphone allocation. `livePartial=1` means Live had preview text at the end of capture. A value of 0 means the preview was empty and -1 means no measurement.
+- In raw Beta 28 `SnapTiming` rows, subtract `allocStart` from `allocated` for microphone allocation. Gemini preparation runs concurrently and finishes at `setupDone`, measured from key down. The `tailMs` field records the extra audio requested when stopping. A clear pause of at least 350 ms needs no extra audio. The `localSilence` flag indicates that Murmur found no speech locally. `livePartial=1` means Live had preview text at the end of capture. A value of 0 means the preview was empty and -1 means no measurement.
 - For clips under four seconds, `liveErr=24` means Live still had no text 1.5 seconds after the app sent the end signal and Murmur switched to batch. Longer clips and turns with text keep the original deadline. `liveErr=12` is a regular timeout and `liveErr=23` marks a missing-input reply.
 
 System mode always requests a native Live Alert, even from inside Murmur. If the phone cannot promote the recording or setup needs attention, the bottom recorder keeps the controls accessible. Only choosing **Murmur pill** enables the custom top pill.
@@ -87,6 +88,15 @@ The foreground-only test cannot launch Murmur from other apps. Use the Quick Dic
   - `SecurePrefs.kt`, `History.kt`, `MainActivity.kt`, `SettingsPage.kt`, `PermissionsScreen.kt`, `HistoryScreen.kt`, `DictionaryScreen.kt` — Android Keystore encryption, app-private history and UI screens.
 - `snap/src/main/java/com/murmur/snap/` — Optional **Murmur Key** companion (`com.murmur.snap`, `1.4-beta`): `KeyActivity.kt`, `KeyService.kt`, `SnapPress.kt`.
 - `scripts/` — `fetch-deps.sh` (`sherpa-onnx 2.0.2` + Nemotron models), `sign-beta.ps1`, `measure-snap.ps1`, `test-snap-key.ps1`, `install-model.sh`, `benchmark.sh`.
+
+## GitHub beta builds
+
+Push to `codex/android-beta` with one of these prefixes on the **last commit**. Include a space and a description after the prefix.
+
+- `[check-beta]` runs tests, lint and an unsigned release build.
+- `[release-beta]` runs the same checks, signs and verifies the APK, then creates a prerelease and tag at the tested commit. Bump the app version and SnapTrace build number first. The tag must be unused.
+
+Branch builds reuse the Gradle and QNN caches. A release can run directly without a separate check. The existing tag-only release trigger still works, but each new tag starts with a separate cache. Use one trigger per release.
 
 ## Build on Windows
 

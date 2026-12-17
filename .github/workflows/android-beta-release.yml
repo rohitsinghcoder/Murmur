@@ -105,15 +105,32 @@ jobs:
         with:
           cache-read-only: ${{ github.ref != 'refs/heads/codex/android-beta' }}
 
+      # Restore the previous Kotlin inputs and outputs together so small edits
+      # can recompile incrementally. Never cache release APKs or signing material.
+      - name: Restore Kotlin incremental compilation state
+        if: github.ref == 'refs/heads/codex/android-beta'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            .gradle/8.14.3/executionHistory/executionHistory.bin
+            app/build/kotlin
+            app/build/tmp/kotlin-classes
+          key: kotlin-android-v1-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'build.gradle.kts') }}-${{ github.sha }}
+          restore-keys: |
+            kotlin-android-v1-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties', 'build.gradle.kts') }}-
+
       - name: Run unit tests, lint, and build release APK
         run: |
           set -euo pipefail
           chmod +x gradlew
-          tasks=":app:testReleaseUnitTest :app:lintRelease :app:assembleRelease"
+          # Full release lint includes fatal checks. Avoid repeating the fatal-only scan.
+          tasks=":app:testReleaseUnitTest :app:lintRelease :app:assembleRelease -x :app:lintVitalRelease"
           if [ "${{ inputs.include_snap }}" = "true" ]; then
-            tasks="$tasks :snap:testReleaseUnitTest :snap:lintRelease :snap:assembleRelease"
+            tasks="$tasks :snap:testReleaseUnitTest :snap:lintRelease :snap:assembleRelease -x :snap:lintVitalRelease"
           fi
-          ./gradlew --console=plain --max-workers=4 $tasks
+          # Allow independent tasks in the same Android module to run concurrently.
+          ./gradlew --console=plain --configuration-cache --max-workers=4 \
+            -Dorg.gradle.jvmargs="-Xmx4g -Dfile.encoding=UTF-8" $tasks
 
       - name: Sign and verify release APK
         id: sign

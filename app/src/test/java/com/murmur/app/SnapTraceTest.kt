@@ -28,6 +28,9 @@ class SnapTraceTest {
         assertEquals(120L, StopTail.duration(true, 0L))
         assertEquals(120L, StopTail.duration(true, 149L))
         assertEquals(50L, StopTail.duration(true, 150L))
+        assertEquals(50L, StopTail.duration(true, 349L))
+        assertEquals(0L, StopTail.duration(true, 350L))
+        assertEquals(0L, StopTail.duration(true, 1000L))
         assertEquals(220L, StopTail.duration(false, 1000L))
     }
 
@@ -64,6 +67,9 @@ class SnapTraceTest {
     @Test fun traceRowRemainsStrictlyNumericAndIncludesCascadeDiagnostics() {
         val trace = SnapTrace(1000L, 1L, false, 3, 6, 12, 30)
         trace.allocStart = 42L
+        trace.setupDone = 52L
+        trace.localSilence = true
+        trace.tailMs = 0
         trace.livePartial = 1
         trace.audioMs = 4200L
         trace.provider = SnapTrace.LIVE
@@ -79,6 +85,9 @@ class SnapTraceTest {
         val row = "SnapTiming ${trace.row()}"
         assertTrue(Regex("^SnapTiming (?:[a-zA-Z]+=-?\\d+ *)+$").matches(row))
         assertTrue("allocStart=42" in row)
+        assertTrue("setupDone=52" in row)
+        assertTrue("tailMs=0" in row)
+        assertTrue("localSilence=1" in row)
         assertTrue("livePartial=1" in row)
         assertTrue("liveDone=140" in row)
         assertTrue("liveErr=12" in row)

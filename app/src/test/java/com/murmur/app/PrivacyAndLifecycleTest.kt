@@ -553,35 +553,35 @@ class PrivacyAndLifecycleTest {
         // Cloud configured + online -> Gemini or Groq
         assertEquals(
             SessionRoute.Gemini,
-            chooseSessionRoute(useCloud = true, networkAvailable = true, isGoogle = true, isVoiceEdit = false, modelInstalled = true),
+            chooseSessionRoute(useCloud = true, networkAvailable = true, isGoogle = true, isVoiceEdit = false, modelInstalled = { error("Unexpected disk access") }),
         )
         assertEquals(
             SessionRoute.Groq,
-            chooseSessionRoute(useCloud = true, networkAvailable = true, isGoogle = false, isVoiceEdit = false, modelInstalled = true),
+            chooseSessionRoute(useCloud = true, networkAvailable = true, isGoogle = false, isVoiceEdit = false, modelInstalled = { error("Unexpected disk access") }),
         )
 
         // Airplane mode (networkAvailable = false) with offline model -> local transcription
         assertEquals(
             SessionRoute.OfflineTranscribe,
-            chooseSessionRoute(useCloud = true, networkAvailable = false, isGoogle = true, isVoiceEdit = false, modelInstalled = true),
+            chooseSessionRoute(useCloud = true, networkAvailable = false, isGoogle = true, isVoiceEdit = false, modelInstalled = { true }),
         )
 
         // Airplane mode without offline model -> local capture for retry
         assertEquals(
             SessionRoute.OfflineCaptureForRetry,
-            chooseSessionRoute(useCloud = true, networkAvailable = false, isGoogle = true, isVoiceEdit = false, modelInstalled = false),
+            chooseSessionRoute(useCloud = true, networkAvailable = false, isGoogle = true, isVoiceEdit = false, modelInstalled = { false }),
         )
 
         // Airplane mode + Voice Edit -> rejected immediately, selection untouched
         assertEquals(
             SessionRoute.RejectOfflineVoiceEdit,
-            chooseSessionRoute(useCloud = true, networkAvailable = false, isGoogle = true, isVoiceEdit = true, modelInstalled = true),
+            chooseSessionRoute(useCloud = true, networkAvailable = false, isGoogle = true, isVoiceEdit = true, modelInstalled = { true }),
         )
 
         // Offline provider (useCloud = false) stays local even when network is online
         assertEquals(
             SessionRoute.OfflineTranscribe,
-            chooseSessionRoute(useCloud = false, networkAvailable = true, isGoogle = false, isVoiceEdit = false, modelInstalled = true),
+            chooseSessionRoute(useCloud = false, networkAvailable = true, isGoogle = false, isVoiceEdit = false, modelInstalled = { true }),
         )
     }
 

@@ -63,6 +63,8 @@ class SnapTraceTest {
 
     @Test fun traceRowRemainsStrictlyNumericAndIncludesCascadeDiagnostics() {
         val trace = SnapTrace(1000L, 1L, false, 3, 6, 12, 30)
+        trace.allocStart = 42L
+        trace.livePartial = 1
         trace.audioMs = 4200L
         trace.provider = SnapTrace.LIVE
         trace.liveDone = 140L
@@ -76,6 +78,8 @@ class SnapTraceTest {
         trace.offlineMode = SnapTrace.OFFLINE_NPU
         val row = "SnapTiming ${trace.row()}"
         assertTrue(Regex("^SnapTiming (?:[a-zA-Z]+=-?\\d+ *)+$").matches(row))
+        assertTrue("allocStart=42" in row)
+        assertTrue("livePartial=1" in row)
         assertTrue("liveDone=140" in row)
         assertTrue("liveErr=12" in row)
         assertTrue("batchErr=503" in row)

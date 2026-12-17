@@ -85,7 +85,7 @@ internal object TranscriptionCascade {
     fun run(
         hasLive: Boolean,
         hasGroq: Boolean,
-        canOffline: Boolean,
+        canOffline: () -> Boolean,
         isCancelled: () -> Boolean,
         tryLive: () -> Pair<String, String>,
         tryGeminiBatch: () -> Pair<String, String>,
@@ -161,7 +161,8 @@ internal object TranscriptionCascade {
             runGroq()?.let { return it }
         }
 
-        if (canOffline) {
+        if (isCancelled()) return CascadeOutcome(cancelled = true)
+        if (canOffline()) {
             if (isCancelled()) return CascadeOutcome(cancelled = true)
             try {
                 val (raw, cleaned) = tryOffline()
@@ -193,14 +194,14 @@ internal fun chooseSessionRoute(
     networkAvailable: Boolean,
     isGoogle: Boolean,
     isVoiceEdit: Boolean,
-    modelInstalled: Boolean,
+    modelInstalled: () -> Boolean,
 ): SessionRoute {
     val cloudOnline = useCloud && networkAvailable
     return when {
         isVoiceEdit && !cloudOnline -> SessionRoute.RejectOfflineVoiceEdit
         cloudOnline && isGoogle -> SessionRoute.Gemini
         cloudOnline -> SessionRoute.Groq
-        modelInstalled -> SessionRoute.OfflineTranscribe
+        modelInstalled() -> SessionRoute.OfflineTranscribe
         else -> SessionRoute.OfflineCaptureForRetry
     }
 }
@@ -715,7 +716,7 @@ class DictationService : Service() {
             networkAvailable = isNetworkAvailable(),
             isGoogle = Prefs.provider(this).google,
             isVoiceEdit = selectedText != null,
-            modelInstalled = Engine.isModelInstalled(this),
+            modelInstalled = { Engine.isModelInstalled(this) },
         )
         if (route == SessionRoute.RejectOfflineVoiceEdit) {
             fail("Voice editing needs a connection. Selection unchanged.")
@@ -752,6 +753,7 @@ class DictationService : Service() {
             preparedGemini = PreparedGemini(provider, language, style, google, stream)
         }
 
+        s.trace?.let { it.allocStart = it.elapsed() }
         val audio = try {
             AudioRecord(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -873,7 +875,9 @@ class DictationService : Service() {
                 if (s.cancelled) continue
                 if (block === LIVE_INPUT_ENDED) {
                     if (stream != null && count > 0) {
-                        val hasAudioSpeech = stream.hasPartial || AudioEncoder.hasSpeech(blocks)
+                        val hasPartial = stream.hasPartial
+                        s.trace?.livePartial = if (hasPartial) 1 else 0
+                        val hasAudioSpeech = hasPartial || AudioEncoder.hasSpeech(blocks)
                         speechDetected = hasAudioSpeech
                         if (!hasAudioSpeech) {
                             stream.close()
@@ -925,7 +929,7 @@ class DictationService : Service() {
                 val outcome = TranscriptionCascade.run(
                     hasLive = activeStream != null,
                     hasGroq = groqKey.isNotBlank(),
-                    canOffline = selection == null && Engine.isModelInstalled(this),
+                    canOffline = { selection == null && Engine.isModelInstalled(this) },
                     isCancelled = { s.cancelled },
                     liveFailureCode = { activeStream?.failCode ?: 0 },
                     tryLive = {

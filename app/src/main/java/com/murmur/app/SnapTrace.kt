@@ -22,6 +22,7 @@ internal class SnapTrace(
     var posted = -1L
     var handoff = -1L
     @Volatile var worker = -1L
+    @Volatile var allocStart = -1L
     @Volatile var allocated = -1L
     @Volatile var startCall = -1L
     @Volatile var mic = -1L
@@ -32,6 +33,7 @@ internal class SnapTrace(
     @Volatile var released = -1L
     @Volatile var audioMs = -1L
     @Volatile var provider = 0
+    @Volatile var livePartial = -1
     @Volatile var liveEnd = -1L
     @Volatile var liveDone = -1L
     @Volatile var liveErr = 0
@@ -60,10 +62,10 @@ internal class SnapTrace(
     }
 
     fun row() = "idle=$idle cold=${if (cold) 1 else 0} detect=$detect checked=$checked launch=$launch " +
-        "create=$create ready=$ready worker=$worker allocated=$allocated startCall=$startCall mic=$mic " +
+        "create=$create ready=$ready worker=$worker allocStart=$allocStart allocated=$allocated startCall=$startCall mic=$mic " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=26 provider=$provider fallback=$fallback " +
-        "liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=27 provider=$provider fallback=$fallback " +
+        "livePartial=$livePartial liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
         "batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
         "offlineMode=$offlineMode audioMs=$audioMs " +
         "prepared=$prepared recognized=$recognized delivering=$delivering"

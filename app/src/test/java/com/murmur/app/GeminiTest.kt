@@ -72,6 +72,12 @@ class GeminiTest {
         assertEquals(12_000L, Gemini.batchTimeoutMs(40_000L, fallbackWithGroq = true))
         assertEquals(12_000L, Gemini.batchTimeoutMs(180_000L, fallbackWithGroq = true))
 
+        assertNull(Gemini.shortRetryMs(0L))
+        assertEquals(1_500L, Gemini.shortRetryMs(1L))
+        assertEquals(1_500L, Gemini.shortRetryMs(3_999L))
+        assertNull(Gemini.shortRetryMs(4_000L))
+        assertNull(Gemini.shortRetryMs(90_000L))
+
         assertEquals(3_000L, Gemini.liveFinishTimeoutMs(0L))
         assertEquals(3_200L, Gemini.liveFinishTimeoutMs(3_000L))
         assertEquals(4_000L, Gemini.liveFinishTimeoutMs(15_000L))

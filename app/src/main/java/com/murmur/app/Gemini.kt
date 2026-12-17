@@ -6,6 +6,7 @@ import java.nio.ByteOrder
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -48,6 +49,11 @@ internal object Gemini {
     const val ERR_BATCH_IO = 21
     const val ERR_BATCH_EMPTY = 22
     const val ERR_LIVE_NO_SPEECH = 23
+    const val ERR_LIVE_SHORT_TIMEOUT = 24
+
+    // Only abandon a short, stalled turn early. Preserve the normal budget once text arrives.
+    internal fun shortRetryMs(audioMs: Long): Long? =
+        if (audioMs in 1L until 4_000L) 1_500L else null
 
     internal fun batchTimeoutMs(audioMs: Long, fallbackWithGroq: Boolean = false): Long {
         val cap = if (fallbackWithGroq) MAX_FALLBACK_READ_TIMEOUT_MS else MAX_READ_TIMEOUT_MS
@@ -251,6 +257,7 @@ internal object Gemini {
         private var pendingSampleCount = 0
         private var socketReady = false
         @Volatile private var ended = false
+        private var endInputNs = 0L
         @Volatile var hasPartial = false
             private set
         @Volatile var failCode: Int = 0
@@ -409,6 +416,7 @@ internal object Gemini {
                     return false
                 }
                 if (!flushPendingLocked(socket)) return false
+                endInputNs = nowNs()
                 ended = true
                 if (!socket.send("""{"realtimeInput":{"activityEnd":{}}}""")) {
                     closeLocked(ERR_LIVE_SEND_FAILED)
@@ -418,14 +426,42 @@ internal object Gemini {
             }
         }
 
+        private fun awaitResult(startNs: Long, timeoutMs: Long): String? {
+            val left = TimeUnit.MILLISECONDS.toNanos(timeoutMs) - (nowNs() - startNs)
+            return try {
+                result.get(left.coerceAtLeast(0L), TimeUnit.NANOSECONDS)
+            } catch (_: TimeoutException) {
+                null
+            }
+        }
+
         fun finish(audioMs: Long = 0L): String {
             if (!endInput() && !result.isDone) return ""
-            val waitMs = finishTimeoutMs ?: liveFinishTimeoutMs(audioMs)
-            return try {
-                result.get(waitMs, TimeUnit.MILLISECONDS)
-            } catch (_: Exception) {
-                close(ERR_LIVE_FINISH_TIMEOUT)
-                ""
+            val startedNs = nowNs()
+            val retryMs = if (finishTimeoutMs == null && !hasPartial) shortRetryMs(audioMs) else null
+            try {
+                if (retryMs != null) {
+                    // Mic release overlaps the Live wait. Count from activityEnd, not finish().
+                    awaitResult(endInputNs, retryMs)?.let { return it }
+                    synchronized(stateLock) {
+                        if (result.isDone) return result.getNow("")
+                        // A late segment can arrive after the preview UI has stopped updating.
+                        val text = transcript.text()
+                        when {
+                            text.isBlank() -> closeLocked(ERR_LIVE_SHORT_TIMEOUT)
+                            Cleanup.isMissingInputReply(text) -> closeLocked(ERR_LIVE_NO_SPEECH)
+                            else -> Unit // Let the recognizer finish its revision.
+                        }
+                        if (result.isDone) return result.getNow("")
+                    }
+                }
+                awaitResult(startedNs, finishTimeoutMs ?: liveFinishTimeoutMs(audioMs))?.let { return it }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            return synchronized(stateLock) {
+                if (!result.isDone) closeLocked(ERR_LIVE_FINISH_TIMEOUT)
+                result.getNow("")
             }
         }
 

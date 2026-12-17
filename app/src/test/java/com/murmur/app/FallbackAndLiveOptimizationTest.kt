@@ -120,7 +120,7 @@ class FallbackAndLiveOptimizationTest {
             assertTrue(stream.endInput())
             factory.receive("""{"serverContent":{"$completion":true}}""")
             val out = TranscriptionCascade.run(
-                hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+                hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
                 tryLive = { stream.finish().let { it to it } },
                 liveFailureCode = { stream.failCode },
                 tryGeminiBatch = { error("Unexpected retry") },
@@ -159,7 +159,7 @@ class FallbackAndLiveOptimizationTest {
 
         // 1. Live succeeds -> never hits Gemini batch, Groq, or Offline.
         val liveWin = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { error("Unexpected disk access") }, isCancelled = { false },
             tryLive = { calls += "live"; "hello" to "Hello." },
             tryGeminiBatch = { calls += "batch"; "b" to "B" },
             tryGroq = { calls += "groq"; Triple("g", "G", "Groq") },
@@ -174,7 +174,7 @@ class FallbackAndLiveOptimizationTest {
         // 2. Live fails -> Gemini batch succeeds -> never hits Groq or Offline.
         calls.clear()
         val batchWin = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "hi" to "Hi." },
             tryGroq = { calls += "groq"; Triple("g", "G", "Groq") },
@@ -189,7 +189,7 @@ class FallbackAndLiveOptimizationTest {
         // 3. Live & Gemini fail -> Groq succeeds -> Offline NEVER loaded.
         calls.clear()
         val groqWin = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; throw Gemini.Failure(503) },
             tryGroq = { calls += "groq"; Triple("raw", "Clean text.", "Groq") },
@@ -211,7 +211,7 @@ class FallbackAndLiveOptimizationTest {
         var groqErr: Throwable? = null
 
         val offlineWin = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; throw Gemini.Failure(429) },
             tryGroq = { calls += "groq"; throw GroqClient.HttpException(503, "busy") },
@@ -231,7 +231,7 @@ class FallbackAndLiveOptimizationTest {
         calls.clear()
         unloaded = 0
         val allFailed = TranscriptionCascade.run(
-            hasLive = false, hasGroq = false, canOffline = true, isCancelled = { false },
+            hasLive = false, hasGroq = false, canOffline = { true }, isCancelled = { false },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; throw Gemini.Failure(500) },
             tryGroq = { calls += "groq"; Triple("", "", "") },
@@ -250,7 +250,7 @@ class FallbackAndLiveOptimizationTest {
         var cancelled = false
 
         val cancelledOut = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true,
+            hasLive = true, hasGroq = true, canOffline = { true },
             isCancelled = { cancelled },
             tryLive = { calls += "live"; cancelled = true; "" to "" },
             tryGeminiBatch = { calls += "batch"; "b" to "B" },
@@ -263,7 +263,7 @@ class FallbackAndLiveOptimizationTest {
         // Voice-edit (hasLive=false, canOffline=false) falls back from Gemini -> Groq only.
         calls.clear()
         val editOut = TranscriptionCascade.run(
-            hasLive = false, hasGroq = true, canOffline = false, isCancelled = { false },
+            hasLive = false, hasGroq = true, canOffline = { false }, isCancelled = { false },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; throw IOException("timeout") },
             tryGroq = { calls += "groq"; Triple("make shorter", "Short.", "Groq Edit") },
@@ -281,7 +281,7 @@ class FallbackAndLiveOptimizationTest {
         var batchCode = -1
 
         val out = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "" to "" },
             tryGroq = { calls += "groq"; Triple("g", "G", "Groq") },
@@ -314,7 +314,7 @@ class FallbackAndLiveOptimizationTest {
 
         // Live server fault (e.g. 1011) with Groq configured -> Groq runs before Gemini Batch.
         val groqFastWin = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
             liveFailureCode = { 1011 },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "b" to "B" },
@@ -330,7 +330,7 @@ class FallbackAndLiveOptimizationTest {
         // If Groq also fails on a Live server fault, Gemini Batch still runs before Offline.
         calls.clear()
         val batchBackupWin = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
             liveFailureCode = { 503 },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "raw" to "Gemini backup." },
@@ -346,7 +346,7 @@ class FallbackAndLiveOptimizationTest {
         // Non-server Live glitch (e.g. finish timeout) keeps Gemini Batch ahead of Groq.
         calls.clear()
         val geminiStillFirst = TranscriptionCascade.run(
-            hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+            hasLive = true, hasGroq = true, canOffline = { true }, isCancelled = { false },
             liveFailureCode = { Gemini.ERR_LIVE_FINISH_TIMEOUT },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "raw" to "Gemini kept first." },
@@ -441,6 +441,61 @@ class FallbackAndLiveOptimizationTest {
         assertTrue("Expected fast finish timeout, took ${elapsedMs}ms", elapsedMs < 1_000L)
         assertEquals(Gemini.ERR_LIVE_FINISH_TIMEOUT, hangingTurn.failCode)
         assertTrue(factory.lastSocket.cancelled.get())
+    }
+
+    @Test
+    fun shortStallRetriesOnceFromActivityEndAndIgnoresLateLiveResult() {
+        val clock = AtomicLong(1_000_000_000L)
+        val factory = FakeSocketFactory()
+        val session = Gemini.Session("test-key", Gemini.options(Language.Auto, true, emptyList()), socketFactory = factory)
+        val stream = session.stream(nowNs = clock::get) {}
+        factory.open()
+        factory.receive("""{"setupComplete":{}}""")
+        assertTrue(stream.endInput())
+        clock.addAndGet(1_500_000_000L)
+        var retries = 0
+        val out = TranscriptionCascade.run(
+            hasLive = true, hasGroq = true, canOffline = { error("Unexpected disk access") },
+            isCancelled = { false },
+            liveFailureCode = { stream.failCode },
+            tryLive = { stream.finish(2_000).let { it to it } },
+            tryGeminiBatch = {
+                retries++
+                assertTrue(factory.lastSocket.cancelled.get())
+                factory.receive("""{"serverContent":{"inputTranscription":{"text":"Late"},"turnComplete":true}}""")
+                "Hi" to "Hi."
+            },
+            tryGroq = { error("Unexpected Groq retry") },
+            tryOffline = { error("Unexpected offline retry") },
+        )
+        assertEquals(Gemini.ERR_LIVE_SHORT_TIMEOUT, stream.failCode)
+        assertEquals(1, retries)
+        assertEquals("Hi.", out.finalText)
+    }
+
+    @Test
+    fun shortTurnKeepsItsFullBudgetWhenTextArrivesBeforeOrAfterStop() {
+        for (beforeStop in listOf(true, false)) {
+            val clock = AtomicLong(0L)
+            val factory = FakeSocketFactory()
+            val session = Gemini.Session("test-key", Gemini.options(Language.Auto, true, emptyList()), socketFactory = factory)
+            val stream = session.stream(nowNs = clock::get) {}
+            factory.open()
+            factory.receive("""{"setupComplete":{}}""")
+            if (!beforeStop) assertTrue(stream.endInput())
+            factory.receive("""{"serverContent":{"inputTranscription":{"text":"Hi"}}}""")
+            if (beforeStop) assertTrue(stream.endInput())
+            clock.addAndGet(1_600_000_000L)
+            val final = java.util.concurrent.CompletableFuture.supplyAsync { stream.finish(2_000) }
+            try {
+                final.get(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                fail("A partial should keep the stream open for revisions")
+            } catch (_: java.util.concurrent.TimeoutException) {
+                factory.receive("""{"serverContent":{"inputTranscription":{"text":"Hi there."},"turnComplete":true}}""")
+            }
+            assertEquals("Hi there.", final.get(1, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(0, stream.failCode)
+        }
     }
 
     @Test

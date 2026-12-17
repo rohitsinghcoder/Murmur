@@ -75,10 +75,18 @@ jobs:
           work="$(mktemp -d)"
           trap 'rm -rf "$work"' EXIT
 
-          curl -fL -o "$work/plain.aar" \
-            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.2/sherpa-onnx-2.0.2.aar"
-          curl -fL -o "$work/qnn.apk" \
-            "https://huggingface.co/csukuangfj2/sherpa-onnx-apk/resolve/09728f4d11587dc56296a98dd4c90630b1203d6a/qnn-vad-asr-simulated-streaming/2.0.2/sherpa-onnx-2.0.2-qnn-arm64-v8a-simulated_streaming_asr-zh-SM8850_5-seconds-paraformer_zh_2023_03_28_int8.apk"
+          fetch() {
+            curl -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 "$@"
+          }
+          fetch -o "$work/qnn.apk" \
+            "https://huggingface.co/csukuangfj2/sherpa-onnx-apk/resolve/09728f4d11587dc56296a98dd4c90630b1203d6a/qnn-vad-asr-simulated-streaming/2.0.2/sherpa-onnx-2.0.2-qnn-arm64-v8a-simulated_streaming_asr-zh-SM8850_5-seconds-paraformer_zh_2023_03_28_int8.apk" &
+          qnn_pid=$!
+          fetch -o "$work/plain.aar" \
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.2/sherpa-onnx-2.0.2.aar" ||
+            fetch -H 'Accept: application/octet-stream' -o "$work/plain.aar" \
+              "https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/assets/766997436"
+          wait "$qnn_pid"
+          echo "6420cfb86c2ef8462dadd77b2202b7430487bdfb2bc715e9ce2864871209a80e  $work/plain.aar" | sha256sum -c -
           echo "02488c090b313ebde1ada9f127d9c9539ddfe742c20bc42f5698d13616eddd7a  $work/qnn.apk" | sha256sum -c -
 
           mkdir -p "$work/jni/arm64-v8a"

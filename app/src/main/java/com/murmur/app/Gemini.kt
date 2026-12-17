@@ -47,6 +47,7 @@ internal object Gemini {
     const val ERR_BATCH_INCOMPLETE = 20
     const val ERR_BATCH_IO = 21
     const val ERR_BATCH_EMPTY = 22
+    const val ERR_LIVE_NO_SPEECH = 23
 
     internal fun batchTimeoutMs(audioMs: Long, fallbackWithGroq: Boolean = false): Long {
         val cap = if (fallbackWithGroq) MAX_FALLBACK_READ_TIMEOUT_MS else MAX_READ_TIMEOUT_MS
@@ -149,7 +150,7 @@ internal object Gemini {
                 val part = parts.getJSONObject(i)
                 if (!part.optBoolean("thought")) append(part.optString("text"))
             }
-        }.trim()
+        }.trim().takeUnless(Cleanup::isMissingInputReply).orEmpty()
     }
 
     class Session(
@@ -250,6 +251,8 @@ internal object Gemini {
         private var pendingSampleCount = 0
         private var socketReady = false
         @Volatile private var ended = false
+        @Volatile var hasPartial = false
+            private set
         @Volatile var failCode: Int = 0
             private set
 
@@ -341,22 +344,30 @@ internal object Gemini {
                     if (result.isDone) return
                     if (content.has("inputTranscription")) {
                         transcript.accept(content)
-                        if (!ended) emitPartial = transcript.text()
+                        if (!ended) {
+                            val preview = transcript.text().takeUnless(Cleanup::isMissingInputReply).orEmpty()
+                            hasPartial = preview.isNotBlank()
+                            emitPartial = preview
+                        }
                     }
                     val turnDone = content.optBoolean("turnComplete")
                     val genDone = content.optBoolean("generationComplete")
-                    if (turnDone) {
-                        if (ended) {
-                            val finalText = transcript.text()
-                            if (finalText.isEmpty()) recordFailLocked(ERR_LIVE_EMPTY_RESULT)
-                            result.complete(finalText)
-                        } else {
-                            recordFailLocked(ERR_LIVE_PREMATURE_TURN)
-                            result.complete("")
-                        }
-                    } else if (genDone && ended) {
+                    if (turnDone && !ended) {
+                        recordFailLocked(ERR_LIVE_PREMATURE_TURN)
+                        result.complete("")
+                    } else if (ended && (turnDone || genDone)) {
                         val finalText = transcript.text()
-                        if (finalText.isNotEmpty()) result.complete(finalText)
+                        when {
+                            Cleanup.isMissingInputReply(finalText) -> {
+                                recordFailLocked(ERR_LIVE_NO_SPEECH)
+                                result.complete("")
+                            }
+                            finalText.isNotEmpty() -> result.complete(finalText)
+                            turnDone -> {
+                                recordFailLocked(ERR_LIVE_EMPTY_RESULT)
+                                result.complete("")
+                            }
+                        }
                     }
                 }
                 emitPartial?.let(partial)

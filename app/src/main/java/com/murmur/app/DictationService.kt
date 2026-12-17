@@ -91,7 +91,7 @@ internal object TranscriptionCascade {
         tryGeminiBatch: () -> Pair<String, String>,
         tryGroq: () -> Triple<String, String, String>,
         tryOffline: () -> Pair<String, String>,
-        preferGroqAfterLiveFailure: () -> Boolean = { false },
+        liveFailureCode: () -> Int = { 0 },
         onLiveDone: (ok: Boolean) -> Unit = {},
         onBatchFailure: (Throwable?) -> Unit = {},
         onGroqFailure: (Throwable?) -> Unit = {},
@@ -107,7 +107,9 @@ internal object TranscriptionCascade {
                 return CascadeOutcome(CascadeTier.Live, liveRaw, liveFinal, "Gemini Live")
             }
             onLiveDone(false)
-            groqFirst = hasGroq && preferGroqAfterLiveFailure()
+            val code = liveFailureCode()
+            if (code == Gemini.ERR_LIVE_NO_SPEECH) return CascadeOutcome()
+            groqFirst = hasGroq && isLiveServerFault(code)
         }
 
         var batchFailure: Throwable? = null
@@ -696,7 +698,6 @@ class DictationService : Service() {
         val style: CleanupStyle,
         val session: Gemini.Session,
         val stream: Gemini.Stream?,
-        val hadPartial: () -> Boolean,
     )
 
     private fun runSession(
@@ -743,14 +744,12 @@ class DictationService : Service() {
                 google.cancel()
                 return resetToIdle()
             }
-            var sawPartial = false
             val stream = if (provider == Provider.Live && selectedText == null) {
                 google.stream { partial ->
-                    if (partial.isNotBlank()) sawPartial = true
                     if (session === s && !s.cancelled) report { it.copy(partial = partial) }
                 }
             } else null
-            preparedGemini = PreparedGemini(provider, language, style, google, stream) { sawPartial }
+            preparedGemini = PreparedGemini(provider, language, style, google, stream)
         }
 
         val audio = try {
@@ -831,9 +830,7 @@ class DictationService : Service() {
         val language: Language
         val style: CleanupStyle
         val google: Gemini.Session
-        var sawPartial = false
         var stream: Gemini.Stream?
-        val hadPartial: () -> Boolean
 
         if (prestarted != null) {
             provider = prestarted.provider
@@ -841,7 +838,6 @@ class DictationService : Service() {
             style = prestarted.style
             google = prestarted.session
             stream = prestarted.stream
-            hadPartial = prestarted.hadPartial
         } else {
             PersonalMemory.load(this)
             provider = Prefs.provider(this)
@@ -853,10 +849,8 @@ class DictationService : Service() {
             s.google = google
             if (s.cancelled) return resetToIdle()
             stream = if (provider == Provider.Live && selection == null) google.stream { partial ->
-                if (partial.isNotBlank()) sawPartial = true
                 if (session === s && !s.cancelled) report { it.copy(partial = partial) }
             } else null
-            hadPartial = { sawPartial }
         }
         if (s.cancelled) {
             stream?.close()
@@ -879,7 +873,7 @@ class DictationService : Service() {
                 if (s.cancelled) continue
                 if (block === LIVE_INPUT_ENDED) {
                     if (stream != null && count > 0) {
-                        val hasAudioSpeech = hadPartial() || AudioEncoder.hasSpeech(blocks)
+                        val hasAudioSpeech = stream.hasPartial || AudioEncoder.hasSpeech(blocks)
                         speechDetected = hasAudioSpeech
                         if (!hasAudioSpeech) {
                             stream.close()
@@ -907,7 +901,7 @@ class DictationService : Service() {
             stopped = SystemClock.elapsedRealtime()
             val duration = count * 1000 / SAMPLE_RATE
             s.trace?.audioMs = duration
-            val hasAudioSpeech = hadPartial() || speechDetected ?: AudioEncoder.hasSpeech(blocks)
+            val hasAudioSpeech = speechDetected ?: (stream?.hasPartial == true || AudioEncoder.hasSpeech(blocks))
             if (s.micError != null || !hasAudioSpeech) {
                 error = s.micError ?: "Didn't catch any words"
             } else {
@@ -933,7 +927,7 @@ class DictationService : Service() {
                     hasGroq = groqKey.isNotBlank(),
                     canOffline = selection == null && Engine.isModelInstalled(this),
                     isCancelled = { s.cancelled },
-                    preferGroqAfterLiveFailure = { isLiveServerFault(activeStream?.failCode ?: 0) },
+                    liveFailureCode = { activeStream?.failCode ?: 0 },
                     tryLive = {
                         val liveRaw = activeStream!!.finish(duration)
                         s.trace?.let { it.liveDone = it.sinceStop() }

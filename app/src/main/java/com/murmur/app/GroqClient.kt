@@ -531,6 +531,7 @@ object GroqClient {
         text = stripAccidentalQuotes(raw, text)
         if (text.isEmpty()) return null
 
+        if (Cleanup.isMissingInputReply(text)) return null
         val rawLen = raw.trim().length
         if (text.length > rawLen * 2 + 80) return null
         if (ASSISTANT_REFUSAL.containsMatchIn(text) && !ASSISTANT_REFUSAL.containsMatchIn(raw)) return null
@@ -543,6 +544,7 @@ object GroqClient {
         if (text.isEmpty()) return null
         text = stripAccidentalQuotes(selectedText, text)
         if (text.isEmpty()) return null
+        if (Cleanup.isMissingInputReply(text)) return null
         if (ASSISTANT_REFUSAL.containsMatchIn(text)) return null
         if (text.length > selectedText.length * 4 + 400) return null
         return text
@@ -567,6 +569,7 @@ object GroqClient {
 
     /** Guards against classic Whisper silence hallucinations on very short / near-silent clips. */
     fun isLikelyHallucination(text: String, durationMs: Long, peakRms: Float): Boolean {
+        if (Cleanup.isMissingInputReply(text)) return true
         val norm = text.trim().lowercase().trimEnd('.', '!', '?', ',')
         if (norm.isEmpty()) return true
         if (norm.startsWith("subtitles by") || "amara.org" in norm || norm == "mbc news") return true

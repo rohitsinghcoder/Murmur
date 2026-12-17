@@ -6,6 +6,24 @@ package com.murmur.app
  * final transcript are tidied the same way, and tidying twice changes nothing.
  */
 object Cleanup {
+    // Match whole assistant replies only. A longer dictation may quote the error.
+    private const val MISSING_INPUT =
+        """(?:(?:the user|you) (?:did not|didn't) provide (?:any )?text|no text (?:was|has been) provided)"""
+    private const val TASK = """ to (?:process|transcribe|edit)"""
+    private const val INPUT_REQUEST =
+        """please (?:provide|send|enter) the text (?:that )?you(?: would|'d) like me to (?:work on|process|transcribe|edit)"""
+    private val missingInputReply = Regex(
+        """$MISSING_INPUT$TASK|$MISSING_INPUT(?:$TASK)? $INPUT_REQUEST|please provide the text you(?: would|'d) like me to work on""",
+    )
+    private val replySeparator = Regex("""[\s.,!?:;]+""")
+
+    internal fun isMissingInputReply(text: String): Boolean {
+        if (text.length !in 20..256) return false
+        val normalized = text.trim { it.isWhitespace() || it in "\"“”" }
+            .lowercase().replace('’', '\'').replace(replySeparator, " ").trim()
+        return missingInputReply.matches(normalized)
+    }
+
     // um, umm, uhm, uh, uhh, ah, ahh, aah, er, erm, hm, hmm, mm, with a comma on either side,
     // or a dash after it. "er" and "ah" are only filler on their own: the lookarounds keep
     // "err", "ahead" and similar words, and hyphenated "uh-huh", "uh-oh" and "mm-hmm", which

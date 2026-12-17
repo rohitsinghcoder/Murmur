@@ -101,6 +101,55 @@ class FallbackAndLiveOptimizationTest {
         }
     }
 
+    private val missingTextReply = "The user did not provide any text to process. " +
+        "Please provide the text you would like me to work on."
+
+    @Test
+    fun missingTextReplyNeverBecomesAPreviewOrTriggersAnotherTranscription() {
+        for (completion in listOf("generationComplete", "turnComplete")) {
+            val factory = FakeSocketFactory()
+            val options = Gemini.options(Language.English, smart = true, terms = emptyList())
+            val session = Gemini.Session("test-key", options, socketFactory = factory)
+            val previews = mutableListOf<String>()
+            val stream = session.stream(finishTimeoutMs = 100) { previews += it }
+            factory.open()
+            factory.receive("""{"setupComplete":{}}""")
+            factory.receive("""{"serverContent":{"inputTranscription":{"text":"$missingTextReply"}}}""")
+            assertFalse(stream.hasPartial)
+            assertTrue(previews.none { it.isNotBlank() })
+            assertTrue(stream.endInput())
+            factory.receive("""{"serverContent":{"$completion":true}}""")
+            val out = TranscriptionCascade.run(
+                hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
+                tryLive = { stream.finish().let { it to it } },
+                liveFailureCode = { stream.failCode },
+                tryGeminiBatch = { error("Unexpected retry") },
+                tryGroq = { error("Unexpected retry") },
+                tryOffline = { error("Unexpected retry") },
+                onBatchFailure = { fail("Unexpected retry") },
+            )
+            assertEquals(Gemini.ERR_LIVE_NO_SPEECH, stream.failCode)
+            assertEquals(CascadeOutcome(), out)
+        }
+    }
+
+    @Test
+    fun missingTextIsRejectedAcrossCloudProvidersButRealRequestsAreKept() {
+        val batch = JSONObject("""{"candidates":[{"finishReason":"STOP","content":{"parts":[
+            {"text":"The user did not provide any text to process.\n"},
+            {"text":"Please provide the text you’d like me to work on."}]}}]}""")
+        assertEquals("", Gemini.parse(batch))
+        assertTrue(GroqClient.isLikelyHallucination(missingTextReply, 5000, 0.2f))
+        assertNull(GroqClient.sanitizeLlmOutput("the instructions I recorded", missingTextReply))
+        assertNull(GroqClient.sanitizeVoiceEditOutput("The selected text", missingTextReply))
+        assertTrue(Cleanup.isMissingInputReply("NO TEXT WAS PROVIDED TO TRANSCRIBE."))
+        assertFalse(Cleanup.isMissingInputReply("Please provide the text for tomorrow's meeting."))
+        assertFalse(Cleanup.isMissingInputReply("Please send the text you'd like me to edit."))
+        assertFalse(Cleanup.isMissingInputReply("You didn't provide any text."))
+        assertFalse(Cleanup.isMissingInputReply("It says: $missingTextReply"))
+        assertFalse(Cleanup.isMissingInputReply("The user did not provide any text to process the order."))
+    }
+
     // ---- 4-tier fallback chain & zero-RAM offline guarantees ----
 
     @Test
@@ -266,7 +315,7 @@ class FallbackAndLiveOptimizationTest {
         // Live server fault (e.g. 1011) with Groq configured -> Groq runs before Gemini Batch.
         val groqFastWin = TranscriptionCascade.run(
             hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
-            preferGroqAfterLiveFailure = { isLiveServerFault(1011) },
+            liveFailureCode = { 1011 },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "b" to "B" },
             tryGroq = { calls += "groq"; Triple("raw", "Fast groq.", "Groq") },
@@ -282,7 +331,7 @@ class FallbackAndLiveOptimizationTest {
         calls.clear()
         val batchBackupWin = TranscriptionCascade.run(
             hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
-            preferGroqAfterLiveFailure = { isLiveServerFault(503) },
+            liveFailureCode = { 503 },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "raw" to "Gemini backup." },
             tryGroq = { calls += "groq"; throw GroqClient.HttpException(429, "limit") },
@@ -298,7 +347,7 @@ class FallbackAndLiveOptimizationTest {
         calls.clear()
         val geminiStillFirst = TranscriptionCascade.run(
             hasLive = true, hasGroq = true, canOffline = true, isCancelled = { false },
-            preferGroqAfterLiveFailure = { isLiveServerFault(Gemini.ERR_LIVE_FINISH_TIMEOUT) },
+            liveFailureCode = { Gemini.ERR_LIVE_FINISH_TIMEOUT },
             tryLive = { calls += "live"; "" to "" },
             tryGeminiBatch = { calls += "batch"; "raw" to "Gemini kept first." },
             tryGroq = { calls += "groq"; Triple("g", "G", "Groq") },

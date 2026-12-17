@@ -62,7 +62,7 @@ internal class SnapTrace(
     fun row() = "idle=$idle cold=${if (cold) 1 else 0} detect=$detect checked=$checked launch=$launch " +
         "create=$create ready=$ready worker=$worker allocated=$allocated startCall=$startCall mic=$mic " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=25 provider=$provider fallback=$fallback " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=26 provider=$provider fallback=$fallback " +
         "liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
         "batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
         "offlineMode=$offlineMode audioMs=$audioMs " +

@@ -1,6 +1,46 @@
 package com.murmur.app
 
 /**
+ * Unicode-aware word boundary and tokenization helpers matching Android ICU `\w` plus
+ * combining marks (e.g. Devanagari matras), ZWJ/ZWNJ joiners, curly apostrophes (`’`),
+ * and supplementary code points — with an ASCII fast path.
+ */
+internal object UnicodeWord {
+    fun isWordCodePoint(cp: Int): Boolean {
+        if (cp < 128) {
+            return (cp in 'a'.code..'z'.code) ||
+                (cp in 'A'.code..'Z'.code) ||
+                (cp in '0'.code..'9'.code) ||
+                cp == '_'.code
+        }
+        if (cp == 0x200C || cp == 0x200D) return true
+        if (Character.isLetterOrDigit(cp)) return true
+        return when (Character.getType(cp).toByte()) {
+            Character.NON_SPACING_MARK,
+            Character.COMBINING_SPACING_MARK,
+            Character.ENCLOSING_MARK,
+            Character.CONNECTOR_PUNCTUATION -> true
+            else -> false
+        }
+    }
+
+    fun isWordOrJoinerCodePoint(cp: Int): Boolean =
+        isWordCodePoint(cp) || cp == '\''.code || cp == '’'.code || cp == '-'.code
+
+    fun isWordCharBefore(text: CharSequence, index: Int) =
+        index > 0 && isWordCodePoint(Character.codePointBefore(text, index))
+
+    fun isWordCharAt(text: CharSequence, index: Int) =
+        index < text.length && isWordCodePoint(Character.codePointAt(text, index))
+
+    fun isWordOrJoinerBefore(text: CharSequence, index: Int) =
+        index > 0 && isWordOrJoinerCodePoint(Character.codePointBefore(text, index))
+
+    fun isWordOrJoinerAt(text: CharSequence, index: Int) =
+        index < text.length && isWordOrJoinerCodePoint(Character.codePointAt(text, index))
+}
+
+/**
  * Tidies a transcript before it is shown or typed: drops hesitation sounds like "um" and "uh".
  * Everything here is a pure function of the recognizer's text, so the live partial and the
  * final transcript are tidied the same way, and tidying twice changes nothing.
@@ -26,12 +66,6 @@ object Cleanup {
             .lowercase().replace('’', '\'').replace(replySeparator, " ").trim()
         return missingInputReply.matches(normalized)
     }
-
-    private fun isRegexWord(c: Char): Boolean =
-        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
-
-    private fun isWordOrJoiner(c: Char): Boolean =
-        isRegexWord(c) || c == '\'' || c == '-'
 
     private fun isRegexSpace(c: Char): Boolean =
         c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u000B' || c == '\u000C'
@@ -95,7 +129,7 @@ object Cleanup {
         while (idx >= 0) {
             val leftOk = idx == 0 || run {
                 val p = text[idx - 1]
-                !isRegexWord(p) && p != '\'' && p != '’' && p != '.' && p != '-'
+                !UnicodeWord.isWordCharBefore(text, idx) && p != '\'' && p != '’' && p != '.' && p != '-'
             }
             if (leftOk) {
                 val nextIdx = idx + 1
@@ -105,7 +139,7 @@ object Cleanup {
                     val n = text[nextIdx]
                     when {
                         isRegexSpace(n) || n == ',' || n == ';' || n == ':' || n == '?' || n == '!' || n == ')' || n == '"' -> true
-                        n == '.' -> nextIdx + 1 == len || !isRegexWord(text[nextIdx + 1])
+                        n == '.' -> nextIdx + 1 == len || !UnicodeWord.isWordCharAt(text, nextIdx + 1)
                         n == '\'' || n == '’' -> matchIContraction(text, nextIdx + 1, len)
                         else -> false
                     }
@@ -123,9 +157,9 @@ object Cleanup {
     private fun matchIContraction(text: String, pos: Int, len: Int): Boolean {
         if (pos >= len) return false
         return when (text[pos]) {
-            'm', 'd' -> pos + 1 == len || !isRegexWord(text[pos + 1])
-            'l' -> pos + 1 < len && text[pos + 1] == 'l' && (pos + 2 == len || !isRegexWord(text[pos + 2]))
-            'v' -> pos + 1 < len && text[pos + 1] == 'e' && (pos + 2 == len || !isRegexWord(text[pos + 2]))
+            'm', 'd' -> pos + 1 == len || !UnicodeWord.isWordCharAt(text, pos + 1)
+            'l' -> pos + 1 < len && text[pos + 1] == 'l' && (pos + 2 == len || !UnicodeWord.isWordCharAt(text, pos + 2))
+            'v' -> pos + 1 < len && text[pos + 1] == 'e' && (pos + 2 == len || !UnicodeWord.isWordCharAt(text, pos + 2))
             else -> false
         }
     }
@@ -140,10 +174,16 @@ object Cleanup {
         var copied = 0
         var i = 0
         while (i < len) {
-            if (isWordOrJoiner(text[i])) {
+            val cp = Character.codePointAt(text, i)
+            val step = Character.charCount(cp)
+            if (UnicodeWord.isWordOrJoinerCodePoint(cp)) {
                 val wStart = i
-                i++
-                while (i < len && isWordOrJoiner(text[i])) i++
+                i += step
+                while (i < len) {
+                    val ncp = Character.codePointAt(text, i)
+                    if (!UnicodeWord.isWordOrJoinerCodePoint(ncp)) break
+                    i += Character.charCount(ncp)
+                }
                 val wEnd = i
                 val wLen = wEnd - wStart
                 if (wLen in 1..3 && isStutterWord(text, wStart, wLen)) {
@@ -154,7 +194,7 @@ object Cleanup {
                         while (wsEnd < len && isRegexSpace(text[wsEnd])) wsEnd++
                         if (wsEnd + wLen <= len &&
                             text.regionMatches(wsEnd, text, wStart, wLen, ignoreCase = true) &&
-                            (wsEnd + wLen == len || !isWordOrJoiner(text[wsEnd + wLen]))
+                            (wsEnd + wLen == len || !UnicodeWord.isWordOrJoinerAt(text, wsEnd + wLen))
                         ) {
                             lastMatchEnd = wsEnd + wLen
                             scan = lastMatchEnd
@@ -170,7 +210,7 @@ object Cleanup {
                     }
                 }
             } else {
-                i++
+                i += step
             }
         }
         val out = sb ?: return text
@@ -206,24 +246,24 @@ object Cleanup {
         while (i + 3 < len) {
             val c = input[i]
             if ((c == 'u' || c == 'U' || c == 'm' || c == 'M') &&
-                (i == 0 || !isWordOrJoiner(input[i - 1]))
+                (i == 0 || !UnicodeWord.isWordOrJoinerBefore(input, i))
             ) {
                 val c1 = input[i + 1]
                 if (input[i + 2] == ' ') {
                     val matched = when {
                         (c == 'u' || c == 'U') && c1 == 'h' -> {
-                            (input.regionMatches(i + 3, "huh", 0, 3) && (i + 6 == len || !isRegexWord(input[i + 6]))) ||
-                                (input.regionMatches(i + 3, "oh", 0, 2) && (i + 5 == len || !isRegexWord(input[i + 5])))
+                            (input.regionMatches(i + 3, "huh", 0, 3) && (i + 6 == len || !UnicodeWord.isWordCharAt(input, i + 6))) ||
+                                (input.regionMatches(i + 3, "oh", 0, 2) && (i + 5 == len || !UnicodeWord.isWordCharAt(input, i + 5)))
                         }
                         (c == 'm' || c == 'M') && c1 == 'm' -> {
                             if (i + 4 < len && input[i + 3] == 'h' && input[i + 4] == 'm') {
                                 var k = i + 5
                                 while (k < len && input[k] == 'm') k++
-                                k == len || !isRegexWord(input[k])
+                                k == len || !UnicodeWord.isWordCharAt(input, k)
                             } else false
                         }
                         (c == 'u' || c == 'U') && c1 == 'm' -> {
-                            input.regionMatches(i + 3, "hum", 0, 3) && (i + 6 == len || !isRegexWord(input[i + 6]))
+                            input.regionMatches(i + 3, "hum", 0, 3) && (i + 6 == len || !UnicodeWord.isWordCharAt(input, i + 6))
                         }
                         else -> false
                     }
@@ -235,7 +275,7 @@ object Cleanup {
                     }
                 }
             }
-            i++
+            i += if (c.code < 0xD800) 1 else Character.charCount(Character.codePointAt(input, i))
         }
         return chars?.let(::String) ?: input
     }
@@ -275,8 +315,8 @@ object Cleanup {
             }
             'm', 'M' -> {
                 // (?<!\d\s?)[Mm]m+
-                if (start >= 1 && text[start - 1] in '0'..'9') return -1
-                if (start >= 2 && isRegexSpace(text[start - 1]) && text[start - 2] in '0'..'9') return -1
+                if (start >= 1 && Character.isDigit(Character.codePointBefore(text, start))) return -1
+                if (start >= 2 && isRegexSpace(text[start - 1]) && Character.isDigit(Character.codePointBefore(text, start - 1))) return -1
                 val mStart = k
                 while (k < len && text[k] == 'm') k++
                 if (k > mStart) k else -1
@@ -284,7 +324,7 @@ object Cleanup {
             else -> -1
         }
         if (end < 0) return -1
-        return if (end == len || !isWordOrJoiner(text[end])) end else -1
+        return if (end == len || !UnicodeWord.isWordOrJoinerAt(text, end)) end else -1
     }
 
     fun removeFillers(input: String): String {
@@ -321,7 +361,7 @@ object Cleanup {
             val firstChar = text[s]
             val camelCase = s + 1 < segEnd && text[s + 1].isUpperCase()
             val capitalizeFirst = (startsSentence || (opensClause && fillerCapitalized)) && !camelCase
-            val outFirst = if (capitalizeFirst) firstChar.uppercaseChar() else firstChar
+            val outFirst = if (capitalizeFirst && !firstChar.isSurrogate()) firstChar.uppercaseChar() else firstChar
             val closesQuote = outFirst == '"' && quotes % 2 == 1
             if (!opensClause && !isCloser(outFirst) && outFirst != '”' && !closesQuote) {
                 sb.append(' ')
@@ -336,7 +376,7 @@ object Cleanup {
             val c = text[i]
             if ((c == 'u' || c == 'U' || c == 'a' || c == 'A' || c == 'e' || c == 'E' ||
                     c == 'h' || c == 'H' || c == 'm' || c == 'M') &&
-                (i == 0 || !isWordOrJoiner(text[i - 1]))
+                (i == 0 || !UnicodeWord.isWordOrJoinerBefore(text, i))
             ) {
                 val wEnd = matchFillerWord(text, i, len)
                 if (wEnd > 0) {
@@ -375,7 +415,7 @@ object Cleanup {
                     }
                 }
             }
-            i++
+            i += if (c.code < 0xD800) 1 else Character.charCount(Character.codePointAt(text, i))
         }
 
         val sb = out ?: return text

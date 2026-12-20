@@ -148,8 +148,9 @@ class OptimizationVerificationTest {
         )
         assertEquals("Fallback transcript.", Gemini.parse(fallbackJson))
 
-        val multiPart = JSONObject("""{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Hello"},{"text":"world."}]}}]}""")
+        val multiPart = JSONObject("""{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"Hello"},{"text":" world."}]}}]}""")
         assertEquals("Hello world.", Gemini.parse(multiPart))
+        assertEquals("OpenAI", Gemini.parse(JSONObject(multiPart.toString().replace("Hello", "Open").replace(" world.", "AI"))))
     }
 
     @Test

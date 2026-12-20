@@ -208,62 +208,29 @@ private fun PrivateTranscript(text: String) {
 
 @Composable
 private fun Meter(previewLevels: List<Float>?, modifier: Modifier) {
-    val animate = remember { ValueAnimator.areAnimatorsEnabled() }
-    val targets = remember { FloatArray(9) }
-    val smoothed = remember { FloatArray(9) }
-    var phase by remember { mutableFloatStateOf(0f) }
-    var frameTick by remember { mutableLongStateOf(0L) }
-
-    if (previewLevels != null) {
-        for (i in 0..8) {
-            targets[i] = previewLevels.getOrNull(previewLevels.lastIndex - 8 + i) ?: 0f
-        }
-    } else {
+    var recent by remember { mutableStateOf(emptyList<Float>()) }
+    if (previewLevels == null) {
         LaunchedEffect(Unit) {
-            Murmur.audioLevel.collect { level ->
-                for (i in 0 until 8) targets[i] = targets[i + 1]
-                targets[8] = level
-                if (!animate) {
-                    targets.copyInto(smoothed)
-                    frameTick++
-                }
-            }
+            Murmur.meterTicks.collect { recent = (recent + it).takeLast(9) }
         }
     }
-
-    LaunchedEffect(animate) {
-        if (!animate) {
-            targets.copyInto(smoothed)
-            frameTick++
-            return@LaunchedEffect
-        }
-        var lastNs = 0L
-        val twoPi = (2.0 * Math.PI).toFloat()
-        while (true) {
-            withFrameNanos { now ->
-                val dt = if (lastNs == 0L) 0.016f else ((now - lastNs) * 1e-9f).coerceIn(0.001f, 0.05f)
-                lastNs = now
-                phase = (phase + dt * twoPi / 1.3f) % twoPi
-                val alpha = (1f - kotlin.math.exp(-dt * 18f)).coerceIn(0f, 1f)
-                for (i in 0..8) {
-                    smoothed[i] += (targets[i] - smoothed[i]) * alpha
-                }
-                frameTick = now
-            }
-        }
+    val levels = previewLevels ?: recent
+    val animate = remember { ValueAnimator.areAnimatorsEnabled() }
+    val phase = if (animate) rememberInfiniteTransition(label = "Wave").animateFloat(
+        0f, (2 * Math.PI).toFloat(),
+        infiniteRepeatable(tween(1300, easing = LinearEasing)), label = "Ripple",
+    ) else null
+    val samples = List(9) { index ->
+        animateFloatAsState(levels.getOrNull(levels.lastIndex - 8 + index) ?: 0f,
+            spring(dampingRatio = .95f, stiffness = 650f), label = "Level $index")
     }
-
     Canvas(modifier) {
-        @Suppress("UNUSED_EXPRESSION")
-        frameTick
         val step = size.width / 9
-        val amp = smoothed[8]
-        val curPhase = if (animate) phase else 0f
-        val stroke = minOf(step * .62f, 3.dp.toPx())
         repeat(9) { index ->
-            val h = size.height * meterHeight(index, smoothed[index], amp, curPhase)
+            val h = size.height * meterHeight(index, samples[index].value, samples.last().value, phase?.value ?: 0f)
             val x = step * (index + .5f)
-            drawLine(coral, Offset(x, center.y - h), Offset(x, center.y + h), stroke, StrokeCap.Round)
+            drawLine(coral, Offset(x, center.y - h), Offset(x, center.y + h),
+                minOf(step * .62f, 3.dp.toPx()), StrokeCap.Round)
         }
     }
 }

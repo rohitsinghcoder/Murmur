@@ -23,10 +23,6 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
-    androidResources {
-        localeFilters += "en"
-    }
-
     buildTypes {
         release {
             isMinifyEnabled = true

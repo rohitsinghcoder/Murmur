@@ -49,6 +49,31 @@ internal class SnapTrace(
     @Volatile var delivering = -1L
     @Volatile var copied = -1L
 
+    private val persistLock = Any()
+    private var expectingRelease = false
+    private var releaseDone = false
+    private var persisted = false
+    private var pendingPersist: (() -> Unit)? = null
+
+    fun expectRelease() {
+        synchronized(persistLock) {
+            expectingRelease = true
+        }
+    }
+
+    fun markReleased() {
+        val action = synchronized(persistLock) {
+            releaseDone = true
+            val pending = pendingPersist
+            if (pending != null && !persisted) {
+                persisted = true
+                pendingPersist = null
+                pending
+            } else null
+        }
+        action?.invoke()
+    }
+
     fun elapsed(now: Long = SystemClock.uptimeMillis()) = (now - press).coerceIn(0L, 60000L)
     @Synchronized
     fun finish(event: Long, received: Long) {
@@ -72,10 +97,30 @@ internal class SnapTrace(
         "offlineMode=$offlineMode audioMs=$audioMs " +
         "prepared=$prepared recognized=$recognized delivering=$delivering"
 
+    /**
+     * Persists this trace sample once without blocking the UI thread. When HAL audio release is
+     * still overlapping transcription ([expectRelease] called and [markReleased] not yet reached),
+     * defers snapshotting [row] until [markReleased] so `released` is recorded accurately.
+     */
     fun persist(app: Context) {
-        val sample = row()
         val appCtx = app.applicationContext ?: app
-        DictationService.diskPool.execute { runCatching { save(appCtx, sample) } }
+        persistWith { sample ->
+            DictationService.diskPool.execute { runCatching { save(appCtx, sample) } }
+        }
+    }
+
+    internal fun persistWith(sink: (String) -> Unit) {
+        val runNow = synchronized(persistLock) {
+            if (persisted) return
+            if (expectingRelease && !releaseDone) {
+                pendingPersist = { sink(row()) }
+                false
+            } else {
+                persisted = true
+                true
+            }
+        }
+        if (runNow) sink(row())
     }
 
     companion object {

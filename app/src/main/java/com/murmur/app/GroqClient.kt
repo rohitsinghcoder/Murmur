@@ -32,19 +32,25 @@ data class QuotaStatus(
 )
 
 /**
- * Fast-path gate that skips the Hop-2 cloud LLM cleanup round-trip (~300-900 ms) when Whisper's
- * transcript is already short, clean English with zero fillers, stutters, or spoken edit/format cues.
+ * Conservative fast-path gate that skips the Hop-2 cloud LLM cleanup round-trip (~300-900 ms) ONLY
+ * when Whisper's transcript is clearly clean short English with zero fillers, self-corrections,
+ * stutters, non-ASCII scripts, clause punctuation, or spoken edit/format cues.
  */
 internal object CleanupGate {
     private val EDIT_OR_FORMAT_CUE = Regex(
-        """\b(?:scratch that|no wait|wait no|actually|i mean|never mind|sorry|correction|instead|rather|new line|new paragraph|bullet point|comma|period|question mark|exclamation)\b""",
+        """\b(?:scratch that|no wait|wait no|actually|i mean|meant|never mind|nevermind|sorry|correction|instead|rather|new line|new paragraph|bullet point|comma|period|question mark|exclamation|wait|oops|nope|undo|strike that|forget that|ignore that|change that|delete that|remove that|make that|no|not|nah|nahi|nahin|nai|mat|ruko|arre|matlab|balki|chodo|chhodo|galat)\b""",
         RegexOption.IGNORE_CASE,
     )
     private val DISCOURSE_FILLER = Regex(
-        """\b(?:um+|uh+|er+m?|ah+|hmm+|like|you know|basically|literally|kind of|sort of)\b""",
+        """\b(?:um+|uh+|er+m?|ah+|hmm+|like|you know|basically|literally|kind of|sort of|well)\b""",
         RegexOption.IGNORE_CASE,
     )
-    private val REPEATED_WORD = Regex("""\b(\w+)\s+\1\b""", RegexOption.IGNORE_CASE)
+    private val EXTRA_ENGLISH_REPLY_WORDS = setOf(
+        "sounds", "awesome", "perfect", "alright", "agreed", "definitely", "absolutely",
+        "exactly", "correct", "looks", "works", "heading", "almost", "hello", "hey",
+        "bye", "cool", "great", "fine", "nice", "yes", "yeah", "ok", "okay", "sure",
+        "thanks", "thank", "please", "got", "done", "sent", "checking", "running",
+    )
 
     fun shouldSkipLlmCleanup(
         rawWhisperText: String,
@@ -53,25 +59,50 @@ internal object CleanupGate {
         beforeCursor: String?,
         hasSelectedText: Boolean,
     ): Boolean {
-        if (hasSelectedText || style != CleanupStyle.Smart) return false
+        if (hasSelectedText || style != CleanupStyle.Smart || language != Language.English) return false
         val trimmed = rawWhisperText.trim()
         if (trimmed.isEmpty()) return true
-        val maxWords = if (language == Language.English) 7 else 3
-        var words = 0
-        var inWord = false
+        // Reject non-ASCII scripts (e.g. Devanagari), dashes/ellipses, and internal clause punctuation
+        // that frequently signal spoken self-corrections ("Tuesday, no, Thursday.").
+        if ("..." in trimmed || "--" in trimmed) return false
         for (i in 0 until trimmed.length) {
-            if (trimmed[i].isWhitespace()) inWord = false
-            else if (!inWord) {
-                inWord = true
-                words++
-                if (words > maxWords) return false
+            val c = trimmed[i]
+            if (c.code >= 128 && c != '’') return false
+            if (c == ',' || c == ';' || c == ':' || c == '(' || c == ')' || c == '[' || c == ']' || c == '/') {
+                return false
+            }
+        }
+        val maxWords = 7
+        var words = 0
+        var englishWords = 0
+        var prevWord: String? = null
+        var i = 0
+        val len = trimmed.length
+        while (i < len) {
+            while (i < len && trimmed[i].isWhitespace()) i++
+            if (i >= len) break
+            val start = i
+            while (i < len && !trimmed[i].isWhitespace()) i++
+            words++
+            if (words > maxWords) return false
+            val token = trimmed.substring(start, i)
+                .trim { ch -> !(ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '\'' || ch == '’') }
+                .replace('’', '\'')
+                .lowercase()
+            if (token.isNotEmpty()) {
+                if (token == prevWord) return false
+                prevWord = token
+                if (token in EXTRA_ENGLISH_REPLY_WORDS || PersonalMemory.isCommonEnglishWord(token)) {
+                    englishWords++
+                }
             }
         }
         if (words == 0) return true
-        if ("..." in trimmed || "--" in trimmed) return false
+        // Require clearly English words so transliterated non-English / Hinglish ("kal nahi aaj")
+        // never bypasses LLM Smart cleanup even when language is set to English.
+        if (englishWords * 2 < words) return false
         if (EDIT_OR_FORMAT_CUE.containsMatchIn(trimmed)) return false
         if (DISCOURSE_FILLER.containsMatchIn(trimmed)) return false
-        if (REPEATED_WORD.containsMatchIn(trimmed)) return false
         // If continuing mid-sentence after cursor text, let the LLM handle continuation casing.
         val prevChar = beforeCursor?.trimEnd()?.lastOrNull()
         if (prevChar != null && prevChar !in ".!?\n:") return false
@@ -168,10 +199,10 @@ object GroqClient {
 
         fun cancel() {
             cancelled = true
-            val calls = activeCalls.toList()
+            val calls = ArrayList(activeCalls)
             activeCalls.clear()
             for (c in calls) runCatching { c.cancel() }
-            val conns = activeConns.toList()
+            val conns = ArrayList(activeConns)
             activeConns.clear()
             for (c in conns) runCatching { c.disconnect() }
         }
@@ -331,7 +362,7 @@ object GroqClient {
                 val arr = JSONObject(body).optJSONArray("data")
                 if (arr != null) {
                     for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.optString("id")?.let { ids += it }
+                        arr.optJSONObject(i)?.optStringOrNull("id")?.let { ids += it }
                     }
                 }
                 val hasWhisper = STT_MODEL_ACCURATE in ids || STT_MODEL_FAST in ids
@@ -444,7 +475,8 @@ object GroqClient {
                 val now = safeNowMs()
                 lastNetworkTouchMs.set(now)
                 cooldownUntilMs.remove(model)
-                val rawText = JSONObject(body).optString("text", "").trim()
+                val rawText = JSONObject(body).optStringOrNull("text")?.trim()
+                    ?: throw IllegalStateException("Invalid STT response from $model")
                 val text = if (isLikelyHallucination(rawText, audio.durationMs, audio.peakRms)) "" else rawText
                 val remaining = resp.header("x-ratelimit-remaining-requests")?.toIntOrNull()
                 if (remaining != null) {
@@ -650,11 +682,14 @@ object GroqClient {
                     }
                 }
                 val choice = JSONObject(body).optJSONArray("choices")?.optJSONObject(0)
-                // Guard against silent mid-transcript truncation when max_completion_tokens is hit.
-                if (choice?.optString("finish_reason") == "length") {
-                    throw IllegalStateException("Truncated LLM output from ${spec.model}")
+                    ?: throw IllegalStateException("Invalid LLM response from ${spec.model}")
+                // Require complete output ("stop") so truncated/filtered responses never replace user text.
+                val finishReason = choice.optStringOrNull("finish_reason")
+                if (finishReason != "stop") {
+                    throw IllegalStateException("Incomplete LLM output from ${spec.model} ($finishReason)")
                 }
-                val content = choice?.optJSONObject("message")?.optString("content", "").orEmpty()
+                val content = choice.optJSONObject("message")?.optStringOrNull("content")
+                    ?: throw IllegalStateException("Invalid output from ${spec.model}")
                 val cleaned = validator(content)
                     ?: throw IllegalStateException("Invalid output from ${spec.model}")
                 return CleanupResult(text = cleaned, model = spec.model, ms = now - t0)
@@ -855,7 +890,7 @@ object GroqClient {
 
     private fun extractErrorMessage(body: String): String? =
         runCatching {
-            JSONObject(body).optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
+            JSONObject(body).optJSONObject("error")?.optStringOrNull("message")?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
     internal class HttpException(

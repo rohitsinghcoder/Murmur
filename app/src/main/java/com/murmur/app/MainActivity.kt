@@ -89,7 +89,10 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
     SideEffect { onHomeVisible(page == Page.Home && !waiting && !retrying) }
     val provider = remember(page) { Prefs.provider(ctx) }
     val model by ModelInstaller.status.collectAsState()
-    val configured = remember(page, model) { if (provider == Provider.Offline) Engine.isModelInstalled(ctx) else Prefs.useCloud(ctx) }
+    val keyRev by Prefs.keyRevision.collectAsState()
+    val configured = remember(page, model, keyRev) {
+        if (provider == Provider.Offline) Engine.isModelInstalled(ctx) else Prefs.useCloud(ctx)
+    }
     val imm = remember { ctx.getSystemService(InputMethodManager::class.java) }
     val keyboard = remember(resume) { imm.enabledInputMethodList.any { it.packageName == ctx.packageName } }
     val snackbar = remember { SnackbarHostState() }
@@ -132,9 +135,18 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
+            Prefs.warmCache(ctx.applicationContext)
             History.load(ctx.applicationContext)
             PersonalMemory.load(ctx.applicationContext)
             DictationService.refreshPendingRetry(ctx.applicationContext)
+        }
+    }
+    LaunchedEffect(resume, provider) {
+        if (provider != Provider.Offline) {
+            val st = Prefs.keyStatus(ctx, provider)
+            if (st == KeyStatus.Unknown || st == KeyStatus.Failed) {
+                withContext(Dispatchers.IO) { Prefs.apiKey(ctx.applicationContext, provider) }
+            }
         }
     }
     LaunchedEffect(waiting, state.phase, state.error) {

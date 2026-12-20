@@ -11,13 +11,14 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.BufferedWriter
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 @Immutable
 data class Dictation(
@@ -73,7 +74,6 @@ object History {
     }
 
     private val appLabelCache = ConcurrentHashMap<String, String>()
-    private val rewritePending = AtomicBoolean(false)
 
     private fun file(ctx: Context) = File((ctx.applicationContext ?: ctx).filesDir, "history.jsonl")
 
@@ -143,21 +143,24 @@ object History {
         }
     }
 
-    @Synchronized
     fun add(ctx: Context, text: String, audioMs: Long, appPackage: String?, source: String? = null) {
         val appCtx = ctx.applicationContext ?: ctx
+        addResolved(appCtx, text, audioMs, appPackage?.let { appLabel(appCtx, it) }, source)
+    }
+
+    @Synchronized
+    internal fun addResolved(appCtx: Context, text: String, audioMs: Long, appLabel: String?, source: String?) {
         load(appCtx)
         val now = System.currentTimeMillis()
         // Ids must be unique ([delete] goes by id), even for two entries in the same millisecond.
         val id = maxOf(now, (_items.value.firstOrNull()?.id ?: 0) + 1)
-        val entry = Dictation(id, text, now, audioMs, appPackage?.let { appLabel(appCtx, it) }, source)
+        val entry = Dictation(id, text, now, audioMs, appLabel, source)
         _items.update { listOf(entry) + it }
         if (_items.value.size > MAX_ITEMS * 11 / 10) {
             _items.update { it.take(MAX_ITEMS) }
             rewrite(appCtx)
         } else {
-            val line = toJson(entry) + "\n"
-            write { file(appCtx).appendText(line) }
+            write { file(appCtx).appendText(toJson(entry) + "\n") }
         }
     }
 
@@ -197,35 +200,37 @@ object History {
         // A later load() must not read back the file before it is deleted.
         _loaded.value = true
         readFailed = false
-        write { file(appCtx).delete() }
+        write {
+            val f = file(appCtx)
+            f.delete()
+            File(f.parentFile, f.name + ".tmp").delete()
+        }
     }
 
-    /**
-     * Replaces the file with the current list, atomically and off the UI thread.
-     * Coalesces rapid mutations and streams JSON lines directly through a buffered writer
-     * (zero main-thread serialization of 5,000 entries and no giant intermediate String/ByteArray).
-     */
+    // Enqueue under the same monitor as add/clear. Only capture the immutable list here.
     private fun rewrite(ctx: Context) {
         if (readFailed) return
         val appCtx = ctx.applicationContext ?: ctx
-        if (!rewritePending.compareAndSet(false, true)) return
-        write {
-            rewritePending.set(false)
-            if (readFailed) return@write
-            val snapshot = _items.value
-            val f = file(appCtx)
-            val tmp = File(f.parentFile, f.name + ".tmp")
+        val snapshot = _items.value
+        write { writeSnapshot(file(appCtx), snapshot) }
+    }
+
+    internal fun writeSnapshot(f: File, snapshot: List<Dictation>) {
+        val tmp = File(f.parentFile, f.name + ".tmp")
+        try {
             FileOutputStream(tmp).use { fos ->
                 BufferedWriter(OutputStreamWriter(fos, Charsets.UTF_8), 16 * 1024).use { writer ->
-                    for (i in snapshot.size - 1 downTo 0) {
+                    for (i in snapshot.indices.reversed()) {
                         writer.write(toJson(snapshot[i]))
-                        writer.write('\n'.code)
+                        writer.newLine()
                     }
                     writer.flush()
+                    fos.fd.sync()
                 }
-                fos.fd.sync()
             }
-            if (!tmp.renameTo(f)) tmp.delete()
+            Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            tmp.delete()
         }
     }
 

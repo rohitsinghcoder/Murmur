@@ -69,7 +69,7 @@ object Numbers {
     }
 
     private fun isWordChar(c: Char): Boolean =
-        (c in 'a'..'z') || (c in 'A'..'Z') || c == '\''
+        c.isSurrogate() || (c != '-' && UnicodeWord.isWordOrJoinerCodePoint(c.code))
 
     /** Zero-allocation lookup for units (0..9), teens (10..19), tens (20..90); returns -1 if none. */
     private fun smallValue(s: String, start: Int, end: Int): Int {

@@ -34,6 +34,9 @@ internal fun protectedField(type: Int, options: Int): Boolean {
     }
 }
 
+internal fun isEditableSelectionAllowed(provider: Provider, selected: String?): Boolean =
+    !selected.isNullOrBlank() && (!provider.google || !Gemini.isOversizedSourceText(selected))
+
 internal class KeyboardSessionGuard {
     var generation: Int = 0
         private set
@@ -348,6 +351,7 @@ class MurmurKeyboard : InputMethodService() {
                 readSelection = { connection.getSelectedText(0)?.toString() },
             )
             if (edit && selected == null) return@launch
+            if (edit && !isEditableSelectionAllowed(Prefs.provider(this@MurmurKeyboard), selected)) return@launch
             owner = true
             if (DictationService.instance?.listen(appPackage = pkg, selectedText = selected) { text ->
                     if (!guard.canCommit(

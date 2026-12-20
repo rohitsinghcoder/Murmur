@@ -782,13 +782,13 @@ object PersonalMemory {
         val out = ArrayList<String>(16)
         var i = 0
         while (i < len) {
-            while (i < len && !text[i].isLetterOrDigit()) i++
+            while (i < len && !Character.isLetterOrDigit(text.codePointAt(i))) {
+                i += Character.charCount(text.codePointAt(i))
+            }
             if (i >= len) break
             val start = i
-            i++
-            while (i < len) {
-                val c = text[i]
-                if (c.isLetterOrDigit() || c == '\'' || c == '’' || c == '-') i++ else break
+            while (i < len && UnicodeWord.isWordOrJoinerAt(text, i)) {
+                i += Character.charCount(text.codePointAt(i))
             }
             var s = start
             var e = i
@@ -861,7 +861,9 @@ object PersonalMemory {
     }
 
     private fun isBoundaryWordChar(c: Char): Boolean =
-        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_' || c == '\'' || c == '-'
+        c.isSurrogate() || UnicodeWord.isWordOrJoinerCodePoint(c.code)
+
+    internal fun isCommonEnglishWord(word: String) = word in COMMON_WORDS
 
     private fun lowerFast(c: Char): Char =
         if (c in 'A'..'Z') (c.code or 0x20).toChar() else c.lowercaseChar()

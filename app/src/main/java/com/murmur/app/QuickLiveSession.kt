@@ -20,17 +20,23 @@ import kotlinx.coroutines.flow.first
 internal class LiveAlertControls(private val token: String) {
     @Volatile var cancelled = false
         private set
+    @Volatile var closed = false
+        private set
     @Volatile var copyRequested = false
         private set
     @Volatile var copied = false
         private set
 
-    @Synchronized fun accepts(identifier: String?) = !cancelled && identifier == token
+    @Synchronized fun accepts(identifier: String?) = !cancelled && !closed && identifier == token
 
     @Synchronized fun requestFinish(phase: Phase): Boolean {
-        if (cancelled || copyRequested || phase != Phase.Listening) return false
+        if (cancelled || closed || copyRequested || phase != Phase.Listening) return false
         copyRequested = true
         return true
+    }
+
+    @Synchronized fun close() {
+        closed = true
     }
 
     @Synchronized fun cancel() {
@@ -79,6 +85,9 @@ internal class QuickLiveSession(
     private val finishAction = service.packageName + ".FINISH_QUICK"
     private val cancelAction = service.packageName + ".CANCEL_QUICK"
     private val cancelIntent by lazy { action(cancelAction) }
+    private val stateLock = Any()
+    private var closed = false
+    private var boundSessionId = 0L
     private var job: Job? = null
     private var registered = false
     private var posted = false
@@ -88,7 +97,14 @@ internal class QuickLiveSession(
     @Volatile private var startElapsed = 0L
     @Volatile private var stoppedDuration: Long? = null
     private val actions = LiveAlertControls(token)
-    val detached get() = recorder == null
+    val detached get() = synchronized(stateLock) { !closed && recorder == null }
+
+    fun bindServiceSession(sessionId: Long) {
+        synchronized(stateLock) { boundSessionId = sessionId }
+    }
+
+    fun ownsSession(sessionId: Long): Boolean =
+        synchronized(stateLock) { !closed && boundSessionId != 0L && boundSessionId == sessionId }
 
     private val controls = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -132,10 +148,14 @@ internal class QuickLiveSession(
                     delay(pause)
                     LiveAlerts.promoted(service, LiveAlerts.RECORDING)
                 }
-                if (!promoted || actions.cancelled || Murmur.state.value.recordingStartedAt != started ||
+                if (!promoted || actions.cancelled || actions.copyRequested ||
+                    Murmur.state.value.recordingStartedAt != started ||
                     Murmur.state.value.phase != Phase.Listening ||
                     recorder?.releaseToAlert() != true) return@launch
-                recorder = null
+                synchronized(stateLock) {
+                    if (closed) return@launch
+                    recorder = null
+                }
                 SnapMetrics.markHandoff(SystemClock.uptimeMillis())
                 trace?.let { it.handoff = it.elapsed() }
                 var end = Murmur.state.first { it.recordingStartedAt != started || it.phase != Phase.Listening }
@@ -157,13 +177,22 @@ internal class QuickLiveSession(
     }
 
     fun close() {
-        if (service.liveSession !== this) return
-        service.liveSession = null
+        val wasDetached: Boolean
+        val activity: QuickDictateActivity?
+        synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            actions.close()
+            wasDetached = recorder == null
+            activity = recorder
+            // Failed promotion still delivers through session::deliver to this activity.
+        }
+        if (service.liveSession === this) service.liveSession = null
         job?.cancel()
         if (registered) service.unregisterReceiver(controls)
         if (posted) service.finishLiveAlert(confirmCopy)
-        if (detached) trace?.persist(service.applicationContext)
-        recorder?.showRecorderControls()
+        if (wasDetached) trace?.persist(service.applicationContext)
+        activity?.showRecorderControls()
     }
 
     fun finish(eventMs: Long = -1L): String {
@@ -175,19 +204,37 @@ internal class QuickLiveSession(
     fun finishFromBridge(eventMs: Long = -1L): String = finishUnlocked(eventMs)
 
     private fun finishUnlocked(eventMs: Long): String {
-        if (!actions.requestFinish(Murmur.state.value.phase)) return "already_finishing"
+        val targetSessionId: Long
+        val activityToNotify: QuickDictateActivity?
+        synchronized(stateLock) {
+            if (closed || service.liveSession !== this) return "stale"
+            if (boundSessionId == 0L || !service.isSessionActive(boundSessionId)) return "stale"
+            if (!actions.requestFinish(Murmur.state.value.phase)) return "already_finishing"
+            targetSessionId = boundSessionId
+            activityToNotify = recorder
+        }
         trace?.finish(eventMs, SystemClock.uptimeMillis())
-        val activity = recorder
-        if (activity != null) {
-            service.mainExecutor.execute { activity.finishRecording() }
+        if (activityToNotify != null) {
+            service.mainExecutor.execute {
+                val stillAttached = synchronized(stateLock) { !closed && recorder === activityToNotify }
+                if (stillAttached && !activityToNotify.isFinishing && !activityToNotify.isDestroyed) {
+                    activityToNotify.finishRecording()
+                } else {
+                    // Handoff completed before this runnable ran -> finish our bound session directly.
+                    service.finishSession(targetSessionId)
+                }
+            }
         } else {
-            service.finish()
+            if (!service.finishSession(targetSessionId)) return "stale"
         }
         return "finishing"
     }
 
     fun onFinishRequested() {
-        actions.requestFinish(Murmur.state.value.phase)
+        synchronized(stateLock) {
+            if (closed || service.liveSession !== this) return
+            actions.requestFinish(Murmur.state.value.phase)
+        }
         trace?.finish(-1L, SystemClock.uptimeMillis())
         if (stoppedDuration == null && startElapsed > 0L) {
             stoppedDuration = SystemClock.elapsedRealtime() - startElapsed
@@ -206,13 +253,20 @@ internal class QuickLiveSession(
     }
 
     private fun cancel() {
-        actions.cancel()
-        recorder?.exitRecorder() ?: service.cancel()
+        val targetSessionId: Long
+        val activity: QuickDictateActivity?
+        synchronized(stateLock) {
+            actions.cancel()
+            targetSessionId = boundSessionId
+            activity = recorder
+        }
+        if (activity != null) activity.exitRecorder()
+        else if (targetSessionId != 0L) service.cancelSession(targetSessionId)
     }
 
     fun deliver(text: String) {
         if (actions.cancelled || actions.copied || text.isBlank()) return
-        val activity = recorder
+        val activity = synchronized(stateLock) { if (closed && recorder == null) return else recorder }
         if (activity != null) return activity.receiveText(text)
         val locked = service.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         runCatching { actions.copyIfRequested(locked) { copyText(service, text) } }

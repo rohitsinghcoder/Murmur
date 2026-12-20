@@ -3,10 +3,7 @@ package com.murmur.app
 import android.content.Context
 import android.os.StatFs
 import android.os.storage.StorageManager
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
 import java.io.File
-import java.io.FilterInputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.*
@@ -29,9 +26,6 @@ internal enum class ModelPack(val label: String, val asset: String, val hash: St
 internal object ModelInstaller {
     private const val MIN_FREE_SPACE_BYTES = 1_800_000_000L
     private const val MAX_ARCHIVE_BYTES = 500_000_000L
-    private const val MAX_EXTRACTED_BYTES = 950_000_000L
-    private const val STREAM_BUF_BYTES = 256 * 1024
-    private const val WRITE_BUF_BYTES = 512 * 1024
 
     // Shared singleton client prevents per-download thread/connection pool leaks.
     private val httpClient by lazy {
@@ -55,9 +49,9 @@ internal object ModelInstaller {
         }
 
         fun cancel() {
-            val current = synchronized(lock) { job }
-            activeCall?.cancel()
+            val (current, call) = synchronized(lock) { job to activeCall }
             current?.cancel()
+            call?.cancel()
         }
 
         fun start(run: (checkActive: () -> Unit, onStatus: (Status) -> Unit) -> Status): Boolean {
@@ -89,7 +83,6 @@ internal object ModelInstaller {
                 launched = created
                 job = launched
                 launched.invokeOnCompletion { cause ->
-                    activeCall?.cancel()
                     synchronized(lock) {
                         if (job === launched) {
                             if (status.value.running) {
@@ -154,58 +147,7 @@ internal object ModelInstaller {
         return false
     }
 
-    /**
-     * Wraps the raw download stream to compute SHA-256, enforce [maxArchiveBytes], check cancellation,
-     * and throttle status updates to 1 MB steps while streaming directly into BZip2 + Tar unpack
-     * (eliminating ~928 MB of intermediate cache write + read I/O and overlapping unpack with download).
-     */
-    private class DigestCountingInputStream(
-        input: InputStream,
-        private val digest: MessageDigest,
-        private val maxArchiveBytes: Long,
-        private val checkActive: () -> Unit,
-        private val onStatus: (Status) -> Unit,
-    ) : FilterInputStream(input) {
-        var bytesRead = 0L
-            private set
-        private var lastReportedMb = -1L
-
-        private fun account(n: Int) {
-            if (n <= 0) return
-            bytesRead += n
-            check(bytesRead <= maxArchiveBytes) { "Unexpected model size." }
-            val mb = bytesRead / 1_000_000L
-            if (mb != lastReportedMb) {
-                lastReportedMb = mb
-                onStatus(Status(true, "Downloaded $mb MB"))
-            }
-        }
-
-        override fun read(): Int {
-            checkActive()
-            val b = `in`.read()
-            if (b >= 0) {
-                digest.update(b.toByte())
-                account(1)
-            }
-            return b
-        }
-
-        override fun read(b: ByteArray, off: Int, len: Int): Int {
-            checkActive()
-            val n = `in`.read(b, off, len)
-            if (n > 0) {
-                digest.update(b, off, n)
-                account(n)
-            }
-            return n
-        }
-    }
-
-    /**
-     * Downloads, verifies, unpacks, and commits [pack] in a single streaming pass without touching
-     * [target] until the full-archive SHA-256 digest and all required files are verified in [stage].
-     */
+    // Verify the pinned digest before allowing even skipped tar entries into the decompressor.
     internal fun installPack(
         pack: ModelPack,
         tmp: File,
@@ -225,48 +167,47 @@ internal object ModelInstaller {
             check(stage.mkdirs()) { "Could not prepare offline storage." }
             val digest = MessageDigest.getInstance("SHA-256")
             val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/" + pack.asset + ".tar.bz2"
+            checkActive()
+            openDownload(url).use { input ->
+                tmp.outputStream().use { output ->
+                    val buffer = ByteArray(128 * 1024)
+                    var bytes = 0L
+                    while (true) {
+                        checkActive()
+                        val size = input.read(buffer)
+                        if (size < 0) break
+                        bytes += size
+                        check(bytes <= maxArchiveBytes) { "Unexpected model size." }
+                        output.write(buffer, 0, size)
+                        digest.update(buffer, 0, size)
+                        val mb = bytes / 1_000_000
+                        if (mb != (bytes - size) / 1_000_000) onStatus(Status(true, "Downloaded $mb MB"))
+                    }
+                }
+            }
+            check(digest.digest().joinToString("") { "%02x".format(it) } == expectedHash) {
+                "Download failed verification. Try again."
+            }
+            onStatus(Status(true, "Unpacking model…"))
             val npu = pack == ModelPack.Npu
             val suffix = if (npu) ".bin" else ".int8.onnx"
             val files = mutableSetOf("encoder" + suffix, "decoder" + suffix, "joiner" + suffix, "tokens.txt")
-            val copyBuf = ByteArray(STREAM_BUF_BYTES)
-            var extractedBytes = 0L
-
-            openDownload(url).use { rawIn ->
-                val countingIn = DigestCountingInputStream(
-                    input = rawIn,
-                    digest = digest,
-                    maxArchiveBytes = maxArchiveBytes,
-                    checkActive = checkActive,
-                    onStatus = onStatus,
-                )
-                val bufferedIn = BufferedInputStream(countingIn, STREAM_BUF_BYTES)
-                val bz2In = BZip2CompressorInputStream(bufferedIn, true)
-                val tar = TarArchiveInputStream(bz2In)
+            TarArchiveInputStream(BZip2CompressorInputStream(tmp.inputStream().buffered())).use { tar ->
                 while (files.isNotEmpty()) {
                     checkActive()
                     val entry = tar.nextEntry ?: break
                     val name = entry.name.substringAfterLast('/')
                     if (!entry.isFile || !files.remove(name)) continue
-                    BufferedOutputStream(File(stage, name).outputStream(), WRITE_BUF_BYTES).use { output ->
+                    File(stage, name).outputStream().use { output ->
+                        val buffer = ByteArray(128 * 1024)
                         while (true) {
                             checkActive()
-                            val size = tar.read(copyBuf)
+                            val size = tar.read(buffer)
                             if (size < 0) break
-                            extractedBytes += size
-                            check(extractedBytes <= MAX_EXTRACTED_BYTES) { "Unexpected model size." }
-                            output.write(copyBuf, 0, size)
+                            output.write(buffer, 0, size)
                         }
                     }
                 }
-                // Drain remaining compressed bytes to true EOF so SHA-256 hashes the entire archive.
-                onStatus(Status(true, "Verifying model…"))
-                while (countingIn.read(copyBuf) >= 0) {
-                    // checkActive() & digest.update() run inside countingIn.read().
-                }
-            }
-
-            check(digest.digest().joinToString("") { "%02x".format(it) } == expectedHash) {
-                "Download failed verification. Try again."
             }
             check(files.isEmpty()) { "Missing model files." }
             if (npu) File(stage, "soc.txt").writeText("SM8850")
@@ -315,6 +256,7 @@ internal object ModelInstaller {
                 onStatus = onStatus,
                 checkActive = checkActive,
             )
+            if (result.message != "Model installed") checkActive()
             if (result.message == "Model installed") {
                 DictationService.instance?.reloadModel()
             }

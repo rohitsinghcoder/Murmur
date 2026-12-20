@@ -16,6 +16,15 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * Returns the JSON string value for [key], or null if the key is absent, JSON null
+ * ([JSONObject.NULL], which Android's `optString` turns into the literal `"null"`), or non-String.
+ */
+internal fun JSONObject.optStringOrNull(key: String): String? {
+    if (isNull(key)) return null
+    return opt(key) as? String
+}
+
 /** Short-TTL DNS cache to eliminate repeated netd IPC lookups across rapid cloud calls. */
 internal object CachedDns : Dns {
     private const val TTL_NS = 60_000_000_000L
@@ -49,7 +58,7 @@ internal object Gemini {
     private const val WS_PING_INTERVAL_SEC = 20L
     private const val WARMUP_COOLDOWN_MS = 45_000L
     private const val WARMUP_TIMEOUT_MS = 2_500L
-    private const val MAX_SOURCE_TEXT_BYTES = 65_536
+    internal const val MAX_SOURCE_TEXT_BYTES = 65_536
     internal const val DEFAULT_SETUP_TIMEOUT_MS = 3_000L
     // 100 ms chunks (Google's recommended cadence for gemini-transcribe-live-1; exact 5 x 20 ms reads).
     internal const val LIVE_CHUNK_SAMPLES = SAMPLE_RATE * 100 / 1000
@@ -164,13 +173,11 @@ internal object Gemini {
         else -> "Gemini unavailable (HTTP $status). Try again later."
     })
 
-    private fun trimUtf8(text: String, maxBytes: Int): String {
-        val bytes = text.toByteArray(Charsets.UTF_8)
-        if (bytes.size <= maxBytes) return text
-        var end = maxBytes
-        // Back off from UTF-8 continuation bytes (10xxxxxx) so we never split a code point.
-        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
-        return String(bytes, 0, end, Charsets.UTF_8)
+    internal fun isOversizedSourceText(selection: String?): Boolean {
+        if (selection.isNullOrBlank()) return false
+        if (selection.length * 3 <= MAX_SOURCE_TEXT_BYTES) return false
+        if (selection.length > MAX_SOURCE_TEXT_BYTES) return true
+        return selection.toByteArray(Charsets.UTF_8).size > MAX_SOURCE_TEXT_BYTES
     }
 
     fun options(language: Language, smart: Boolean, terms: List<String>, selection: String? = null) =
@@ -178,7 +185,12 @@ internal object Gemini {
             put("mode", if (smart) "SMART" else "VERBATIM")
             if (language != Language.Auto) put("languageCodes", JSONArray(listOf(language.code + "-IN")))
             if (terms.isNotEmpty()) put("customVocabulary", JSONArray(terms.take(1000)))
-            if (smart && !selection.isNullOrBlank()) put("sourceText", trimUtf8(selection, MAX_SOURCE_TEXT_BYTES))
+            if (smart && !selection.isNullOrBlank()) {
+                check(!isOversizedSourceText(selection)) {
+                    "Selection is too long to edit. Selection unchanged."
+                }
+                put("sourceText", selection)
+            }
         }
 
     private fun request(url: String, key: String) =
@@ -206,21 +218,28 @@ internal object Gemini {
     fun parse(data: JSONObject): String {
         val candidates = data.optJSONArray("candidates") ?: return ""
         if (candidates.length() == 0) return ""
-        val result = candidates.getJSONObject(0)
-        check(result.optString("finishReason") == "STOP") { "Incomplete transcript" }
+        val result = candidates.optJSONObject(0) ?: throw IllegalStateException("Invalid transcript payload")
+        check(result.optStringOrNull("finishReason") == "STOP") { "Incomplete transcript" }
         val parts = result.optJSONObject("content")?.optJSONArray("parts") ?: return ""
         return buildString {
             for (i in 0 until parts.length()) {
-                val part = parts.getJSONObject(i)
+                val part = parts.optJSONObject(i) ?: throw IllegalStateException("Invalid transcript payload")
                 if (part.optBoolean("thought")) continue
-                val chunk = part.optString("text").ifEmpty {
-                    part.optJSONObject("audioTranscription")?.optString("text").orEmpty()
+                val textField = if (part.has("text")) {
+                    part.optStringOrNull("text") ?: throw IllegalStateException("Invalid transcript payload")
+                } else null
+                val chunk = when {
+                    !textField.isNullOrEmpty() -> textField
+                    part.has("audioTranscription") -> {
+                        val at = part.optJSONObject("audioTranscription")
+                            ?: throw IllegalStateException("Invalid transcript payload")
+                        if (at.has("text")) {
+                            at.optStringOrNull("text") ?: throw IllegalStateException("Invalid transcript payload")
+                        } else ""
+                    }
+                    else -> ""
                 }
-                if (chunk.isEmpty()) continue
-                if (isNotEmpty() && !last().isWhitespace() && !chunk[0].isWhitespace() && chunk[0] !in ",.;:?!)]") {
-                    append(' ')
-                }
-                append(chunk)
+                if (chunk.isNotEmpty()) append(chunk)
             }
         }.trim().takeUnless(Cleanup::isMissingInputReply).orEmpty()
     }
@@ -297,6 +316,7 @@ internal object Gemini {
             finishTimeoutMs: Long? = null,
             chunkSamples: Int = LIVE_CHUNK_SAMPLES,
             nowNs: () -> Long = System::nanoTime,
+            onEndSent: () -> Unit = {},
             partial: (String) -> Unit,
         ): Stream =
             Stream(
@@ -309,6 +329,7 @@ internal object Gemini {
                 finishTimeoutMs = finishTimeoutMs,
                 chunkSamples = chunkSamples,
                 nowNs = nowNs,
+                onEndSent = onEndSent,
             ).also {
                 live = it
                 if (cancelled) it.close()
@@ -321,6 +342,9 @@ internal object Gemini {
             timeoutMs: Long = batchTimeoutMs(audioMs),
         ): String {
             if (cancelled) throw IOException("Cancelled")
+            check(!isOversizedSourceText(options.optStringOrNull("sourceText"))) {
+                "Selection is too long to edit. Selection unchanged."
+            }
             val body = StreamingAudioRequestBody(audioBytes, mimeType, options)
             val task = callFactory.newCall(request("$baseUrl/$MODEL:generateContent", key).post(body).build())
             if (task.timeout() !== okio.Timeout.NONE) {
@@ -341,11 +365,13 @@ internal object Gemini {
      * https://aistudio.google.com/docs/live-api/live-transcribe#interim-transcriptions */
     internal class LiveText(private val smart: Boolean) {
         private val committed = StringBuilder()
-        fun accept(content: JSONObject) {
-            val segment = content.optJSONObject("inputTranscription")?.optString("text") ?: return
-            if (segment.isEmpty()) return
+        fun accept(content: JSONObject): Boolean {
+            val input = content.optJSONObject("inputTranscription") ?: return false
+            val segment = input.optStringOrNull("text").orEmpty()
+            if (segment.isEmpty() && !smart) return false
             if (smart) committed.clear()
             committed.append(segment)
+            return true
         }
         fun text() = committed.toString().trim()
     }
@@ -362,17 +388,20 @@ internal object Gemini {
         private val finishTimeoutMs: Long? = null,
         private val chunkSamples: Int = LIVE_CHUNK_SAMPLES,
         private val nowNs: () -> Long = System::nanoTime,
+        private val onEndSent: () -> Unit = {},
     ) : WebSocketListener() {
         private val stateLock = Any()
         private val createdNs = nowNs()
         private val ready = CompletableFuture<Unit>()
         private val result = CompletableFuture<String>()
-        private val smartMode = options.optString("mode") == "SMART"
+        private val smartMode = options.optStringOrNull("mode") == "SMART"
         private val transcript = LiveText(smartMode)
         private val pendingChunks = ArrayList<FloatArray>(8)
         private var pendingSampleCount = 0
         private var socketReady = false
         private var endRequested = false
+        private var completedNormally = false
+        private var smartCleared = false
         @Volatile private var ended = false
         private var endInputNs = 0L
         @Volatile var hasPartial = false
@@ -480,6 +509,7 @@ internal object Gemini {
                 }
                 if (msg.has("goAway")) return close(ERR_LIVE_GO_AWAY)
                 if (msg.has("setupComplete")) {
+                    var invokeEndSent = false
                     synchronized(stateLock) {
                         if (result.isDone) return
                         if (!webSocket.send("""{"realtimeInput":{"activityStart":{}}}""")) {
@@ -492,15 +522,17 @@ internal object Gemini {
                             return
                         }
                         if (endRequested && !ended) {
-                            endInputNs = nowNs()
-                            ended = true
                             if (!webSocket.send("""{"realtimeInput":{"activityEnd":{}}}""")) {
                                 closeLocked(ERR_LIVE_SEND_FAILED)
                                 return
                             }
+                            endInputNs = nowNs()
+                            ended = true
+                            invokeEndSent = true
                         }
                         ready.complete(Unit)
                     }
+                    if (invokeEndSent) onEndSent()
                 }
                 val content = msg.optJSONObject("serverContent") ?: return
                 var emitPartial: String? = null
@@ -508,8 +540,9 @@ internal object Gemini {
                     if (result.isDone) return
                     val hasFinalSeg = content.has("inputTranscription")
                     if (hasFinalSeg) {
-                        transcript.accept(content)
-                        if (!ended) {
+                        val accepted = transcript.accept(content)
+                        if (accepted && smartMode) smartCleared = transcript.text().isBlank()
+                        if (accepted && !ended) {
                             val preview = transcript.text().takeUnless(Cleanup::isMissingInputReply).orEmpty()
                             hasPartial = preview.isNotBlank()
                             emitPartial = preview
@@ -517,11 +550,14 @@ internal object Gemini {
                     } else if (!ended && content.has("interimInputTranscription")) {
                         // Surface ~237 ms interim previews to UI without polluting finalized LiveText.
                         val interim = content.optJSONObject("interimInputTranscription")
-                            ?.optString("text").orEmpty().trim()
+                            ?.optStringOrNull("text")?.trim().orEmpty()
                         if (interim.isNotEmpty() && !Cleanup.isMissingInputReply(interim)) {
-                            hasInterim = true
-                            val base = transcript.text()
-                            emitPartial = if (base.isEmpty()) interim else "$base $interim"
+                            val base = transcript.text().takeUnless(Cleanup::isMissingInputReply).orEmpty()
+                            val candidate = if (base.isEmpty()) interim else "$base $interim"
+                            if (!Cleanup.isMissingInputReply(candidate)) {
+                                hasInterim = true
+                                emitPartial = candidate
+                            }
                         }
                     }
                     val turnDone = content.optBoolean("turnComplete")
@@ -532,11 +568,12 @@ internal object Gemini {
                     } else if (ended && (turnDone || genDone)) {
                         val finalText = transcript.text()
                         when {
-                            Cleanup.isMissingInputReply(finalText) -> {
+                            smartCleared || Cleanup.isMissingInputReply(finalText) -> {
                                 recordFailLocked(ERR_LIVE_NO_SPEECH)
                                 result.complete("")
                             }
                             finalText.isNotEmpty() -> {
+                                completedNormally = true
                                 result.complete(finalText)
                                 socket?.close(1000, "done")
                             }
@@ -552,12 +589,18 @@ internal object Gemini {
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (synchronized(stateLock) { completedNormally }) return
             CachedDns.invalidate(HOST)
             close(response?.code?.takeIf { it in 400..599 } ?: ERR_LIVE_SOCKET_FAILURE)
         }
 
-        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) =
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            if (synchronized(stateLock) { completedNormally }) {
+                runCatching { webSocket.close(1000, null) }
+                return
+            }
             close(if (code in 1000..4999) code else ERR_LIVE_SOCKET_CLOSED)
+        }
 
         fun send(samples: FloatArray): Boolean {
             if (samples.isEmpty()) return !result.isDone
@@ -582,7 +625,8 @@ internal object Gemini {
 
         // Called by the same queue consumer as send(), always after the last PCM frame.
         fun endInput(): Boolean {
-            synchronized(stateLock) {
+            var invokeEndSent = false
+            val ok = synchronized(stateLock) {
                 if (ended || result.isDone) return ended
                 if (!socketReady) {
                     val elapsedMs = (nowNs() - createdNs) / 1_000_000L
@@ -600,14 +644,17 @@ internal object Gemini {
                     return false
                 }
                 if (!flushPendingLocked(ws)) return false
-                endInputNs = nowNs()
-                ended = true
                 if (!ws.send("""{"realtimeInput":{"activityEnd":{}}}""")) {
                     closeLocked(ERR_LIVE_SEND_FAILED)
                     return false
                 }
-                return true
+                endInputNs = nowNs()
+                ended = true
+                invokeEndSent = true
+                true
             }
+            if (invokeEndSent) onEndSent()
+            return ok
         }
 
         private fun awaitResult(startNs: Long, timeoutMs: Long): String? {
@@ -622,7 +669,8 @@ internal object Gemini {
         fun finish(audioMs: Long = 0L): String {
             if (!endInput() && !result.isDone) return ""
             // If endInput deferred waiting for an almost-ready setupComplete, wait briefly for ready.
-            if (!socketReady && endRequested && !result.isDone) {
+            val waitDeferred = synchronized(stateLock) { !socketReady && endRequested && !result.isDone }
+            if (waitDeferred) {
                 val elapsedMs = (nowNs() - createdNs) / 1_000_000L
                 val waitMs = minOf((setupTimeoutMs - elapsedMs).coerceAtLeast(0L), 1_200L)
                 try {
@@ -636,14 +684,17 @@ internal object Gemini {
                     Thread.currentThread().interrupt()
                     return ""
                 }
-                if (!ended || result.isDone) return result.getNow("")
+                val canContinue = synchronized(stateLock) { ended && !result.isDone }
+                if (!canContinue) return result.getNow("")
             }
             val startedNs = nowNs()
+            val recordedEndNs = synchronized(stateLock) { endInputNs }
             val retryMs = if (finishTimeoutMs == null && !hasPartial) shortRetryMs(audioMs) else null
             try {
                 if (retryMs != null) {
+                    val retryOrigin = if (recordedEndNs != 0L) recordedEndNs else startedNs
                     // Mic release overlaps the Live wait. Count from activityEnd, not finish().
-                    awaitResult(endInputNs, retryMs)?.let { return it }
+                    awaitResult(retryOrigin, retryMs)?.let { return it }
                     synchronized(stateLock) {
                         if (result.isDone) return result.getNow("")
                         val text = transcript.text()
@@ -655,7 +706,7 @@ internal object Gemini {
                         if (result.isDone) return result.getNow("")
                     }
                 }
-                val finishOrigin = if (finishTimeoutMs == null && endInputNs != 0L) endInputNs else startedNs
+                val finishOrigin = if (finishTimeoutMs == null && recordedEndNs != 0L) recordedEndNs else startedNs
                 awaitResult(finishOrigin, finishTimeoutMs ?: liveFinishTimeoutMs(audioMs))?.let { return it }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -671,11 +722,12 @@ internal object Gemini {
         }
 
         private fun closeLocked(code: Int) {
-            recordFailLocked(code)
             pendingChunks.clear()
             pendingSampleCount = 0
-            result.complete("")
             ready.complete(Unit)
+            if (completedNormally) return
+            recordFailLocked(code)
+            result.complete("")
             socket?.cancel()
         }
     }

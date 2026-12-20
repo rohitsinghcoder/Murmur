@@ -39,10 +39,80 @@ enum class CloudModel(val label: String, val apiId: String) {
     Fast("Turbo", GroqClient.STT_MODEL_FAST),
 }
 
+internal enum class KeyStatus { Missing, Unknown, Valid, Failed }
+
+internal class ApiKeyCache(
+    private val decryptor: (String) -> SecurePrefs.DecryptResult = SecurePrefs::decryptDetailed,
+) {
+    private sealed class Entry {
+        abstract val cipher: String
+        data class Decrypted(override val cipher: String, val plain: String) : Entry()
+        data class Failed(override val cipher: String, val transient: Boolean) : Entry()
+    }
+
+    private val entries = java.util.concurrent.ConcurrentHashMap<String, Entry>()
+    private val locks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val _revision = kotlinx.coroutines.flow.MutableStateFlow(0)
+    val revision: kotlinx.coroutines.flow.StateFlow<Int> = _revision
+
+    private fun bumpRevision() {
+        _revision.value = _revision.value + 1
+    }
+
+    /** Zero-IPC status distinguishing Missing, Unknown (not yet decrypted), Valid, and Failed. */
+    fun status(keyName: String, stored: String?): KeyStatus {
+        if (stored.isNullOrEmpty()) return KeyStatus.Missing
+        val cached = entries[keyName]
+        if (cached != null && cached.cipher == stored) {
+            return when (cached) {
+                is Entry.Decrypted -> if (cached.plain.isNotBlank()) KeyStatus.Valid else KeyStatus.Missing
+                is Entry.Failed -> KeyStatus.Failed
+            }
+        }
+        return if (SecurePrefs.hasValidCiphertextFormat(stored)) KeyStatus.Unknown else KeyStatus.Failed
+    }
+
+    /**
+     * Decrypts [stored] off the UI thread, caches both valid and failed outcomes per ciphertext,
+     * and retries transient Keystore errors on subsequent worker calls so transient faults recover.
+     */
+    fun resolve(keyName: String, stored: String?): String {
+        if (stored.isNullOrEmpty()) {
+            if (entries.remove(keyName) != null) bumpRevision()
+            return ""
+        }
+        val existing = entries[keyName]
+        if (existing is Entry.Decrypted && existing.cipher == stored) return existing.plain
+        if (existing is Entry.Failed && existing.cipher == stored && !existing.transient) return ""
+        val lock = locks.computeIfAbsent(keyName) { Any() }
+        synchronized(lock) {
+            val current = entries[keyName]
+            if (current is Entry.Decrypted && current.cipher == stored) return current.plain
+            if (current is Entry.Failed && current.cipher == stored && !current.transient) return ""
+            val prevStatus = status(keyName, stored)
+            val nextEntry = when (val res = decryptor(stored)) {
+                is SecurePrefs.DecryptResult.Ok -> Entry.Decrypted(stored, res.plain)
+                SecurePrefs.DecryptResult.Invalid -> Entry.Failed(stored, transient = false)
+                SecurePrefs.DecryptResult.TransientError -> Entry.Failed(stored, transient = true)
+            }
+            entries[keyName] = nextEntry
+            if (status(keyName, stored) != prevStatus) bumpRevision()
+            return (nextEntry as? Entry.Decrypted)?.plain.orEmpty()
+        }
+    }
+
+    fun putDecrypted(keyName: String, cipher: String?, plain: String) {
+        if (cipher.isNullOrEmpty()) entries.remove(keyName)
+        else entries[keyName] = Entry.Decrypted(cipher, plain)
+        bumpRevision()
+    }
+}
+
 object Prefs {
-    private val keyCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
-    private val decryptLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    private val apiKeyCache = ApiKeyCache()
     @Volatile private var cachedPrefs: SharedPreferences? = null
+
+    internal val keyRevision: kotlinx.coroutines.flow.StateFlow<Int> = apiKeyCache.revision
 
     private fun prefs(ctx: Context): SharedPreferences {
         cachedPrefs?.let { return it }
@@ -84,35 +154,26 @@ object Prefs {
         if (provider == Provider.Offline) return ""
         val keyName = provider.keyName
         val stored = prefs(ctx).getString(keyName, null)
-        if (stored.isNullOrEmpty()) {
-            keyCache.remove(keyName)
-            return ""
-        }
-        keyCache[keyName]?.let { (cipher, plain) ->
-            if (cipher == stored) return plain
-        }
-        val lock = decryptLocks.computeIfAbsent(keyName) { Any() }
-        synchronized(lock) {
-            keyCache[keyName]?.let { (cipher, plain) ->
-                if (cipher == stored) return plain
-            }
-            val plain = SecurePrefs.decrypt(stored).orEmpty()
-            if (plain.isNotEmpty()) keyCache[keyName] = stored to plain
-            return plain
-        }
+        return apiKeyCache.resolve(keyName, stored)
     }
 
-    /** Fast non-blocking presence check (zero Keystore Binder IPC on the main thread). */
-    fun hasApiKey(ctx: Context, provider: Provider = provider(ctx)): Boolean {
-        if (provider == Provider.Offline) return false
+    /** Zero-IPC status distinguishing Missing, Unknown (not yet decrypted), Valid, and Failed. */
+    internal fun keyStatus(ctx: Context, provider: Provider = provider(ctx)): KeyStatus {
+        if (provider == Provider.Offline) return KeyStatus.Missing
         val keyName = provider.keyName
-        val stored = prefs(ctx).getString(keyName, null)
-        if (stored.isNullOrEmpty()) return false
-        keyCache[keyName]?.let { (cipher, plain) ->
-            if (cipher == stored) return plain.isNotBlank()
-        }
-        return SecurePrefs.hasValidCiphertextFormat(stored)
+        return apiKeyCache.status(keyName, prefs(ctx).getString(keyName, null))
     }
+
+    /**
+     * Fast non-blocking presence check (zero Keystore Binder IPC on the main thread).
+     * Returns false as soon as a decrypt failure is observed; worker paths always validate the
+     * actual decrypted key via [apiKey] before routing cloud audio.
+     */
+    fun hasApiKey(ctx: Context, provider: Provider = provider(ctx)): Boolean =
+        when (keyStatus(ctx, provider)) {
+            KeyStatus.Valid, KeyStatus.Unknown -> true
+            KeyStatus.Missing, KeyStatus.Failed -> false
+        }
 
     fun setApiKey(ctx: Context, provider: Provider, key: String): Boolean {
         require(provider != Provider.Offline)
@@ -122,10 +183,7 @@ object Prefs {
         if (encrypted == null) editor.remove(provider.keyName)
         else editor.putString(provider.keyName, encrypted)
         val ok = editor.commit()
-        if (ok) {
-            if (encrypted == null) keyCache.remove(provider.keyName)
-            else keyCache[provider.keyName] = encrypted to trimmed
-        }
+        if (ok) apiKeyCache.putDecrypted(provider.keyName, encrypted, trimmed)
         return ok
     }
 

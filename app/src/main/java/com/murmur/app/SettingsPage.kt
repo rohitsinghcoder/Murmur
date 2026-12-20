@@ -59,7 +59,18 @@ internal fun SettingsPage(
     var npu by remember { mutableStateOf(Prefs.useNpu(ctx)) }
     var micHaptics by remember { mutableStateOf(Prefs.micHaptics(ctx)) }
     var keyDialog by remember { mutableStateOf(false) }
-    var hasKey by remember(provider) { mutableStateOf(Prefs.hasApiKey(ctx, provider)) }
+    val keyRev by Prefs.keyRevision.collectAsState()
+    var hasKey by remember(provider, keyRev) {
+        mutableStateOf(Prefs.keyStatus(ctx, provider) == KeyStatus.Valid)
+    }
+    LaunchedEffect(provider, resume) {
+        if (provider != Provider.Offline) {
+            val st = Prefs.keyStatus(ctx, provider)
+            if (st == KeyStatus.Unknown || st == KeyStatus.Failed) {
+                withContext(Dispatchers.IO) { Prefs.apiKey(ctx, provider) }
+            }
+        }
+    }
     val status by ModelInstaller.status.collectAsState()
     val cpuInstalled = remember(status) { Engine.isCpuInstalled(ctx) }
     val npuInstalled = remember(status) { Engine.isNpuInstalled(ctx) }

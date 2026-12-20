@@ -64,8 +64,10 @@ object Engine {
 
     val isLoaded get() = recognizer != null
 
+    private val installLock = Any()
+
     /** Call after installing or removing model files so install-status caches refresh immediately. */
-    fun invalidateInstallCache() {
+    fun invalidateInstallCache() = synchronized(installLock) {
         cachedCpuInstalled = null
         cachedNpuInstalled = null
     }
@@ -119,7 +121,9 @@ object Engine {
     }
 
     fun isCpuInstalled(ctx: Context): Boolean =
-        cachedCpuInstalled ?: isCpuInstalled(modelDirReadOnly(ctx)).also { cachedCpuInstalled = it }
+        cachedCpuInstalled ?: synchronized(installLock) {
+            cachedCpuInstalled ?: isCpuInstalled(modelDirReadOnly(ctx)).also { cachedCpuInstalled = it }
+        }
 
     // A CPU-only update can leave a previous QNN install's model files behind.
     internal fun hasQnn(nativeLibDir: File?): Boolean =
@@ -155,12 +159,14 @@ object Engine {
     }
 
     fun isNpuInstalled(ctx: Context): Boolean =
-        cachedNpuInstalled ?: isNpuInstalled(
-            nativeLibDir = ctx.applicationInfo.nativeLibraryDir?.let(::File),
-            npuDir = npuDir(ctx),
-            sdkInt = Build.VERSION.SDK_INT,
-            socModel = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else null,
-        ).also { cachedNpuInstalled = it }
+        cachedNpuInstalled ?: synchronized(installLock) {
+            cachedNpuInstalled ?: isNpuInstalled(
+                nativeLibDir = ctx.applicationInfo.nativeLibraryDir?.let(::File),
+                npuDir = npuDir(ctx),
+                sdkInt = Build.VERSION.SDK_INT,
+                socModel = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else null,
+            ).also { cachedNpuInstalled = it }
+        }
 
     fun isModelInstalled(ctx: Context) = isNpuInstalled(ctx) || isCpuInstalled(ctx)
 
@@ -533,7 +539,6 @@ class Transcriber(
     fun release() {
         if (released) return
         released = true
-        stream.release()
-        Engine.releaseUse(rec)
+        try { stream.release() } finally { Engine.releaseUse(rec) }
     }
 }

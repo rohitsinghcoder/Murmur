@@ -7,12 +7,10 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
-import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -171,7 +169,6 @@ class SnapBridge : ContentProvider() {
         private const val SNAP_COMPANION = "com.murmur.snap"
         private val main = Handler(Looper.getMainLooper())
         private val gate = SnapSignalGate()
-        private val verifiedCallers = ConcurrentHashMap<Long, Boolean>()
         private val warmPool = Executors.newSingleThreadExecutor { r ->
             Thread(r, "murmur-warm").apply { isDaemon = true }
         }
@@ -220,13 +217,8 @@ class SnapBridge : ContentProvider() {
         val caller = callingPackage ?: return false
         if (caller == ctx.packageName) return true
         if (caller != SNAP_COMPANION) return false
-        val uid = Binder.getCallingUid()
-        val key = (uid.toLong() shl 32) xor caller.hashCode().toLong()
-        verifiedCallers[key]?.let { return it }
         @Suppress("DEPRECATION")
-        val ok = ctx.packageManager.checkSignatures(ctx.packageName, caller) == PackageManager.SIGNATURE_MATCH
-        if (ok) verifiedCallers[key] = true
-        return ok
+        return ctx.packageManager.checkSignatures(ctx.packageName, caller) == PackageManager.SIGNATURE_MATCH
     }
 
     private fun handleSnap(ctx: Context, extras: Bundle?): Bundle {
@@ -240,20 +232,25 @@ class SnapBridge : ContentProvider() {
         }
         val activeSnapshot = QuickDictateActivity.activeInstance
         val liveSnapshot = DictationService.instance?.liveSession
-        val status = when {
+        val fastStatus = if (activeSnapshot == null && liveSnapshot?.detached == true) {
             // Fast path: detached System Live Alert finishes directly on the Binder thread
-            // with zero main-thread Looper hop or duplicate Keyguard IPC.
-            activeSnapshot == null && liveSnapshot?.detached == true ->
-                liveSnapshot.finishFromBridge(eventMs)
-            activeSnapshot == null && liveSnapshot == null ->
-                "launch"
+            // with atomic session-token binding so a closed alert can never stop a new session.
+            liveSnapshot.finishFromBridge(eventMs)
+        } else null
+        val status = when {
+            fastStatus != null -> if (fastStatus == "stale") "duplicate" else fastStatus
+            activeSnapshot == null && liveSnapshot == null -> "launch"
             else -> runOnMainSync {
                 val active = QuickDictateActivity.activeInstance
                 val live = DictationService.instance?.liveSession
-                if (active != null && !active.isFinishing && !active.isDestroyed) {
+                if (active != null && active !== activeSnapshot) {
+                    "duplicate"
+                } else if (active != null && !active.isFinishing && !active.isDestroyed) {
                     active.handleSnapSignal(eventMs, seq)
+                } else if (live != null && liveSnapshot != null && live !== liveSnapshot) {
+                    "duplicate"
                 } else if (live?.detached == true) {
-                    live.finishFromBridge(eventMs)
+                    live.finishFromBridge(eventMs).let { if (it == "stale") "duplicate" else it }
                 } else "launch"
             }
         }

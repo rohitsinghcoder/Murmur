@@ -32,6 +32,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -39,6 +40,28 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
 
 private class FrozenHolder<T>(var value: T)
+
+internal fun canCopyAttached(
+    exiting: Boolean,
+    finishing: Boolean,
+    hasFocus: Boolean,
+    keyguardLocked: Boolean,
+    text: String,
+): Boolean = !exiting && !finishing && hasFocus && !keyguardLocked && text.isNotBlank()
+
+internal enum class DeferredStartOutcome { WaitNative, ShowFallback, ExitLocked, KeepPending }
+
+internal fun resolveDeferredStartOutcome(
+    hasDeferredUi: Boolean,
+    waiting: Boolean,
+    promotionPending: Boolean,
+    keyguardLocked: Boolean,
+): DeferredStartOutcome = when {
+    !hasDeferredUi || promotionPending -> DeferredStartOutcome.KeepPending
+    keyguardLocked -> DeferredStartOutcome.ExitLocked
+    waiting -> DeferredStartOutcome.WaitNative
+    else -> DeferredStartOutcome.ShowFallback
+}
 
 /** Transient recorder launched by the tile, an in-app button or the signed companion. */
 class QuickDictateActivity : ComponentActivity() {
@@ -66,6 +89,7 @@ class QuickDictateActivity : ComponentActivity() {
     private val useCustomPill get() = mode == RecorderMode.Custom
     private var promotionPending by mutableStateOf(false)
     private var deferredUi: (() -> Unit)? = null
+    private var nativeStartJob: Job? = null
     private var expanded by mutableStateOf(false)
     private var trace: SnapTrace? = null
     private var lastSignalSeq = -1L
@@ -121,7 +145,8 @@ class QuickDictateActivity : ComponentActivity() {
     }
 
     private fun awaitNativeStart() {
-        lifecycleScope.launch {
+        nativeStartJob?.cancel()
+        nativeStartJob = lifecycleScope.launch {
             // A longer model load needs the regular preparing / cancel controls.
             val state = withTimeoutOrNull(400L) {
                 Murmur.state.first {
@@ -341,14 +366,19 @@ class QuickDictateActivity : ComponentActivity() {
         if (useSystemAlert && Build.VERSION.SDK_INT >= 36) {
             SnapMetrics.markReady(SystemClock.uptimeMillis())
             val session = QuickLiveSession(svc, this, trace)
-            recording = svc.listen(quick = true, trace = trace, onText = session::deliver)
+            val token = svc.listenWithToken(quick = true, trace = trace, onText = session::deliver)
+            recording = token != 0L
             if (recording) {
+                session.bindServiceSession(token)
                 promotionPending = true
                 svc.liveSession = session
                 session.begin()
             }
         } else recording = svc.listen(quick = true, trace = trace, onText = ::receiveText)
-        if (!recording) problem = "Microphone unavailable"
+        if (!recording) {
+            problem = "Microphone unavailable"
+            showRecorderControls()
+        }
     }
 
     internal fun showRecorderControls() {
@@ -361,10 +391,14 @@ class QuickDictateActivity : ComponentActivity() {
     internal fun receiveText(text: String) {
         if (!recording || isFinishing || exiting) return
         recording = false
-        if (copying && hasWindowFocus() && text.isNotBlank()) {
-            copyText(this, text)
-            trace?.let { it.copied = it.sinceStop() }
-            exitRecorder()
+        val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        if (copying && canCopyAttached(exiting, isFinishing, hasWindowFocus(), locked, text)) {
+            if (runCatching { copyText(this, text) }.isSuccess) {
+                trace?.let { it.copied = it.sinceStop() }
+                exitRecorder()
+            } else {
+                result = text
+            }
         } else result = text
     }
 
@@ -400,6 +434,17 @@ class QuickDictateActivity : ComponentActivity() {
             if (pendingStartOnFocus) {
                 pendingStartOnFocus = false
                 startRecorder(fromCreate = false)
+                when (resolveDeferredStartOutcome(
+                    hasDeferredUi = deferredUi != null,
+                    waiting = waiting,
+                    promotionPending = promotionPending,
+                    keyguardLocked = getSystemService(KeyguardManager::class.java).isKeyguardLocked,
+                )) {
+                    DeferredStartOutcome.WaitNative -> awaitNativeStart()
+                    DeferredStartOutcome.ShowFallback -> showRecorderControls()
+                    DeferredStartOutcome.ExitLocked -> exitRecorder(immediate = true)
+                    DeferredStartOutcome.KeepPending -> Unit
+                }
             } else if (copying && result != null) {
                 copyAndReturn(result.orEmpty())
             }
@@ -434,12 +479,16 @@ class QuickDictateActivity : ComponentActivity() {
         runCatching { DictationService.start(this) }.onFailure {
             waiting = false
             if (fromCreate) pendingStartOnFocus = true
-            else problem = "Open Murmur and enable the microphone."
+            else {
+                problem = "Open Murmur and enable the microphone."
+                showRecorderControls()
+            }
         }
     }
 
     private fun copyAndReturn(text: String) {
-        if (exiting || text.isBlank() || !hasWindowFocus() || isFinishing) return
+        val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
+        if (!canCopyAttached(exiting, isFinishing, hasWindowFocus(), locked, text)) return
         if (runCatching { copyText(this, text) }.isSuccess) {
             trace?.let { it.copied = it.sinceStop() }
         }
@@ -452,6 +501,8 @@ class QuickDictateActivity : ComponentActivity() {
             return
         }
         exiting = true
+        nativeStartJob?.cancel()
+        nativeStartJob = null
         val noUi = deferredUi != null
         deferredUi = null
         waiting = false

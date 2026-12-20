@@ -10,6 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -21,8 +22,11 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.InputStreamReader
 import java.io.PrintWriter
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class KeyService : Service() {
@@ -65,6 +69,14 @@ class KeyService : Service() {
             PackageManager.PERMISSION_GRANTED
         fun logsAllowed(ctx: Context) = ctx.checkSelfPermission(Manifest.permission.READ_LOGS) ==
             PackageManager.PERMISSION_GRANTED
+
+        internal fun shouldRetryWithoutUidFilter(
+            useUidFilter: Boolean,
+            closed: Boolean,
+            sawMeaningfulOutput: Boolean,
+            livedMs: Long,
+            exitCode: Int,
+        ): Boolean = useUidFilter && !closed && !sawMeaningfulOutput && livedMs < 1500L && exitCode != 0
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -87,8 +99,9 @@ class KeyService : Service() {
     }
     private val powerManager by lazy { getSystemService(PowerManager::class.java) }
     private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
-    private val bridgeLock = Any()
-    private var bridgeClient: ContentProviderClient? = null
+    // Single-owner lifecycle: only [dispatcher] acquires, uses, or closes [dispatchBridgeClient].
+    private var dispatchBridgeClient: ContentProviderClient? = null
+    private val bridgeInvalidated = AtomicBoolean(false)
     @Volatile private var prereqsValid = false
     @Volatile private var closed = false
     @Volatile private var reader: Process? = null
@@ -101,18 +114,27 @@ class KeyService : Service() {
             when (intent.action) {
                 Intent.ACTION_USER_PRESENT -> {
                     val now = SystemClock.elapsedRealtime()
-                    if (state == State.Listening && now - lastUnlockWarmMs >= UNLOCK_WARMUP_COOLDOWN_MS) {
+                    if (state == State.Listening && prereqsValid && now - lastUnlockWarmMs >= UNLOCK_WARMUP_COOLDOWN_MS) {
                         lastUnlockWarmMs = now
-                        background.execute { warmUpTarget() }
+                        submitSafe(background) { warmUpTarget() }
                     }
                 }
                 Intent.ACTION_PACKAGE_REPLACED, Intent.ACTION_PACKAGE_REMOVED, Intent.ACTION_PACKAGE_CHANGED -> {
                     if (intent.data?.schemeSpecificPart == APP) {
-                        closeBridgeClient()
-                        background.execute { verifyPrereqsAsync() }
+                        prereqsValid = false
+                        invalidateBridgeClientAsync()
+                        submitSafe(background) { verifyPrereqsAsync() }
                     }
                 }
             }
+        }
+    }
+
+    private fun submitSafe(executor: ExecutorService, task: () -> Unit) {
+        try {
+            executor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            // Service is shutting down.
         }
     }
 
@@ -157,8 +179,10 @@ class KeyService : Service() {
         registerReceivers()
         running = true
         // Pre-warm the urgent dispatch thread and target app caches before the first press arrives.
-        dispatcher.execute { }
-        background.execute { warmUpTarget() }
+        submitSafe(dispatcher) {
+            if (bridgeInvalidated.getAndSet(false)) closeOwnedBridgeClient()
+        }
+        submitSafe(background) { warmUpTarget() }
         Thread({ observe() }, "murmur-key").start()
         return START_NOT_STICKY
     }
@@ -185,39 +209,63 @@ class KeyService : Service() {
         runCatching { unregisterReceiver(systemReceiver) }
     }
 
-    private fun closeBridgeClient() {
-        synchronized(bridgeLock) {
-            runCatching { bridgeClient?.close() }
-            bridgeClient = null
-        }
+    /** Closes the persistent bridge client strictly on its single owner thread ([dispatcher]). */
+    private fun closeOwnedBridgeClient() {
+        runCatching { dispatchBridgeClient?.close() }
+        dispatchBridgeClient = null
     }
 
-    private fun callBridge(method: String, extras: Bundle?): Bundle? {
-        synchronized(bridgeLock) {
-            repeat(2) { attempt ->
-                val client = bridgeClient
-                    ?: contentResolver.acquireUnstableContentProviderClient(BRIDGE_URI)?.also { bridgeClient = it }
-                    ?: return null
-                try {
-                    return client.call(method, null, extras)
-                } catch (_: Exception) {
-                    runCatching { client.close() }
-                    bridgeClient = null
-                    if (attempt == 1) return null
-                }
-            }
-            return null
-        }
+    /** Non-blocking invalidation safe to call from main-thread receiver and shutdown paths. */
+    private fun invalidateBridgeClientAsync() {
+        bridgeInvalidated.set(true)
+        submitSafe(dispatcher) { closeOwnedBridgeClient() }
     }
+
+    /** Runs exclusively on [dispatcher]; retries once on a dead provider only. */
+    private fun callSnapBridge(extras: Bundle): String? {
+        if (closed) return null
+        if (bridgeInvalidated.getAndSet(false)) closeOwnedBridgeClient()
+        repeat(2) { attempt ->
+            if (closed) return null
+            val client = dispatchBridgeClient
+                ?: contentResolver.acquireUnstableContentProviderClient(BRIDGE_URI)?.also {
+                    dispatchBridgeClient = it
+                }
+                ?: return null
+            try {
+                return client.call("snap", null, extras)?.getString("status")
+            } catch (_: DeadObjectException) {
+                closeOwnedBridgeClient()
+                if (attempt == 1) return null
+            } catch (_: Exception) {
+                closeOwnedBridgeClient()
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun hasValidPrereqs(): Boolean =
+        Settings.canDrawOverlays(this) && paired(this) && logsAllowed(this)
 
     private fun warmUpTarget() {
-        if (closed || !prereqsValid) return
-        runCatching { callBridge("warmup", null) }
+        if (closed) return
+        val ok = hasValidPrereqs()
+        prereqsValid = ok
+        if (!ok) {
+            main.post { if (!closed) shutdown("Permission or pairing changed") }
+            return
+        }
+        runCatching {
+            contentResolver.acquireUnstableContentProviderClient(BRIDGE_URI)?.use { client ->
+                if (!closed) client.call("warmup", null, null)
+            }
+        }
     }
 
     private fun verifyPrereqsAsync() {
         if (closed) return
-        val ok = Settings.canDrawOverlays(this) && paired(this) && logsAllowed(this)
+        val ok = hasValidPrereqs()
         prereqsValid = ok
         if (!ok) {
             main.post { if (!closed) shutdown("Permission or pairing changed") }
@@ -301,9 +349,10 @@ class KeyService : Service() {
                 return
             }
 
-            // Reuses the fresh LogcatManagerService approval. Filter to system UID (1000) in logd
-            // native code to eliminate 90-99% of idle app-log wakeups; fall back automatically if
-            // a ROM's logcat rejects --uid=1000 immediately.
+            // Reuses the fresh LogcatManagerService approval. AOSP logcat applies --uid=1000 after
+            // reading from logd (keeping non-system lines off our pipe); fall back automatically if
+            // a ROM's logcat rejects --uid=1000 immediately (tolerating leading banner/header lines).
+            val myUid = AndroidProcess.myUid()
             var useUidFilter = true
             while (!closed) {
                 val startedAt = SystemClock.uptimeMillis()
@@ -322,15 +371,17 @@ class KeyService : Service() {
                     }
                 }
 
-                var sawAnyLine = false
+                var sawMeaningfulOutput = false
                 BufferedReader(InputStreamReader(process.inputStream, Charsets.US_ASCII), 1024).use { input ->
                     while (!closed) {
                         val line = input.readLine() ?: break
-                        sawAnyLine = true
                         val received = SystemClock.uptimeMillis()
                         val event = detector.parse(line, received)
-                        if (event != null) {
-                            dispatcher.execute {
+                        if (event != null || SnapPress.isSystemLogLine(line, myUid)) {
+                            sawMeaningfulOutput = true
+                        }
+                        if (event != null && !closed) {
+                            submitSafe(dispatcher) {
                                 if (!closed && SystemClock.uptimeMillis() - received < 2500) {
                                     dispatchPress(event, received)
                                 }
@@ -342,7 +393,7 @@ class KeyService : Service() {
                 val exitCode = runCatching { if (process.waitFor(200, TimeUnit.MILLISECONDS)) process.exitValue() else -1 }.getOrDefault(-1)
                 destroyProcess(process)
                 if (reader === process) reader = null
-                if (useUidFilter && !closed && !sawAnyLine && livedMs < 1500L && exitCode != 0) {
+                if (shouldRetryWithoutUidFilter(useUidFilter, closed, sawMeaningfulOutput, livedMs, exitCode)) {
                     useUidFilter = false
                     continue
                 }
@@ -360,9 +411,12 @@ class KeyService : Service() {
     }
 
     private fun dispatchPress(event: PressEvent, receivedMs: Long) {
+        if (closed) return
         if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) return
-        if (!prereqsValid) {
-            verifyPrereqsAsync()
+        val ok = hasValidPrereqs()
+        prereqsValid = ok
+        if (!ok) {
+            main.post { if (!closed) shutdown("Permission or pairing changed") }
             return
         }
         val checked = SystemClock.uptimeMillis()
@@ -382,14 +436,18 @@ class KeyService : Service() {
             putLong("seq", seq)
             putLong("event_ms", event.eventMs)
         }
-        val bridgeStatus = runCatching {
-            callBridge("snap", extras)?.getString("status")
-        }.getOrNull()
+        val bridgeStatus = runCatching { callSnapBridge(extras) }.getOrNull()
+        if (closed) return
         val routed = SystemClock.uptimeMillis()
         val timing = "detect=$lastDetectMs checks=${checked - receivedMs} bridge=${routed - checked}"
         lastBridgeStatus = bridgeStatus ?: "fallback"
 
         val nextMessage = when (bridgeStatus) {
+            "denied" -> {
+                prereqsValid = false
+                main.post { if (!closed) shutdown("Permission or pairing changed") }
+                return
+            }
             "finishing", "copied" -> {
                 lastFinish = timing
                 finishes++
@@ -398,29 +456,38 @@ class KeyService : Service() {
             "already_finishing", "starting", "restarted", "duplicate", "locked" -> {
                 "Press received · $count"
             }
-            else -> try {
-                startActivity(
-                    Intent("$APP.SNAP")
-                        .setClassName(APP, "com.murmur.app.QuickDictateActivity")
-                        .putExtra("press_ms", event.eventMs)
-                        .putExtra("press_seq", seq)
-                        .putExtra("idle", idle)
-                        .putExtra("detect_ms", lastDetectMs)
-                        .putExtra("checked_ms", checked - event.eventMs)
-                        .putExtra("launch_ms", routed - event.eventMs)
-                        .addFlags(
-                            Intent.FLAG_ACTIVITY_NEW_TASK or
-                                Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                Intent.FLAG_ACTIVITY_NO_ANIMATION
-                        )
-                )
-                lastLaunch = "$timing launchCall=${SystemClock.uptimeMillis() - routed}"
-                launches++
-                "Press received · $count"
-            } catch (_: Exception) {
-                "Could not open Murmur"
+            else -> {
+                if (closed) return
+                if (bridgeStatus == null && !hasValidPrereqs()) {
+                    prereqsValid = false
+                    main.post { if (!closed) shutdown("Permission or pairing changed") }
+                    return
+                }
+                try {
+                    startActivity(
+                        Intent("$APP.SNAP")
+                            .setClassName(APP, "com.murmur.app.QuickDictateActivity")
+                            .putExtra("press_ms", event.eventMs)
+                            .putExtra("press_seq", seq)
+                            .putExtra("idle", idle)
+                            .putExtra("detect_ms", lastDetectMs)
+                            .putExtra("checked_ms", checked - event.eventMs)
+                            .putExtra("launch_ms", routed - event.eventMs)
+                            .addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+                            )
+                    )
+                    lastLaunch = "$timing launchCall=${SystemClock.uptimeMillis() - routed}"
+                    launches++
+                    "Press received · $count"
+                } catch (_: Exception) {
+                    "Could not open Murmur"
+                }
             }
         }
+        if (closed) return
         lastDispatchMs = (SystemClock.uptimeMillis() - receivedMs).coerceAtLeast(0L)
         // The activity reads the status directly. Don't compete with the Live Alert.
         val refreshNotification = nextMessage == "Could not open Murmur" || message == "Could not open Murmur"
@@ -429,8 +496,6 @@ class KeyService : Service() {
         if (refreshNotification) main.post {
             if (!closed) getSystemService(NotificationManager::class.java).notify(NOTE, notification())
         }
-        // Re-verify overlay/pairing permissions asynchronously off the press hot-path.
-        background.execute { verifyPrereqsAsync() }
     }
 
     private fun notification(): Notification {
@@ -451,8 +516,9 @@ class KeyService : Service() {
     private fun shutdown(status: String) {
         closed = true
         running = false
+        prereqsValid = false
         unregisterReceivers()
-        closeBridgeClient()
+        invalidateBridgeClientAsync()
         updateState(State.Off, status)
         destroyProcess(reader)
         reader = null
@@ -462,7 +528,8 @@ class KeyService : Service() {
 
     override fun onDestroy() {
         if (!closed) shutdown("Off")
-        dispatcher.shutdownNow()
+        invalidateBridgeClientAsync()
+        dispatcher.shutdown()
         background.shutdownNow()
         main.removeCallbacksAndMessages(null)
         super.onDestroy()

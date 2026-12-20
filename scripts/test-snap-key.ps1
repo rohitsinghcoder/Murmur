@@ -16,8 +16,12 @@ function Measure-SnapMarkers {
         $marker = $Matches[0]
         if (!$events.ContainsKey($marker)) { $events[$marker]=0 }
         $events[$marker]++
-        if ($line -match 'ACTION_UP' -and $line -match 'downTime=(\d+)' -and $line -match 'eventTime=(\d+)') {
-            $up["$marker $($Matches[1])"]=$marker
+        if ($line -match 'ACTION_UP' -and $line -match 'downTime=(\d+)' ) {
+            $down = $Matches[1]
+            if ($line -match 'eventTime=(\d+)') {
+                $evt = $Matches[1]
+                $up["$marker $down $evt"] = $marker
+            }
         }
     }
     if (!$events.Count) { return }

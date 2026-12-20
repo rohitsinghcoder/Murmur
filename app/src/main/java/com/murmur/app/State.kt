@@ -1,5 +1,6 @@
 package com.murmur.app
 
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -15,6 +16,7 @@ enum class Phase {
     val isActive get() = this == Listening || this == Finishing
 }
 
+@Immutable
 data class DictationState(
     val phase: Phase = Phase.Off,
     /** Live transcript of the current dictation. */
@@ -23,7 +25,7 @@ data class DictationState(
     val statusHint: String = "",
     /** ElapsedRealtime timestamp when the current listening session began. */
     val recordingStartedAt: Long? = null,
-    /** Recent microphone levels (0..1), newest last, for the waveform. */
+    /** Optional preview-only waveform samples; live recording emits via [Murmur.audioLevel] instead. */
     val levels: List<Float> = emptyList(),
     val error: String? = null,
     val loadMs: Long? = null,
@@ -47,5 +49,26 @@ object Murmur {
     private val _state = MutableStateFlow(DictationState())
     val state: StateFlow<DictationState> = _state
 
+    /**
+     * High-frequency microphone level channel (0..1), decoupled from [state] so audio metering
+     * never causes whole-screen Compose recompositions or wakes detached Live Alert observers.
+     */
+    private val _audioLevel = MutableStateFlow(0f)
+    val audioLevel: StateFlow<Float> = _audioLevel
+
+    val hasAudioLevelCollectors: Boolean
+        get() = _audioLevel.subscriptionCount.value > 0
+
     fun update(change: (DictationState) -> DictationState) = _state.update(change)
+
+    /** Zero-allocation level update; completely skipped when no waveform UI is observing. */
+    fun emitAudioLevel(level: Float) {
+        if (_audioLevel.subscriptionCount.value > 0) {
+            _audioLevel.value = level
+        }
+    }
+
+    fun resetAudioLevel() {
+        if (_audioLevel.value != 0f) _audioLevel.value = 0f
+    }
 }

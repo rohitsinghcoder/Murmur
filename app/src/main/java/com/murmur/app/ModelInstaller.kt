@@ -3,11 +3,15 @@ package com.murmur.app
 import android.content.Context
 import android.os.StatFs
 import android.os.storage.StorageManager
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -25,6 +29,16 @@ internal enum class ModelPack(val label: String, val asset: String, val hash: St
 internal object ModelInstaller {
     private const val MIN_FREE_SPACE_BYTES = 1_800_000_000L
     private const val MAX_ARCHIVE_BYTES = 500_000_000L
+    private const val MAX_EXTRACTED_BYTES = 950_000_000L
+    private const val STREAM_BUF_BYTES = 256 * 1024
+    private const val WRITE_BUF_BYTES = 512 * 1024
+
+    // Shared singleton client prevents per-download thread/connection pool leaks.
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .followSslRedirects(false)
+            .build()
+    }
 
     data class Status(val running: Boolean = false, val message: String = "")
 
@@ -34,9 +48,15 @@ internal object ModelInstaller {
     ) {
         private val lock = Any()
         private var job: Job? = null
+        @Volatile private var activeCall: Call? = null
+
+        internal fun attachCall(call: Call?) {
+            activeCall = call
+        }
 
         fun cancel() {
             val current = synchronized(lock) { job }
+            activeCall?.cancel()
             current?.cancel()
         }
 
@@ -47,14 +67,18 @@ internal object ModelInstaller {
                 status.value = Status(true, "Connecting…")
                 lateinit var created: Job
                 created = scope.launch(start = CoroutineStart.LAZY) {
-                    val finalStatus = run(
-                        { coroutineContext.ensureActive() },
-                        { update ->
-                            synchronized(lock) {
-                                if (job === created && coroutineContext.isActive) status.value = update
-                            }
-                        },
-                    )
+                    val finalStatus = try {
+                        run(
+                            { coroutineContext.ensureActive() },
+                            { update ->
+                                synchronized(lock) {
+                                    if (job === created && coroutineContext.isActive) status.value = update
+                                }
+                            },
+                        )
+                    } finally {
+                        activeCall = null
+                    }
                     synchronized(lock) {
                         if (job === created) {
                             status.value = finalStatus
@@ -65,6 +89,7 @@ internal object ModelInstaller {
                 launched = created
                 job = launched
                 launched.invokeOnCompletion { cause ->
+                    activeCall?.cancel()
                     synchronized(lock) {
                         if (job === launched) {
                             if (status.value.running) {
@@ -90,6 +115,9 @@ internal object ModelInstaller {
     fun cancel() = runner.cancel()
 
     private fun availableStorageBytes(ctx: Context, dir: File, requiredBytes: Long): Long {
+        // Avoid evicting other apps' caches via allocateBytes() when plenty of free space exists.
+        val statBytes = runCatching { StatFs(dir.path).availableBytes }.getOrDefault(0L)
+        if (statBytes > requiredBytes) return statBytes
         val storage = ctx.getSystemService(StorageManager::class.java)
         if (storage != null) {
             val allocatable = runCatching {
@@ -102,7 +130,7 @@ internal object ModelInstaller {
             }.getOrNull()
             if (allocatable != null) return allocatable
         }
-        return StatFs(dir.path).availableBytes
+        return statBytes
     }
 
     /**
@@ -127,8 +155,56 @@ internal object ModelInstaller {
     }
 
     /**
-     * Downloads, verifies, unpacks, and commits [pack] without touching [target] until the
-     * archive digest and all required files have been verified in [stage].
+     * Wraps the raw download stream to compute SHA-256, enforce [maxArchiveBytes], check cancellation,
+     * and throttle status updates to 1 MB steps while streaming directly into BZip2 + Tar unpack
+     * (eliminating ~928 MB of intermediate cache write + read I/O and overlapping unpack with download).
+     */
+    private class DigestCountingInputStream(
+        input: InputStream,
+        private val digest: MessageDigest,
+        private val maxArchiveBytes: Long,
+        private val checkActive: () -> Unit,
+        private val onStatus: (Status) -> Unit,
+    ) : FilterInputStream(input) {
+        var bytesRead = 0L
+            private set
+        private var lastReportedMb = -1L
+
+        private fun account(n: Int) {
+            if (n <= 0) return
+            bytesRead += n
+            check(bytesRead <= maxArchiveBytes) { "Unexpected model size." }
+            val mb = bytesRead / 1_000_000L
+            if (mb != lastReportedMb) {
+                lastReportedMb = mb
+                onStatus(Status(true, "Downloaded $mb MB"))
+            }
+        }
+
+        override fun read(): Int {
+            checkActive()
+            val b = `in`.read()
+            if (b >= 0) {
+                digest.update(b.toByte())
+                account(1)
+            }
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            checkActive()
+            val n = `in`.read(b, off, len)
+            if (n > 0) {
+                digest.update(b, off, n)
+                account(n)
+            }
+            return n
+        }
+    }
+
+    /**
+     * Downloads, verifies, unpacks, and commits [pack] in a single streaming pass without touching
+     * [target] until the full-archive SHA-256 digest and all required files are verified in [stage].
      */
     internal fun installPack(
         pack: ModelPack,
@@ -149,50 +225,54 @@ internal object ModelInstaller {
             check(stage.mkdirs()) { "Could not prepare offline storage." }
             val digest = MessageDigest.getInstance("SHA-256")
             val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/" + pack.asset + ".tar.bz2"
-            openDownload(url).use { input ->
-                tmp.outputStream().use { output ->
-                    val buffer = ByteArray(128 * 1024)
-                    var bytes = 0L
-                    while (true) {
-                        checkActive()
-                        val size = input.read(buffer)
-                        if (size < 0) break
-                        bytes += size
-                        check(bytes <= maxArchiveBytes) { "Unexpected model size." }
-                        output.write(buffer, 0, size)
-                        digest.update(buffer, 0, size)
-                        onStatus(Status(true, "Downloaded " + bytes / 1_000_000 + " MB"))
-                    }
-                }
-            }
-            check(digest.digest().joinToString("") { "%02x".format(it) } == expectedHash) {
-                "Download failed verification. Try again."
-            }
-            onStatus(Status(true, "Unpacking model…"))
             val npu = pack == ModelPack.Npu
             val suffix = if (npu) ".bin" else ".int8.onnx"
             val files = mutableSetOf("encoder" + suffix, "decoder" + suffix, "joiner" + suffix, "tokens.txt")
-            TarArchiveInputStream(BZip2CompressorInputStream(tmp.inputStream().buffered())).use { tar ->
+            val copyBuf = ByteArray(STREAM_BUF_BYTES)
+            var extractedBytes = 0L
+
+            openDownload(url).use { rawIn ->
+                val countingIn = DigestCountingInputStream(
+                    input = rawIn,
+                    digest = digest,
+                    maxArchiveBytes = maxArchiveBytes,
+                    checkActive = checkActive,
+                    onStatus = onStatus,
+                )
+                val bufferedIn = BufferedInputStream(countingIn, STREAM_BUF_BYTES)
+                val bz2In = BZip2CompressorInputStream(bufferedIn, true)
+                val tar = TarArchiveInputStream(bz2In)
                 while (files.isNotEmpty()) {
                     checkActive()
                     val entry = tar.nextEntry ?: break
                     val name = entry.name.substringAfterLast('/')
                     if (!entry.isFile || !files.remove(name)) continue
-                    File(stage, name).outputStream().use { output ->
-                        val buffer = ByteArray(128 * 1024)
+                    BufferedOutputStream(File(stage, name).outputStream(), WRITE_BUF_BYTES).use { output ->
                         while (true) {
                             checkActive()
-                            val size = tar.read(buffer)
+                            val size = tar.read(copyBuf)
                             if (size < 0) break
-                            output.write(buffer, 0, size)
+                            extractedBytes += size
+                            check(extractedBytes <= MAX_EXTRACTED_BYTES) { "Unexpected model size." }
+                            output.write(copyBuf, 0, size)
                         }
                     }
                 }
+                // Drain remaining compressed bytes to true EOF so SHA-256 hashes the entire archive.
+                onStatus(Status(true, "Verifying model…"))
+                while (countingIn.read(copyBuf) >= 0) {
+                    // checkActive() & digest.update() run inside countingIn.read().
+                }
+            }
+
+            check(digest.digest().joinToString("") { "%02x".format(it) } == expectedHash) {
+                "Download failed verification. Try again."
             }
             check(files.isEmpty()) { "Missing model files." }
             if (npu) File(stage, "soc.txt").writeText("SM8850")
             checkActive()
             check(swapDirectory(stage, target)) { "Could not install the offline files." }
+            Engine.invalidateInstallCache()
             Status(message = "Model installed")
         } catch (_: CancellationException) {
             Status(message = "Download cancelled")
@@ -206,19 +286,22 @@ internal object ModelInstaller {
     }
 
     fun start(ctx: Context, pack: ModelPack) {
+        val appCtx = ctx.applicationContext
         runner.start { checkActive, onStatus ->
-            val tmp = File(ctx.cacheDir, "offline.tar.bz2")
-            val stage = File(ctx.filesDir, "model-install")
-            val target = if (pack == ModelPack.Npu) Engine.npuDir(ctx) else Engine.modelDir(ctx)
-            val client = OkHttpClient.Builder().followSslRedirects(false).build()
-            installPack(
+            val tmp = File(appCtx.cacheDir, "offline.tar.bz2")
+            val stage = File(appCtx.filesDir, "model-install")
+            val target = if (pack == ModelPack.Npu) Engine.npuDir(appCtx) else Engine.modelDir(appCtx)
+            val result = installPack(
                 pack = pack,
                 tmp = tmp,
                 stage = stage,
                 target = target,
-                availableSpaceBytes = { availableStorageBytes(ctx, ctx.filesDir, MIN_FREE_SPACE_BYTES) },
+                availableSpaceBytes = { availableStorageBytes(appCtx, appCtx.filesDir, MIN_FREE_SPACE_BYTES) },
                 openDownload = { url ->
-                    val response = client.newCall(Request.Builder().url(url).build()).execute()
+                    val call = httpClient.newCall(Request.Builder().url(url).build())
+                    runner.attachCall(call)
+                    checkActive()
+                    val response = call.execute()
                     if (!response.isSuccessful) {
                         response.close()
                         error("Download unavailable. Try again later.")
@@ -232,6 +315,10 @@ internal object ModelInstaller {
                 onStatus = onStatus,
                 checkActive = checkActive,
             )
+            if (result.message == "Model installed") {
+                DictationService.instance?.reloadModel()
+            }
+            result
         }
     }
 }

@@ -21,34 +21,27 @@ data class SpeedResult(
 
 /** Transcribes the bundled sample recording as fast as possible to measure model speed. */
 object SpeedTest {
+    private const val INV_32768 = 1f / 32768f
+
     fun sample(ctx: Context) = File(Engine.modelDir(ctx), "sample.wav")
 
     fun run(ctx: Context, wav: File = sample(ctx)): SpeedResult {
         val samples = readWav(wav)
         val t = Engine.transcriber(ctx)
+        val backend = t.backend
         val t0 = SystemClock.elapsedRealtime()
         val cpu0 = Process.getElapsedCpuTime()
-        val chunk = SAMPLE_RATE / 20
-        val text = try {
-            var i = 0
-            while (i < samples.size) {
-                t.accept(samples.copyOfRange(i, minOf(i + chunk, samples.size)))
-                i += chunk
-            }
-            t.finish()
-        } finally {
-            t.release()
-        }
+        val text = t.transcribeBatch(samples)
         return SpeedResult(
             audioMs = samples.size * 1000L / SAMPLE_RATE,
             decodeMs = SystemClock.elapsedRealtime() - t0,
             cpuMs = Process.getElapsedCpuTime() - cpu0,
-            backend = Engine.backend,
+            backend = backend,
             text = text,
         )
     }
 
-    /** Reads a 16 kHz, 16-bit mono PCM WAV file into floats. */
+    /** Reads a 16 kHz, 16-bit mono PCM WAV file into floats without per-sample ByteBuffer overhead. */
     private fun readWav(file: File): FloatArray {
         val bytes = file.readBytes()
         val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -58,7 +51,6 @@ object SpeedTest {
             val size = buf.getInt(pos + 4)
             if (size < 0) break
             if (id == "fmt " && size >= 16 && pos + 24 <= bytes.size) {
-                // Any other format would be fed to the model as noise and give a bogus result.
                 val format = buf.getShort(pos + 8).toInt() and 0xFFFF
                 val channels = buf.getShort(pos + 10).toInt()
                 val rate = buf.getInt(pos + 12)
@@ -70,7 +62,12 @@ object SpeedTest {
             }
             if (id == "data") {
                 val count = minOf(size, bytes.size - pos - 8) / 2
-                return FloatArray(count) { buf.getShort(pos + 8 + it * 2) / 32768f }
+                val base = pos + 8
+                return FloatArray(count) { i ->
+                    val o = base + i * 2
+                    val s = (bytes[o].toInt() and 0xFF) or (bytes[o + 1].toInt() shl 8)
+                    s * INV_32768
+                }
             }
             pos += 8 + size + (size and 1)
         }

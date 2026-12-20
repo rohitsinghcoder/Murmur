@@ -1,6 +1,7 @@
 package com.murmur.app
 
 import android.content.Context
+import android.os.Process
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONArray
@@ -8,6 +9,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class VocabEntry(
     val word: String,
@@ -44,77 +46,273 @@ data class LearnedChange(
  * - Stores custom words/names/tech terms and `wrong → right` replacement rules on-device.
  * - Feeds learned terms into both Whisper `prompt` biasing and Smart LLM Cleanup context,
  *   and applies deterministic replacements offline too.
- * - Automatically extracts corrections when the user edits a transcript in Murmur or fixes
- *   a misheard word right after dictation in another app.
+ * - Uses a cached two-phase boundary-anchored character Trie ([CompiledMemoryIndex]) keyed on
+ *   [MemorySnapshot] identity so [applyDeterministic], [buildWhisperPrompt], and
+ *   [buildLlmMemoryContext] run in O(N)/O(1) with zero regex compilation on the hot path.
  */
 object PersonalMemory {
     private const val MAX_VOCAB = 400
     private const val MAX_CORRECTIONS = 300
     private const val MAX_AUTO_CHANGES_PER_EDIT = 4
+    private const val MAX_GEMINI_VOCAB = 120
 
     private val _snapshot = MutableStateFlow(MemorySnapshot())
     val snapshot: StateFlow<MemorySnapshot> = _snapshot
 
     @Volatile private var loaded = false
-    private var readFailed = false
-    private val io = Executors.newSingleThreadExecutor()
+    @Volatile private var readFailed = false
+    private val saveScheduled = AtomicBoolean(false)
+    private val io = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            r.run()
+        }, "murmur-memory-io").apply { isDaemon = true }
+    }
 
-    private fun file(ctx: Context) = File(ctx.filesDir, "memory.json")
+    // ---- Cached Trie + Prompt Index (rebuilt once per MemorySnapshot mutation) ----
 
-    @Synchronized
+    private class TrieNode<T> {
+        var ascii: Array<TrieNode<T>?>? = null
+        var extra: HashMap<Char, TrieNode<T>>? = null
+        var value: T? = null
+
+        fun child(c: Char): TrieNode<T>? {
+            val lc = lowerFast(c)
+            val code = lc.code
+            return if (code < 128) ascii?.get(code) else extra?.get(lc)
+        }
+
+        fun getOrCreate(c: Char): TrieNode<T> {
+            val lc = lowerFast(c)
+            val code = lc.code
+            if (code < 128) {
+                val table = ascii ?: arrayOfNulls<TrieNode<T>>(128).also { ascii = it }
+                return table[code] ?: TrieNode<T>().also { table[code] = it }
+            }
+            val map = extra ?: HashMap<Char, TrieNode<T>>(4).also { extra = it }
+            return map.getOrPut(lc) { TrieNode() }
+        }
+    }
+
+    private class CompiledRule(
+        val right: String,
+        val rightCap: String,
+        val canSentenceCap: Boolean,
+    )
+
+    private class CompiledMemoryIndex(
+        val snap: MemorySnapshot,
+        val correctionRoot: TrieNode<CompiledRule>?,
+        val vocabRoot: TrieNode<String>?,
+        val whisperVocabPrefix: String,
+        val llmContext: String,
+        val geminiVocab: List<String>,
+    )
+
+    @Volatile private var indexCache: CompiledMemoryIndex? = null
+
+    private fun indexFor(snap: MemorySnapshot): CompiledMemoryIndex {
+        val cached = indexCache
+        if (cached != null && cached.snap === snap) return cached
+        return buildIndex(snap).also { indexCache = it }
+    }
+
+    private fun buildIndex(snap: MemorySnapshot): CompiledMemoryIndex {
+        var corrRoot: TrieNode<CompiledRule>? = null
+        if (snap.corrections.isNotEmpty()) {
+            val root = TrieNode<CompiledRule>()
+            // Insert longest-first (tie-break: keep earlier rule if duplicate key)
+            for (rule in snap.corrections) {
+                if (rule.wrong.isEmpty()) continue
+                var node = root
+                for (k in 0 until rule.wrong.length) {
+                    node = node.getOrCreate(rule.wrong[k])
+                }
+                if (node.value == null) {
+                    val rep = rule.right
+                    val canCap = rep.isNotEmpty() && rep[0].isLowerCase() && !hasSpecialCasing(rep)
+                    val repCap = if (canCap) rep.replaceFirstChar { it.uppercaseChar() } else rep
+                    node.value = CompiledRule(rep, repCap, canCap)
+                }
+            }
+            corrRoot = root
+        }
+
+        var vocabRoot: TrieNode<String>? = null
+        if (snap.vocab.isNotEmpty()) {
+            var root: TrieNode<String>? = null
+            for (entry in snap.vocab) {
+                val w = entry.word
+                if (w.isEmpty() || !hasSpecialCasing(w)) continue
+                val r = root ?: TrieNode<String>().also { root = it }
+                var node = r
+                for (k in 0 until w.length) {
+                    node = node.getOrCreate(w[k])
+                }
+                if (node.value == null) node.value = w
+            }
+            vocabRoot = root
+        }
+
+        val sortedVocab = if (snap.vocab.size > 1) {
+            snap.vocab.sortedWith(compareByDescending<VocabEntry> { it.hits }.thenByDescending { it.addedAt })
+        } else {
+            snap.vocab
+        }
+        val sortedCorr = if (snap.corrections.size > 1) {
+            snap.corrections.sortedWith(compareByDescending<CorrectionRule> { it.hits }.thenByDescending { it.addedAt })
+        } else {
+            snap.corrections
+        }
+
+        // Precompute Whisper vocabulary prefix (<= 340 chars).
+        val whisperPrefix = if (sortedVocab.isEmpty() && sortedCorr.isEmpty()) {
+            ""
+        } else {
+            val seen = HashSet<String>(64)
+            val sb = StringBuilder(360)
+            sb.append("Vocabulary: ")
+            var first = true
+            var full = false
+            fun tryAdd(term: String) {
+                if (full || !seen.add(term)) return
+                val extraLen = if (first) term.length else term.length + 2
+                if (sb.length + extraLen > 340) {
+                    full = true
+                    return
+                }
+                if (!first) sb.append(", ")
+                sb.append(term)
+                first = false
+            }
+            for (v in sortedVocab) {
+                tryAdd(v.word)
+                if (full) break
+            }
+            if (!full) {
+                for (c in sortedCorr) {
+                    if (c.right.length <= 40) tryAdd(c.right)
+                    if (full) break
+                }
+            }
+            if (first) "" else sb.append('.').toString()
+        }
+
+        // Precompute LLM system memory context.
+        val llmCtx = if (snap.isEmpty) {
+            ""
+        } else {
+            val sb = StringBuilder(256)
+            if (sortedVocab.isNotEmpty()) {
+                sb.append("User vocabulary (prefer these exact spellings): ")
+                val limit = minOf(40, sortedVocab.size)
+                for (k in 0 until limit) {
+                    if (k > 0) sb.append(", ")
+                    sb.append(sortedVocab[k].word)
+                }
+            }
+            if (sortedCorr.isNotEmpty()) {
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append("Known speech corrections: ")
+                val limit = minOf(25, sortedCorr.size)
+                for (k in 0 until limit) {
+                    if (k > 0) sb.append("; ")
+                    sb.append('"').append(sortedCorr[k].wrong).append("\" -> \"").append(sortedCorr[k].right).append('"')
+                }
+            }
+            sb.toString()
+        }
+
+        // Precompute hit-ranked top-120 Gemini customVocabulary (manual entries prioritized, then hits).
+        val geminiVocab = if (snap.isEmpty) {
+            emptyList()
+        } else {
+            val terms = LinkedHashSet<String>(MAX_GEMINI_VOCAB)
+            for (v in sortedVocab) {
+                if (!v.autoLearned && terms.add(v.word) && terms.size >= MAX_GEMINI_VOCAB) break
+            }
+            if (terms.size < MAX_GEMINI_VOCAB) {
+                for (v in sortedVocab) {
+                    if (terms.add(v.word) && terms.size >= MAX_GEMINI_VOCAB) break
+                }
+            }
+            if (terms.size < MAX_GEMINI_VOCAB) {
+                for (c in sortedCorr) {
+                    if (c.right.length <= 48 && terms.add(c.right) && terms.size >= MAX_GEMINI_VOCAB) break
+                }
+            }
+            terms.toList()
+        }
+
+        return CompiledMemoryIndex(snap, corrRoot, vocabRoot, whisperPrefix, llmCtx, geminiVocab)
+    }
+
+    private fun file(ctx: Context) = File(ctx.applicationContext.filesDir, "memory.json")
+
     fun load(ctx: Context) {
         if (loaded) return
-        val f = file(ctx)
-        if (!f.exists()) {
+        synchronized(this) {
+            if (loaded) return
+            val f = file(ctx)
+            if (!f.exists()) {
+                loaded = true
+                return
+            }
+            val raw = runCatching { f.readText() }.getOrElse {
+                readFailed = true
+                loaded = true
+                return
+            }
+            val parsed = runCatching { parseJson(raw) }.getOrNull()
+            if (parsed != null) {
+                _snapshot.value = parsed
+                indexFor(parsed)
+            } else {
+                readFailed = true
+            }
             loaded = true
-            return
         }
-        val raw = runCatching { f.readText() }.getOrElse {
-            readFailed = true
-            loaded = true
-            return
-        }
-        val parsed = runCatching { parseJson(raw) }.getOrNull()
-        if (parsed != null) {
-            _snapshot.value = parsed
-        } else {
-            readFailed = true
-        }
-        loaded = true
     }
 
     @Synchronized
     fun addVocab(ctx: Context, rawWord: String, autoLearned: Boolean = false): Boolean {
         load(ctx)
-        val word = rawWord.trim().replace(MULTI_SPACE, " ")
-        if (word.length < 2 || word.length > 60) return false
-        val now = System.currentTimeMillis()
         val current = _snapshot.value
-        val existingIdx = current.vocab.indexOfFirst { it.word.equals(word, ignoreCase = true) }
         val updated = current.vocab.toMutableList()
-        if (existingIdx >= 0) {
-            val prev = updated[existingIdx]
-            updated[existingIdx] = prev.copy(
-                word = word,
-                autoLearned = prev.autoLearned && autoLearned,
-                addedAt = now,
-                hits = prev.hits + 1,
-            )
-        } else {
-            updated.add(0, VocabEntry(word = word, autoLearned = autoLearned, addedAt = now, hits = 1))
+        val changed = mutateVocabList(updated, rawWord, autoLearned, System.currentTimeMillis())
+        if (!changed && updated.size == current.vocab.size) {
+            // Check if hit count incremented even if word spelling didn't change
+            if (updated == current.vocab) return false
         }
         val trimmed = updated.sortedByDescending { it.addedAt }.take(MAX_VOCAB)
         _snapshot.value = current.copy(vocab = trimmed)
         save(ctx)
-        return existingIdx < 0 || current.vocab[existingIdx].word != word
+        return changed
     }
 
-    /** Adds comma- or newline-separated words/phrases in one go. */
+    /** Adds comma- or newline-separated words/phrases in one batched sort + save. */
     @Synchronized
     fun addVocabBulk(ctx: Context, input: String): Int {
+        load(ctx)
+        val current = _snapshot.value
+        val updated = current.vocab.toMutableList()
+        val baseNow = System.currentTimeMillis()
         var added = 0
+        var mutated = false
+        var offset = 0L
         for (part in input.split(',', '\n', ';')) {
-            if (addVocab(ctx, part, autoLearned = false)) added++
+            val beforeSize = updated.size
+            if (mutateVocabList(updated, part, autoLearned = false, now = baseNow + offset++)) {
+                added++
+                mutated = true
+            } else if (updated.size != beforeSize || part.trim().length in 2..60) {
+                mutated = true
+            }
+        }
+        if (mutated) {
+            val trimmed = updated.sortedByDescending { it.addedAt }.take(MAX_VOCAB)
+            _snapshot.value = current.copy(vocab = trimmed)
+            save(ctx)
         }
         return added
     }
@@ -135,36 +333,18 @@ object PersonalMemory {
         autoLearned: Boolean = false,
     ): Boolean {
         load(ctx)
-        val wrong = rawWrong.trim().replace(MULTI_SPACE, " ")
-        val right = rawRight.trim().replace(MULTI_SPACE, " ")
-        if (wrong.isEmpty() || right.isEmpty() || wrong == right || wrong.length > 60 || right.length > 60) {
-            return false
-        }
-        val now = System.currentTimeMillis()
         val current = _snapshot.value
-        val existingIdx = current.corrections.indexOfFirst { it.wrong.equals(wrong, ignoreCase = true) }
-        val updated = current.corrections.toMutableList()
-        if (existingIdx >= 0) {
-            val prev = updated[existingIdx]
-            updated[existingIdx] = prev.copy(
-                wrong = wrong,
-                right = right,
-                autoLearned = prev.autoLearned && autoLearned,
-                addedAt = now,
-                hits = prev.hits + 1,
-            )
-        } else {
-            updated.add(0, CorrectionRule(wrong = wrong, right = right, autoLearned = autoLearned, addedAt = now))
-        }
-        val trimmed = updated.sortedByDescending { it.addedAt }.take(MAX_CORRECTIONS)
-        _snapshot.value = current.copy(corrections = trimmed)
-        // Also remember distinctive right-hand words in vocabulary so Whisper hears them natively.
-        if (isDistinctiveVocab(right)) {
-            addVocab(ctx, right, autoLearned = autoLearned)
-        } else {
-            save(ctx)
-        }
-        return existingIdx < 0 || current.corrections[existingIdx].right != right
+        val updatedCorr = current.corrections.toMutableList()
+        val updatedVocab = current.vocab.toMutableList()
+        val now = System.currentTimeMillis()
+        val result = mutateCorrectionLists(updatedCorr, updatedVocab, rawWrong, rawRight, autoLearned, now)
+        if (!result.mutated) return false
+        _snapshot.value = MemorySnapshot(
+            vocab = updatedVocab.sortedByDescending { it.addedAt }.take(MAX_VOCAB),
+            corrections = updatedCorr.sortedByDescending { it.addedAt }.take(MAX_CORRECTIONS),
+        )
+        save(ctx)
+        return result.changed
     }
 
     @Synchronized
@@ -177,15 +357,18 @@ object PersonalMemory {
 
     @Synchronized
     fun clearAll(ctx: Context) {
+        val targetFile = file(ctx)
         _snapshot.value = MemorySnapshot()
+        indexCache = null
         loaded = true
         readFailed = false
-        io.execute { runCatching { file(ctx).delete() } }
+        saveScheduled.set(false)
+        io.execute { runCatching { targetFile.delete() } }
     }
 
     /**
      * Learns vocabulary and safe correction rules from a user edit (`original` → `edited`).
-     * Returns what was newly learned so the UI can show a brief confirmation.
+     * Batches all mutations into a single sort, snapshot emission, and coalesced disk write.
      */
     @Synchronized
     fun learnFromEdit(
@@ -197,19 +380,111 @@ object PersonalMemory {
         load(ctx)
         val extracted = extractLearnings(original, edited)
         if (extracted.corrections.isEmpty() && extracted.vocab.isEmpty()) return emptyList()
+        val current = _snapshot.value
+        val updatedCorr = current.corrections.toMutableList()
+        val updatedVocab = current.vocab.toMutableList()
+        val baseNow = System.currentTimeMillis()
+        var offset = 0L
+        var anyMutated = false
         val learned = ArrayList<LearnedChange>()
         for ((wrong, right) in extracted.corrections) {
-            if (addCorrection(ctx, wrong, right, autoLearned = autoLearned)) {
+            val res = mutateCorrectionLists(updatedCorr, updatedVocab, wrong, right, autoLearned, baseNow + offset++)
+            if (res.mutated) anyMutated = true
+            if (res.changed) {
                 learned += LearnedChange("$wrong → $right", isCorrection = true, key = wrong)
             }
         }
         for (word in extracted.vocab) {
             if (learned.any { it.isCorrection && it.display.endsWith("→ $word") }) continue
-            if (addVocab(ctx, word, autoLearned = autoLearned)) {
+            val changed = mutateVocabList(updatedVocab, word, autoLearned, baseNow + offset++)
+            if (changed) {
+                anyMutated = true
                 learned += LearnedChange(word, isCorrection = false, key = word)
             }
         }
+        if (anyMutated) {
+            _snapshot.value = MemorySnapshot(
+                vocab = updatedVocab.sortedByDescending { it.addedAt }.take(MAX_VOCAB),
+                corrections = updatedCorr.sortedByDescending { it.addedAt }.take(MAX_CORRECTIONS),
+            )
+            save(ctx)
+        }
         return learned
+    }
+
+    private data class MutateResult(val mutated: Boolean, val changed: Boolean)
+
+    private fun mutateVocabList(
+        updated: MutableList<VocabEntry>,
+        rawWord: String,
+        autoLearned: Boolean,
+        now: Long,
+    ): Boolean {
+        val word = normalizeSpaces(rawWord)
+        if (word.length < 2 || word.length > 60) return false
+        val existingIdx = updated.indexOfFirst { it.word.equals(word, ignoreCase = true) }
+        return if (existingIdx >= 0) {
+            val prev = updated[existingIdx]
+            updated[existingIdx] = prev.copy(
+                word = word,
+                autoLearned = prev.autoLearned && autoLearned,
+                addedAt = now,
+                hits = prev.hits + 1,
+            )
+            prev.word != word
+        } else {
+            updated.add(0, VocabEntry(word = word, autoLearned = autoLearned, addedAt = now, hits = 1))
+            true
+        }
+    }
+
+    private fun mutateCorrectionLists(
+        updatedCorr: MutableList<CorrectionRule>,
+        updatedVocab: MutableList<VocabEntry>,
+        rawWrong: String,
+        rawRight: String,
+        autoLearned: Boolean,
+        now: Long,
+    ): MutateResult {
+        val wrong = normalizeSpaces(rawWrong)
+        val right = normalizeSpaces(rawRight)
+        if (wrong.isEmpty() || right.isEmpty() || wrong == right || wrong.length > 60 || right.length > 60) {
+            return MutateResult(mutated = false, changed = false)
+        }
+        val existingIdx = updatedCorr.indexOfFirst { it.wrong.equals(wrong, ignoreCase = true) }
+        val changed = if (existingIdx >= 0) {
+            val prev = updatedCorr[existingIdx]
+            updatedCorr[existingIdx] = prev.copy(
+                wrong = wrong,
+                right = right,
+                autoLearned = prev.autoLearned && autoLearned,
+                addedAt = now,
+                hits = prev.hits + 1,
+            )
+            prev.right != right
+        } else {
+            updatedCorr.add(0, CorrectionRule(wrong = wrong, right = right, autoLearned = autoLearned, addedAt = now))
+            true
+        }
+        if (isDistinctiveVocab(right)) {
+            mutateVocabList(updatedVocab, right, autoLearned, now)
+        }
+        return MutateResult(mutated = true, changed = changed)
+    }
+
+    private fun normalizeSpaces(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        var needsCollapse = false
+        for (i in 0 until trimmed.length) {
+            val c = trimmed[i]
+            if (c.isWhitespace() && (c != ' ' || (i + 1 < trimmed.length && trimmed[i + 1].isWhitespace()))) {
+                needsCollapse = true
+                break
+            }
+        }
+        if (!needsCollapse) return trimmed
+        return MULTI_SPACE.replace(trimmed, " ")
     }
 
     fun applyDeterministic(ctx: Context, text: String): String {
@@ -227,6 +502,14 @@ object PersonalMemory {
         return buildLlmMemoryContext(_snapshot.value)
     }
 
+    /** Hit-ranked top vocabulary list for Gemini customVocabulary (keeps Live setup frame compact). */
+    fun geminiVocabulary(ctx: Context): List<String> {
+        load(ctx)
+        val snap = _snapshot.value
+        if (snap.isEmpty) return emptyList()
+        return indexFor(snap).geminiVocab
+    }
+
     // ---- Pure functions (unit-testable without Android Context) ----
 
     data class ExtractedLearnings(
@@ -236,52 +519,67 @@ object PersonalMemory {
 
     /**
      * Diffs [original] vs [edited] at word level and extracts safe correction rules & vocabulary.
-     * Guards against corrupting common everyday English words (e.g., editing "work" → "walk"
-     * won't create a blind global rule turning every "work" into "walk").
+     * Trims identical prefix and suffix before running a flattened 1D LCS table so single-word
+     * edits in long transcripts run in O(N) rather than O(N^2).
      */
     fun extractLearnings(original: String, edited: String): ExtractedLearnings {
         val origTokens = tokenizeWords(original)
         val editTokens = tokenizeWords(edited)
         if (origTokens.isEmpty() || editTokens.isEmpty()) return ExtractedLearnings(emptyList(), emptyList())
         if (origTokens == editTokens) return ExtractedLearnings(emptyList(), emptyList())
-        // Skip huge diffs (user replaced the entire text rather than fixing dictation errors).
         if (origTokens.size > 160 || editTokens.size > 160) return ExtractedLearnings(emptyList(), emptyList())
 
         val n = origTokens.size
         val m = editTokens.size
-        // Exact-case LCS keeps casing-only corrections visible as diff spans!
-        val dp = Array(n + 1) { IntArray(m + 1) }
-        for (i in n - 1 downTo 0) {
-            for (j in m - 1 downTo 0) {
-                dp[i][j] = if (origTokens[i] == editTokens[j]) {
-                    dp[i + 1][j + 1] + 1
+        val minLen = minOf(n, m)
+
+        var prefix = 0
+        while (prefix < minLen && origTokens[prefix] == editTokens[prefix]) prefix++
+        var suffix = 0
+        while (suffix < minLen - prefix &&
+            origTokens[n - 1 - suffix] == editTokens[m - 1 - suffix]
+        ) suffix++
+
+        val nMid = n - prefix - suffix
+        val mMid = m - prefix - suffix
+
+        // Flattened 1D LCS table on the differing middle slice only.
+        val stride = mMid + 1
+        val dp = IntArray((nMid + 1) * stride)
+        for (i in nMid - 1 downTo 0) {
+            val rowOff = i * stride
+            val nextRowOff = rowOff + stride
+            val origTok = origTokens[prefix + i]
+            for (j in mMid - 1 downTo 0) {
+                dp[rowOff + j] = if (origTok == editTokens[prefix + j]) {
+                    dp[nextRowOff + j + 1] + 1
                 } else {
-                    maxOf(dp[i + 1][j], dp[i][j + 1])
+                    maxOf(dp[nextRowOff + j], dp[rowOff + j + 1])
                 }
             }
         }
 
-        // Collect matched anchor index pairs.
-        val anchors = ArrayList<Pair<Int, Int>>()
+        val anchors = ArrayList<Pair<Int, Int>>(minOf(nMid, mMid) + 1)
         var i = 0
         var j = 0
-        while (i < n && j < m) {
+        while (i < nMid && j < mMid) {
+            val rowOff = i * stride
             when {
-                origTokens[i] == editTokens[j] -> {
-                    anchors += i to j
+                origTokens[prefix + i] == editTokens[prefix + j] -> {
+                    anchors += (prefix + i) to (prefix + j)
                     i++
                     j++
                 }
-                dp[i + 1][j] >= dp[i][j + 1] -> i++
+                dp[rowOff + stride + j] >= dp[rowOff + j + 1] -> i++
                 else -> j++
             }
         }
-        anchors += n to m
+        anchors += (prefix + nMid) to (prefix + mMid)
 
         val corrections = LinkedHashMap<String, String>()
         val vocab = LinkedHashSet<String>()
-        var prevI = 0
-        var prevJ = 0
+        var prevI = prefix
+        var prevJ = prefix
         var diffSpans = 0
 
         for ((ai, aj) in anchors) {
@@ -299,8 +597,8 @@ object PersonalMemory {
             if (origSpan.isEmpty() || editSpan.isEmpty()) continue
             if (origSpan.size > 3 || editSpan.size > 3) continue
 
-            val wrong = origSpan.joinToString(" ")
-            val right = editSpan.joinToString(" ")
+            val wrong = if (origSpan.size == 1) origSpan[0] else origSpan.joinToString(" ")
+            val right = if (editSpan.size == 1) editSpan[0] else editSpan.joinToString(" ")
             if (wrong == right || right.length > 48) continue
 
             // Case 1: Casing-only fix ("github" → "GitHub", "adb" → "ADB", "wispr flow" → "Wispr Flow").
@@ -308,7 +606,7 @@ object PersonalMemory {
                 val simpleStartCap = atSentenceStart &&
                     editSpan.size == 1 &&
                     right[0].isUpperCase() &&
-                    right.drop(1).all { it.isLowerCase() } &&
+                    isRestLower(right) &&
                     right.lowercase() in COMMON_WORDS
                 if (!simpleStartCap && hasSpecialCasing(right)) {
                     corrections[wrong.lowercase()] = right
@@ -321,9 +619,7 @@ object PersonalMemory {
             if (origSpan.size >= 2 || editSpan.size >= 2) {
                 val wrongAllCommon = origSpan.all { it.lowercase() in COMMON_WORDS }
                 val rightAllCommon = editSpan.all { it.lowercase() in COMMON_WORDS }
-                // Avoid learning ordinary phrasing edits like "in the" → "on the".
                 if (wrongAllCommon && rightAllCommon) continue
-                // Don't create a single common-word trigger like "in" → "in Claude".
                 if (origSpan.size == 1 && origSpan[0].lowercase() in COMMON_WORDS) {
                     if (isDistinctiveVocab(right)) vocab += right
                     continue
@@ -336,7 +632,6 @@ object PersonalMemory {
             // Case 3: Single-word substitution ("githib" → "GitHub", "work" → "walk").
             val wrongLower = wrong.lowercase()
             if (wrongLower in COMMON_WORDS) {
-                // Never blindly replace a normal English word globally; still learn rare/proper targets!
                 if (isDistinctiveVocab(right)) vocab += right
             } else {
                 corrections[wrong] = right
@@ -350,77 +645,128 @@ object PersonalMemory {
         )
     }
 
-    /** Applies deterministic correction rules and distinctive vocabulary casing. */
+    /** Applies deterministic correction rules and distinctive vocabulary casing in O(N) via cached Tries. */
     fun applyDeterministic(text: String, snap: MemorySnapshot): String {
         if (text.isBlank() || snap.isEmpty) return text
+        val index = indexFor(snap)
         var out = text
+        index.correctionRoot?.let { out = applyCorrectionsTrie(out, it) }
+        index.vocabRoot?.let { out = applyVocabTrie(out, it) }
+        return out
+    }
 
-        // Longest phrases first so "wisper flow" matches before "wisper".
-        for (rule in snap.corrections.sortedByDescending { it.wrong.length }) {
-            val pattern = Regex(
-                """(?<![\w'-])${Regex.escape(rule.wrong)}(?![\w'-])""",
-                RegexOption.IGNORE_CASE,
-            )
-            if (!pattern.containsMatchIn(out)) continue
-            out = pattern.replace(out) { m ->
-                val matched = m.value
-                val rep = rule.right
-                // Keep sentence-start uppercase when the target itself starts lowercase.
-                if (matched.firstOrNull()?.isUpperCase() == true &&
-                    rep.firstOrNull()?.isLowerCase() == true &&
-                    !hasSpecialCasing(rep) &&
-                    isSentenceBoundaryBefore(out, m.range.first)
-                ) {
-                    rep.replaceFirstChar { it.uppercaseChar() }
-                } else {
-                    rep
+    private fun applyCorrectionsTrie(text: String, root: TrieNode<CompiledRule>): String {
+        val len = text.length
+        var sb: StringBuilder? = null
+        var copied = 0
+        var i = 0
+        var prevWasWord = false
+
+        while (i < len) {
+            val c = text[i]
+            if (!prevWasWord) {
+                val first = root.child(c)
+                if (first != null) {
+                    var node: TrieNode<CompiledRule> = first
+                    var j = i + 1
+                    var bestEnd = -1
+                    var bestRule: CompiledRule? = null
+                    while (true) {
+                        val r = node.value
+                        if (r != null && (j == len || !isBoundaryWordChar(text[j]))) {
+                            bestEnd = j
+                            bestRule = r
+                        }
+                        if (j == len) break
+                        node = node.child(text[j]) ?: break
+                        j++
+                    }
+                    if (bestRule != null) {
+                        val out = sb ?: StringBuilder(len + 16).also { sb = it }
+                        out.append(text, copied, i)
+                        val useCap = bestRule.canSentenceCap &&
+                            text[i].isUpperCase() &&
+                            isSentenceBoundaryBefore(out, out.length)
+                        out.append(if (useCap) bestRule.rightCap else bestRule.right)
+                        copied = bestEnd
+                        i = bestEnd
+                        prevWasWord = isBoundaryWordChar(text[bestEnd - 1])
+                        continue
+                    }
                 }
             }
+            prevWasWord = isBoundaryWordChar(c)
+            i++
         }
+        val out = sb ?: return text
+        return out.append(text, copied, len).toString()
+    }
 
-        // Restore exact casing for distinctive vocabulary (GitHub, Wispr Flow, ADB, OnePlus, iPhone).
-        for (entry in snap.vocab.sortedByDescending { it.word.length }) {
-            if (!hasSpecialCasing(entry.word)) continue
-            val pattern = Regex(
-                """(?<![\w'-])${Regex.escape(entry.word)}(?![\w'-])""",
-                RegexOption.IGNORE_CASE,
-            )
-            if (pattern.containsMatchIn(out)) {
-                out = pattern.replace(out) { entry.word }
+    private fun applyVocabTrie(text: String, root: TrieNode<String>): String {
+        val len = text.length
+        var sb: StringBuilder? = null
+        var copied = 0
+        var i = 0
+        var prevWasWord = false
+
+        while (i < len) {
+            val c = text[i]
+            if (!prevWasWord) {
+                val first = root.child(c)
+                if (first != null) {
+                    var node: TrieNode<String> = first
+                    var j = i + 1
+                    var bestEnd = -1
+                    var bestWord: String? = null
+                    while (true) {
+                        val w = node.value
+                        if (w != null && (j == len || !isBoundaryWordChar(text[j]))) {
+                            bestEnd = j
+                            bestWord = w
+                        }
+                        if (j == len) break
+                        node = node.child(text[j]) ?: break
+                        j++
+                    }
+                    if (bestWord != null) {
+                        // Zero-allocation fast-skip when text already matches exact casing!
+                        if (!text.regionMatches(i, bestWord, 0, bestWord.length, ignoreCase = false)) {
+                            val out = sb ?: StringBuilder(len).also { sb = it }
+                            out.append(text, copied, i).append(bestWord)
+                            copied = bestEnd
+                        }
+                        i = bestEnd
+                        prevWasWord = isBoundaryWordChar(text[bestEnd - 1])
+                        continue
+                    }
+                }
             }
+            prevWasWord = isBoundaryWordChar(c)
+            i++
         }
-        return out
+        val out = sb ?: return text
+        return out.append(text, copied, len).toString()
     }
 
     /** Builds a concise Whisper biasing prompt (<= 550 chars) from personal vocabulary + tail context. */
     fun buildWhisperPrompt(snap: MemorySnapshot, tailContext: String? = null): String {
-        val terms = LinkedHashSet<String>()
-        snap.vocab
-            .sortedWith(compareByDescending<VocabEntry> { it.hits }.thenByDescending { it.addedAt })
-            .forEach { terms += it.word }
-        snap.corrections
-            .sortedWith(compareByDescending<CorrectionRule> { it.hits }.thenByDescending { it.addedAt })
-            .forEach { if (it.right.length <= 40) terms += it.right }
-
-        val sb = StringBuilder()
-        if (terms.isNotEmpty()) {
-            sb.append("Vocabulary: ")
-            var first = true
-            for (term in terms) {
-                val add = if (first) term else ", $term"
-                if (sb.length + add.length > 340) break
-                sb.append(add)
-                first = false
-            }
-            sb.append('.')
-        }
+        val prefix = if (snap.isEmpty) "" else indexFor(snap).whisperVocabPrefix
         val tail = tailContext?.trim().orEmpty()
-        if (tail.isNotEmpty()) {
-            if (sb.isNotEmpty()) sb.append(' ')
-            val budget = (550 - sb.length).coerceAtLeast(0)
-            if (budget > 20) {
-                sb.append(if (tail.length <= budget) tail else tail.takeLast(budget).substringAfter(' ', tail.takeLast(budget)))
-            }
+        if (tail.isEmpty()) return prefix
+        if (prefix.isEmpty()) {
+            return if (tail.length <= 550) tail else tail.takeLast(550).substringAfter(' ', tail.takeLast(550))
+        }
+        val budget = (550 - prefix.length - 1).coerceAtLeast(0)
+        if (budget <= 20) return prefix
+        val sb = StringBuilder(prefix.length + 1 + minOf(tail.length, budget))
+        sb.append(prefix).append(' ')
+        if (tail.length <= budget) {
+            sb.append(tail)
+        } else {
+            val start = tail.length - budget
+            val sp = tail.indexOf(' ', start)
+            if (sp >= 0 && sp + 1 < tail.length) sb.append(tail, sp + 1, tail.length)
+            else sb.append(tail, start, tail.length)
         }
         return sb.toString().trim()
     }
@@ -428,38 +774,67 @@ object PersonalMemory {
     /** Formats vocabulary & correction rules cleanly for the LLM Smart Cleanup system prompt. */
     fun buildLlmMemoryContext(snap: MemorySnapshot): String {
         if (snap.isEmpty) return ""
-        val lines = ArrayList<String>()
-        val topVocab = snap.vocab
-            .sortedWith(compareByDescending<VocabEntry> { it.hits }.thenByDescending { it.addedAt })
-            .take(40)
-            .map { it.word }
-        if (topVocab.isNotEmpty()) {
-            lines += "User vocabulary (prefer these exact spellings): ${topVocab.joinToString(", ")}"
-        }
-        val topRules = snap.corrections
-            .sortedWith(compareByDescending<CorrectionRule> { it.hits }.thenByDescending { it.addedAt })
-            .take(25)
-            .map { "\"${it.wrong}\" -> \"${it.right}\"" }
-        if (topRules.isNotEmpty()) {
-            lines += "Known speech corrections: ${topRules.joinToString("; ")}"
-        }
-        return lines.joinToString("\n")
+        return indexFor(snap).llmContext
     }
 
-    private fun tokenizeWords(text: String): List<String> =
-        WORD_TOKEN.findAll(text).map { it.value.trim('\'', '’', '-') }.filter { it.isNotEmpty() }.toList()
+    private fun tokenizeWords(text: String): List<String> {
+        val len = text.length
+        val out = ArrayList<String>(16)
+        var i = 0
+        while (i < len) {
+            while (i < len && !text[i].isLetterOrDigit()) i++
+            if (i >= len) break
+            val start = i
+            i++
+            while (i < len) {
+                val c = text[i]
+                if (c.isLetterOrDigit() || c == '\'' || c == '’' || c == '-') i++ else break
+            }
+            var s = start
+            var e = i
+            while (s < e && (text[s] == '\'' || text[s] == '’' || text[s] == '-')) s++
+            while (e > s && (text[e - 1] == '\'' || text[e - 1] == '’' || text[e - 1] == '-')) e--
+            if (e > s) out += text.substring(s, e)
+        }
+        return out
+    }
+
+    private fun isRestLower(s: String): Boolean {
+        for (i in 1 until s.length) if (!s[i].isLowerCase()) return false
+        return true
+    }
 
     private fun hasSpecialCasing(word: String): Boolean {
-        if (word.any { it.isUpperCase() } && word.any { it.isLowerCase() } && word.drop(1).any { it.isUpperCase() }) {
-            return true // CamelCase / internal uppercase like GitHub, OnePlus, iPhone, Wispr Flow
+        val len = word.length
+        if (len == 0) return false
+        var hasUpper = false
+        var hasLower = false
+        var hasInternalUpper = false
+        var hasLetter = false
+        var allLettersUpper = true
+        var spaceCount = 0
+        var allWordsCap = word[0].isUpperCase()
+
+        for (i in 0 until len) {
+            val c = word[i]
+            if (c == ' ') {
+                spaceCount++
+                if (i + 1 >= len || !word[i + 1].isUpperCase()) allWordsCap = false
+            } else if (c.isLetter()) {
+                hasLetter = true
+                if (c.isUpperCase()) {
+                    hasUpper = true
+                    if (i > 0) hasInternalUpper = true
+                } else {
+                    allLettersUpper = false
+                    if (c.isLowerCase()) hasLower = true
+                }
+            }
         }
-        if (word.length >= 2 && word.all { !it.isLetter() || it.isUpperCase() } && word.any { it.isLetter() }) {
-            return true // Acronym like ADB, API, NPU, LLM
-        }
-        // Capitalized proper noun (not a common word) or multi-word capitalized phrase.
-        if (word.firstOrNull()?.isUpperCase() == true) {
-            val parts = word.split(' ')
-            if (parts.size >= 2 && parts.all { it.firstOrNull()?.isUpperCase() == true }) return true
+        if (hasUpper && hasLower && hasInternalUpper) return true
+        if (len >= 2 && hasLetter && allLettersUpper) return true
+        if (word[0].isUpperCase()) {
+            if (spaceCount >= 1 && allWordsCap) return true
             if (word.lowercase() !in COMMON_WORDS) return true
         }
         return false
@@ -468,29 +843,45 @@ object PersonalMemory {
     private fun isDistinctiveVocab(phrase: String): Boolean {
         if (phrase.length < 2 || phrase.length > 48) return false
         if (hasSpecialCasing(phrase)) return true
-        val parts = phrase.split(' ')
-        return parts.any { it.length >= 3 && it.lowercase() !in COMMON_WORDS }
+        var i = 0
+        val len = phrase.length
+        while (i < len) {
+            var e = phrase.indexOf(' ', i)
+            if (e < 0) e = len
+            if (e - i >= 3 && phrase.substring(i, e).lowercase() !in COMMON_WORDS) return true
+            i = e + 1
+        }
+        return false
     }
 
-    private fun isSentenceBoundaryBefore(text: String, index: Int): Boolean {
+    private fun isSentenceBoundaryBefore(text: CharSequence, index: Int): Boolean {
         var k = index - 1
         while (k >= 0 && text[k].isWhitespace()) k--
         return k < 0 || text[k] in ".!?\n"
     }
 
+    private fun isBoundaryWordChar(c: Char): Boolean =
+        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_' || c == '\'' || c == '-'
+
+    private fun lowerFast(c: Char): Char =
+        if (c in 'A'..'Z') (c.code or 0x20).toChar() else c.lowercaseChar()
+
     private fun save(ctx: Context) {
         if (readFailed) return
-        val snap = _snapshot.value
-        val payload = toJson(snap)
+        val targetFile = file(ctx)
+        if (!saveScheduled.compareAndSet(false, true)) return
         io.execute {
+            saveScheduled.set(false)
+            if (readFailed) return@execute
+            val snap = _snapshot.value
+            val payload = toJson(snap)
             runCatching {
-                val f = file(ctx)
-                val tmp = File(f.parentFile, f.name + ".tmp")
+                val tmp = File(targetFile.parentFile, targetFile.name + ".tmp")
                 FileOutputStream(tmp).use {
-                    it.write(payload.toByteArray())
+                    it.write(payload.toByteArray(Charsets.UTF_8))
                     it.fd.sync()
                 }
-                if (!tmp.renameTo(f)) tmp.delete()
+                if (!tmp.renameTo(targetFile)) tmp.delete()
             }
         }
     }
@@ -559,7 +950,6 @@ object PersonalMemory {
     }
 
     private val MULTI_SPACE = Regex("\\s+")
-    private val WORD_TOKEN = Regex("[\\p{L}\\p{N}][\\p{L}\\p{N}'’-]*")
 
     /**
      * Common English words that must NOT become blind single-word find-and-replace triggers

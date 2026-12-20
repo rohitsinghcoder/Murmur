@@ -7,18 +7,19 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
-import kotlin.math.abs
 
-/** Rejects duplicate or bounced snap signals while staying idempotent across IPC retries. */
+/** Rejects duplicate, replayed or bounced snap signals while staying idempotent across IPC retries. */
 internal class SnapSignalGate(private val debounceMs: Long = 350L) {
     private var lastSeq = -1L
     private var lastEventMs = -1L
@@ -26,7 +27,10 @@ internal class SnapSignalGate(private val debounceMs: Long = 350L) {
     @Synchronized
     fun accept(seq: Long, eventMs: Long): Boolean {
         if (seq > 0L && seq == lastSeq) return false
-        if (eventMs > 0L && lastEventMs > 0L && abs(eventMs - lastEventMs) < debounceMs) return false
+        if (eventMs > 0L && lastEventMs > 0L) {
+            if (eventMs <= lastEventMs) return false
+            if (eventMs - lastEventMs < debounceMs) return false
+        }
         if (seq > 0L) lastSeq = seq
         if (eventMs > 0L) lastEventMs = eventMs
         return true
@@ -94,7 +98,7 @@ internal object SnapMetrics {
         if (sample.handoffMs > (slowest?.handoffMs ?: -1L)) slowest = sample
     }
 
-    fun markFirstFrame(nowMs: Long) {
+    @Synchronized fun markFirstFrame(nowMs: Long) {
         if (frameMarked) return
         frameMarked = true
         val create = sessionCreateMs
@@ -164,8 +168,10 @@ class SnapBridge : ContentProvider() {
         const val EXTRA_EVENT_MS = "event_ms"
         const val EXTRA_STATUS = "status"
 
+        private const val SNAP_COMPANION = "com.murmur.snap"
         private val main = Handler(Looper.getMainLooper())
         private val gate = SnapSignalGate()
+        private val verifiedCallers = ConcurrentHashMap<Long, Boolean>()
         private val warmPool = Executors.newSingleThreadExecutor { r ->
             Thread(r, "murmur-warm").apply { isDaemon = true }
         }
@@ -175,14 +181,20 @@ class SnapBridge : ContentProvider() {
             warmPool.execute {
                 runCatching {
                     Prefs.warmCache(appCtx)
-                    // On a real press, leave history parsing and network setup to the service.
+                    LiveAlerts.warmBadge(appCtx)
+                    val active = Prefs.provider(appCtx)
+                    val cloud = Prefs.useCloud(appCtx)
+                    if (active.google) {
+                        Gemini.warmUp()
+                        if (cloud) Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
+                    }
+                    if (cloud && (active == Provider.Groq || Prefs.groqApiKey(appCtx).isNotBlank())) {
+                        GroqClient.warmUp()
+                    }
+                    // On a real press, leave heavy history/memory disk reads to the service disk pool.
                     if (keyOnly) return@runCatching
                     History.load(appCtx)
                     PersonalMemory.load(appCtx)
-                    if (Prefs.provider(appCtx).google) {
-                        Gemini.warmUp()
-                        if (Prefs.useCloud(appCtx)) Gemini.warmUpNetwork()
-                    }
                 }
             }
         }
@@ -207,8 +219,14 @@ class SnapBridge : ContentProvider() {
     private fun callerSignedSame(ctx: Context): Boolean {
         val caller = callingPackage ?: return false
         if (caller == ctx.packageName) return true
+        if (caller != SNAP_COMPANION) return false
+        val uid = Binder.getCallingUid()
+        val key = (uid.toLong() shl 32) xor caller.hashCode().toLong()
+        verifiedCallers[key]?.let { return it }
         @Suppress("DEPRECATION")
-        return ctx.packageManager.checkSignatures(ctx.packageName, caller) == PackageManager.SIGNATURE_MATCH
+        val ok = ctx.packageManager.checkSignatures(ctx.packageName, caller) == PackageManager.SIGNATURE_MATCH
+        if (ok) verifiedCallers[key] = true
+        return ok
     }
 
     private fun handleSnap(ctx: Context, extras: Bundle?): Bundle {
@@ -220,17 +238,24 @@ class SnapBridge : ContentProvider() {
             SnapMetrics.markBridgeResult("duplicate")
             return statusBundle("duplicate")
         }
-        // Only active recorders require a round trip to the main thread.
-        val status = if (QuickDictateActivity.activeInstance == null && DictationService.instance?.liveSession == null) {
-            "launch"
-        } else runOnMainSync {
-            val active = QuickDictateActivity.activeInstance
-            val live = DictationService.instance?.liveSession
-            if (active != null && !active.isFinishing && !active.isDestroyed) {
-                active.handleSnapSignal(eventMs, seq)
-            } else if (live?.detached == true) {
-                live.finish(eventMs)
-            } else "launch"
+        val activeSnapshot = QuickDictateActivity.activeInstance
+        val liveSnapshot = DictationService.instance?.liveSession
+        val status = when {
+            // Fast path: detached System Live Alert finishes directly on the Binder thread
+            // with zero main-thread Looper hop or duplicate Keyguard IPC.
+            activeSnapshot == null && liveSnapshot?.detached == true ->
+                liveSnapshot.finishFromBridge(eventMs)
+            activeSnapshot == null && liveSnapshot == null ->
+                "launch"
+            else -> runOnMainSync {
+                val active = QuickDictateActivity.activeInstance
+                val live = DictationService.instance?.liveSession
+                if (active != null && !active.isFinishing && !active.isDestroyed) {
+                    active.handleSnapSignal(eventMs, seq)
+                } else if (live?.detached == true) {
+                    live.finishFromBridge(eventMs)
+                } else "launch"
+            }
         }
         if (status == "launch") warmAsync(ctx, keyOnly = true)
         SnapMetrics.markBridgeResult(status)

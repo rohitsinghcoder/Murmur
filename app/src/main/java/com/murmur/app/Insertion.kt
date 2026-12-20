@@ -38,26 +38,43 @@ object Insertion {
     /** [text] as it should be inserted between [before] and [after], spaces included. */
     fun fit(before: String, text: String, after: String): String {
         if (text.isEmpty()) return text
-        var t = text
-        val prev = before.trimEnd(' ', '\t').lastOrNull()
-        val continues = prev != null && prev != '\n' && prev !in SENTENCE_END
-        if (continues) t = lowercaseFirstWord(t)
-        val next = after.trimStart(' ', '\t').firstOrNull()
-        // The sentence goes on after the cursor: the model's closing period doesn't belong.
-        if (next != null && next.isLowerCase() && t.endsWith('.') && !t.endsWith("..")) {
-            t = t.dropLast(1)
-            if (t.isEmpty()) return ""
-        }
-        val last = before.lastOrNull()
-        val lead = last != null && !last.isWhitespace() && last !in NO_SPACE_AFTER && t[0] !in NO_SPACE_BEFORE
-        val trail = after.firstOrNull()?.isLetterOrDigit() == true
-        return (if (lead) " " else "") + t + (if (trail) " " else "")
+        var prevIdx = before.length - 1
+        while (prevIdx >= 0 && (before[prevIdx] == ' ' || before[prevIdx] == '\t')) prevIdx--
+        val continues = prevIdx >= 0 && before[prevIdx] != '\n' && before[prevIdx] !in SENTENCE_END
+        val lowerFirst = continues && shouldLowercaseFirst(text)
+
+        var nextIdx = 0
+        while (nextIdx < after.length && (after[nextIdx] == ' ' || after[nextIdx] == '\t')) nextIdx++
+        val dropPeriod = nextIdx < after.length && after[nextIdx].isLowerCase() &&
+            text[text.length - 1] == '.' && (text.length < 2 || text[text.length - 2] != '.')
+        val endLen = if (dropPeriod) text.length - 1 else text.length
+        if (endLen == 0) return ""
+
+        val firstChar = if (lowerFirst) text[0].lowercaseChar() else text[0]
+        val last = if (before.isNotEmpty()) before[before.length - 1] else null
+        val lead = last != null && !last.isWhitespace() && last !in NO_SPACE_AFTER && firstChar !in NO_SPACE_BEFORE
+        val trail = after.isNotEmpty() && after[0].isLetterOrDigit()
+        if (!lead && !trail && !lowerFirst && !dropPeriod) return text
+
+        val sb = StringBuilder(endLen + (if (lead) 1 else 0) + (if (trail) 1 else 0))
+        if (lead) sb.append(' ')
+        sb.append(firstChar)
+        if (endLen > 1) sb.append(text, 1, endLen)
+        if (trail) sb.append(' ')
+        return sb.toString()
     }
 
-    private fun lowercaseFirstWord(text: String): String {
-        val word = text.takeWhile { it.isLetter() || it == '\'' || it == '’' }
-        if (word.isEmpty() || !word[0].isUpperCase()) return text
-        if (word.lowercase().replace('’', '\'') !in common) return text
-        return text.replaceFirstChar { it.lowercaseChar() }
+    private fun shouldLowercaseFirst(text: String): Boolean {
+        if (!text[0].isUpperCase()) return false
+        var end = 1
+        while (end < text.length) {
+            val c = text[end]
+            if (c.isLetter() || c == '\'' || c == '’') end++ else break
+        }
+        val word = CharArray(end) { i ->
+            val c = text[i]
+            if (c == '’') '\'' else c.lowercaseChar()
+        }
+        return String(word) in common
     }
 }

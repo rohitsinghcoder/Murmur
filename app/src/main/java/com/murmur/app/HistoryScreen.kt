@@ -139,11 +139,35 @@ fun HistoryScreen(
         if (q.isEmpty()) items
         else items.filter { it.text.contains(q, ignoreCase = true) || it.app?.contains(q, ignoreCase = true) == true }
     }
-    // Day labels need a calendar per entry; work them out once per list, not per frame.
-    val days = remember(shown) { shown.groupBy { dayLabel(ctx, it.at) } }
+    // Compute day boundaries and localized date patterns ONCE per list instead of 3x Calendar per item.
     val todayStart = remember { startOfDay(0) }
-    val wordsToday = remember(items) { items.filter { it.at >= todayStart }.sumOf { it.words } }
-    val wordsTotal = remember(items) { items.sumOf { it.words } }
+    val days = remember(shown, todayStart) {
+        val yesterdayStart = startOfDay(1)
+        val yearStart = startOfYear()
+        val locale = Locale.getDefault()
+        val thisYearPattern = DateFormat.getBestDateTimePattern(locale, "EEEdMMM")
+        val olderPattern = DateFormat.getBestDateTimePattern(locale, "yMMMEd")
+        shown.groupBy { entry ->
+            val at = entry.at
+            when {
+                at >= todayStart -> "Today"
+                at >= yesterdayStart -> "Yesterday"
+                at >= yearStart -> DateFormat.format(thisYearPattern, at).toString()
+                else -> DateFormat.format(olderPattern, at).toString()
+            }
+        }
+    }
+    val (wordsToday, wordsTotal) = remember(items, todayStart) {
+        var today = 0
+        var total = 0
+        for (i in items.indices) {
+            val d = items[i]
+            val w = d.words
+            total += w
+            if (d.at >= todayStart) today += w
+        }
+        today to total
+    }
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
         LazyColumn(
@@ -333,6 +357,9 @@ private fun SearchField(query: String, onChange: (String) -> Unit) {
  * One saved dictation. Tap copies it; long-press offers share and delete, which TalkBack also
  * lists as actions. Deleting is immediate: the caller offers undo.
  */
+private val CardShape = RoundedCornerShape(22.dp)
+private val MenuShape = RoundedCornerShape(20.dp)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DictationRow(
@@ -350,9 +377,9 @@ fun DictationRow(
     val meta = remember(d, timeFormat) { metaLine(timeFormat, d) }
     Box(modifier) {
         Surface(
-            shape = RoundedCornerShape(22.dp),
+            shape = CardShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).combinedClickable(
+            modifier = Modifier.fillMaxWidth().clip(CardShape).combinedClickable(
                 onClickLabel = "Copy",
                 onClick = onCopy,
                 onLongClickLabel = "More options",
@@ -402,7 +429,7 @@ fun DictationRow(
         DropdownMenu(
             expanded = menu,
             onDismissRequest = { menu = false },
-            shape = RoundedCornerShape(20.dp),
+            shape = MenuShape,
             containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
         ) {
             if (onEdit != null) {

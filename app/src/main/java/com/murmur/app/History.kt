@@ -2,14 +2,24 @@ package com.murmur.app
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Process
+import androidx.compose.runtime.Immutable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
+@Immutable
 data class Dictation(
     val id: Long,
     val text: String,
@@ -20,11 +30,23 @@ data class Dictation(
     /** Short engine tag (e.g. "Cloud", "Offline"), or null for legacy entries. */
     val source: String? = null,
 ) {
-    /** Worked out on first use; history totals read it for every entry. */
-    val words by lazy(LazyThreadSafetyMode.NONE) { text.split(WHITESPACE).count { it.isNotBlank() } }
+    /** Worked out on first use without Regex or List<String> allocations. */
+    val words: Int by lazy(LazyThreadSafetyMode.NONE) { countWords(text) }
 }
 
-private val WHITESPACE = Regex("\\s+")
+private fun countWords(text: String): Int {
+    var count = 0
+    var inWord = false
+    for (i in 0 until text.length) {
+        if (text[i].isWhitespace()) {
+            inWord = false
+        } else if (!inWord) {
+            inWord = true
+            count++
+        }
+    }
+    return count
+}
 
 /**
  * Every finished dictation, newest first. Stored as one JSON object per line in app-private
@@ -43,115 +65,165 @@ object History {
     private const val MAX_ITEMS = 5000
 
     /** Disk writes run here, in order, so saving never blocks the UI or the voice keyboard. */
-    private val io = Executors.newSingleThreadExecutor()
+    private val io = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }, "murmur-history-io").apply { isDaemon = true }
+    }
 
-    private fun file(ctx: Context) = File(ctx.filesDir, "history.jsonl")
+    private val appLabelCache = ConcurrentHashMap<String, String>()
+    private val rewritePending = AtomicBoolean(false)
+
+    private fun file(ctx: Context) = File((ctx.applicationContext ?: ctx).filesDir, "history.jsonl")
 
     /**
      * The file exists but couldn't be read. Writing it back from the (empty) list would then
      * wipe the history, so only appends happen until a later start reads it.
      */
+    @Volatile
     private var readFailed = false
 
     /** Queues a disk write; a failed one (disk full) is skipped rather than crashing the app. */
     private fun write(block: () -> Unit) = io.execute { runCatching(block) }
 
-    @Synchronized
+    fun loadAsync(ctx: Context) {
+        if (_loaded.value) return
+        val appCtx = ctx.applicationContext ?: ctx
+        io.execute { load(appCtx) }
+    }
+
     fun load(ctx: Context) {
         if (_loaded.value) return
-        val f = file(ctx)
-        val lines = if (f.exists()) {
-            runCatching { f.readLines() }.getOrElse {
-                readFailed = true
-                emptyList()
+        synchronized(this) {
+            if (_loaded.value) return
+            val appCtx = ctx.applicationContext ?: ctx
+            val f = file(appCtx)
+            var nonBlankLines = 0
+            var parsedCount = 0
+            val ring = ArrayDeque<Dictation>(256)
+            if (f.exists()) {
+                val ok = runCatching {
+                    BufferedReader(InputStreamReader(FileInputStream(f), Charsets.UTF_8), 16 * 1024).use { reader ->
+                        while (true) {
+                            val line = reader.readLine() ?: break
+                            if (line.isBlank()) continue
+                            nonBlankLines++
+                            val d = runCatching {
+                                val o = JSONObject(line)
+                                Dictation(
+                                    id = o.getLong("id"),
+                                    text = o.getString("text"),
+                                    at = o.getLong("at"),
+                                    audioMs = o.optLong("audioMs"),
+                                    app = o.optString("app").ifBlank { null },
+                                    source = o.optString("source").ifBlank { null },
+                                )
+                            }.getOrNull()
+                            if (d != null) {
+                                parsedCount++
+                                if (ring.size == MAX_ITEMS) ring.removeFirst()
+                                ring.addLast(d)
+                            }
+                        }
+                    }
+                }.isSuccess
+                if (!ok) {
+                    readFailed = true
+                    ring.clear()
+                }
             }
-        } else emptyList()
-        val parsed = lines.filter { it.isNotBlank() }.mapNotNull { line ->
-            runCatching {
-                val o = JSONObject(line)
-                Dictation(
-                    id = o.getLong("id"),
-                    text = o.getString("text"),
-                    at = o.getLong("at"),
-                    audioMs = o.optLong("audioMs"),
-                    app = o.optString("app").ifBlank { null },
-                    source = o.optString("source").ifBlank { null },
-                )
-            }.getOrNull()
+            val result = ArrayList<Dictation>(ring.size)
+            for (i in ring.size - 1 downTo 0) result.add(ring[i])
+            _items.value = result
+            _loaded.value = true
+            // A line cut short (the app died mid-write) would also swallow the next entry
+            // appended to it, so write the file back cleanly; likewise once it grows too long.
+            if (!readFailed && (parsedCount != nonBlankLines || parsedCount > MAX_ITEMS)) rewrite(appCtx)
         }
-        _items.value = parsed.takeLast(MAX_ITEMS).reversed()
-        _loaded.value = true
-        // A line cut short (the app died mid-write) would also swallow the next entry
-        // appended to it, so write the file back cleanly; likewise once it grows too long.
-        if (parsed.size != lines.count { it.isNotBlank() } || parsed.size > MAX_ITEMS) rewrite(ctx)
     }
 
     @Synchronized
     fun add(ctx: Context, text: String, audioMs: Long, appPackage: String?, source: String? = null) {
-        load(ctx)
+        val appCtx = ctx.applicationContext ?: ctx
+        load(appCtx)
         val now = System.currentTimeMillis()
         // Ids must be unique ([delete] goes by id), even for two entries in the same millisecond.
         val id = maxOf(now, (_items.value.firstOrNull()?.id ?: 0) + 1)
-        val entry = Dictation(id, text, now, audioMs, appPackage?.let { appLabel(ctx, it) }, source)
+        val entry = Dictation(id, text, now, audioMs, appPackage?.let { appLabel(appCtx, it) }, source)
         _items.update { listOf(entry) + it }
         if (_items.value.size > MAX_ITEMS * 11 / 10) {
             _items.update { it.take(MAX_ITEMS) }
-            rewrite(ctx)
+            rewrite(appCtx)
         } else {
             val line = toJson(entry) + "\n"
-            write { file(ctx).appendText(line) }
+            write { file(appCtx).appendText(line) }
         }
     }
 
     /** Updates an entry's text after the user fixes a misheard word in History. */
     @Synchronized
     fun updateText(ctx: Context, id: Long, newText: String) {
-        load(ctx)
+        val appCtx = ctx.applicationContext ?: ctx
+        load(appCtx)
         val cleaned = newText.trim()
         if (cleaned.isEmpty()) return
         _items.update { list -> list.map { if (it.id == id) it.copy(text = cleaned) else it } }
-        rewrite(ctx)
+        rewrite(appCtx)
     }
 
     @Synchronized
     fun delete(ctx: Context, id: Long) {
-        load(ctx)
+        val appCtx = ctx.applicationContext ?: ctx
+        load(appCtx)
         _items.update { list -> list.filter { it.id != id } }
-        rewrite(ctx)
+        rewrite(appCtx)
     }
 
     /** Puts back an entry deleted by mistake, in its place by date. */
     @Synchronized
     fun restore(ctx: Context, d: Dictation) {
-        load(ctx)
+        val appCtx = ctx.applicationContext ?: ctx
+        load(appCtx)
         if (_items.value.any { it.id == d.id }) return
         _items.update { list -> (list + d).sortedByDescending { it.id } }
-        rewrite(ctx)
+        rewrite(appCtx)
     }
 
     @Synchronized
     fun clear(ctx: Context) {
+        val appCtx = ctx.applicationContext ?: ctx
         _items.value = emptyList()
         // A later load() must not read back the file before it is deleted.
         _loaded.value = true
         readFailed = false
-        write { file(ctx).delete() }
+        write { file(appCtx).delete() }
     }
 
     /**
-     * Replaces the file with the current list, atomically: a crash midway keeps the old file.
-     * The new file is synced before it replaces the old one, so a power cut right after can't
-     * leave an empty file behind.
+     * Replaces the file with the current list, atomically and off the UI thread.
+     * Coalesces rapid mutations and streams JSON lines directly through a buffered writer
+     * (zero main-thread serialization of 5,000 entries and no giant intermediate String/ByteArray).
      */
     private fun rewrite(ctx: Context) {
         if (readFailed) return
-        val all = _items.value.reversed().joinToString("") { toJson(it) + "\n" }
+        val appCtx = ctx.applicationContext ?: ctx
+        if (!rewritePending.compareAndSet(false, true)) return
         write {
-            val f = file(ctx)
+            rewritePending.set(false)
+            if (readFailed) return@write
+            val snapshot = _items.value
+            val f = file(appCtx)
             val tmp = File(f.parentFile, f.name + ".tmp")
-            FileOutputStream(tmp).use {
-                it.write(all.toByteArray())
-                it.fd.sync()
+            FileOutputStream(tmp).use { fos ->
+                BufferedWriter(OutputStreamWriter(fos, Charsets.UTF_8), 16 * 1024).use { writer ->
+                    for (i in snapshot.size - 1 downTo 0) {
+                        writer.write(toJson(snapshot[i]))
+                        writer.write('\n'.code)
+                    }
+                    writer.flush()
+                }
+                fos.fd.sync()
             }
             if (!tmp.renameTo(f)) tmp.delete()
         }
@@ -170,11 +242,14 @@ object History {
 
     private fun appLabel(ctx: Context, pkg: String): String? {
         if (pkg == ctx.packageName) return null
-        return try {
+        appLabelCache[pkg]?.let { return it.ifEmpty { null } }
+        val resolved = try {
             val pm = ctx.packageManager
             pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
         } catch (_: PackageManager.NameNotFoundException) {
-            null
+            ""
         }
+        appLabelCache[pkg] = resolved
+        return resolved.ifEmpty { null }
     }
 }

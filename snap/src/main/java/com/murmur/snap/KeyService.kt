@@ -2,8 +2,11 @@ package com.murmur.snap
 
 import android.Manifest
 import android.app.*
+import android.content.BroadcastReceiver
+import android.content.ContentProviderClient
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
@@ -13,8 +16,10 @@ import android.os.PowerManager
 import android.os.Process as AndroidProcess
 import android.os.SystemClock
 import android.provider.Settings
+import java.io.BufferedReader
+import java.io.File
 import java.io.FileDescriptor
-import java.io.InputStream
+import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -29,6 +34,9 @@ class KeyService : Service() {
         private const val CHANNEL = "button"
         private const val STOP = "com.murmur.snap.STOP"
         private const val NOTE = 35
+        private const val UNLOCK_WARMUP_COOLDOWN_MS = 60_000L
+        private val DEV_NULL = File("/dev/null")
+
         @Volatile var state = State.Off
             private set
         val active: Boolean
@@ -49,7 +57,9 @@ class KeyService : Service() {
             private set
         @Volatile var message = "Off"
             private set
+        @Volatile internal var stateListener: (() -> Unit)? = null
 
+        @Suppress("DEPRECATION")
         fun paired(ctx: Context) = ctx.packageManager.checkSignatures(ctx.packageName, APP) ==
             PackageManager.SIGNATURE_MATCH && ctx.checkSelfPermission("$APP.permission.SNAP") ==
             PackageManager.PERMISSION_GRANTED
@@ -60,6 +70,7 @@ class KeyService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private val sequence = AtomicLong(0L)
     private var lastPressElapsed = -1L
+    private var lastUnlockWarmMs = 0L
     @Volatile private var lastLaunch = "none"
     @Volatile private var lastFinish = "none"
     private val dispatcher = Executors.newSingleThreadExecutor { r ->
@@ -68,11 +79,56 @@ class KeyService : Service() {
             r.run()
         }, "murmur-key-dispatch").apply { isDaemon = true }
     }
+    private val background = Executors.newSingleThreadExecutor { r ->
+        Thread({
+            AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_BACKGROUND)
+            r.run()
+        }, "murmur-key-bg").apply { isDaemon = true }
+    }
+    private val powerManager by lazy { getSystemService(PowerManager::class.java) }
+    private val keyguardManager by lazy { getSystemService(KeyguardManager::class.java) }
+    private val bridgeLock = Any()
+    private var bridgeClient: ContentProviderClient? = null
+    @Volatile private var prereqsValid = false
     @Volatile private var closed = false
     @Volatile private var reader: Process? = null
     @Volatile private var running = false
+    private var receiversRegistered = false
+
+    private val systemReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (closed) return
+            when (intent.action) {
+                Intent.ACTION_USER_PRESENT -> {
+                    val now = SystemClock.elapsedRealtime()
+                    if (state == State.Listening && now - lastUnlockWarmMs >= UNLOCK_WARMUP_COOLDOWN_MS) {
+                        lastUnlockWarmMs = now
+                        background.execute { warmUpTarget() }
+                    }
+                }
+                Intent.ACTION_PACKAGE_REPLACED, Intent.ACTION_PACKAGE_REMOVED, Intent.ACTION_PACKAGE_CHANGED -> {
+                    if (intent.data?.schemeSpecificPart == APP) {
+                        closeBridgeClient()
+                        background.execute { verifyPrereqsAsync() }
+                    }
+                }
+            }
+        }
+    }
 
     override fun onBind(intent: Intent?) = null
+
+    private fun notifyStateChanged() {
+        val listener = stateListener ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) listener()
+        else main.post { stateListener?.invoke() }
+    }
+
+    private fun updateState(nextState: State, nextMessage: String) {
+        state = nextState
+        message = nextMessage
+        notifyStateChanged()
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == STOP) {
@@ -90,55 +146,115 @@ class KeyService : Service() {
         lastDetectMs = -1L
         lastDispatchMs = -1L
         lastBridgeStatus = "none"
-        state = State.Authorizing
-        message = "Confirming log access — tap Allow if prompted"
+        updateState(State.Authorizing, "Confirming log access — tap Allow if prompted")
         startForeground(NOTE, notification())
-        if (!paired(this) || !logsAllowed(this) || !Settings.canDrawOverlays(this)) {
+        val valid = paired(this) && logsAllowed(this) && Settings.canDrawOverlays(this)
+        prereqsValid = valid
+        if (!valid) {
             shutdown("Check setup and try again")
             return START_NOT_STICKY
         }
+        registerReceivers()
         running = true
-        // Keep speculative work out of the real key dispatch queue.
-        Thread({ warmUpTarget() }, "murmur-key-warm").apply { isDaemon = true }.start()
+        // Pre-warm the urgent dispatch thread and target app caches before the first press arrives.
+        dispatcher.execute { }
+        background.execute { warmUpTarget() }
         Thread({ observe() }, "murmur-key").start()
         return START_NOT_STICKY
     }
 
-    private fun warmUpTarget() {
-        if (closed || !paired(this)) return
-        runCatching { contentResolver.call(BRIDGE_URI, "warmup", null, null) }
+    private fun registerReceivers() {
+        if (receiversRegistered) return
+        val unlockFilter = IntentFilter(Intent.ACTION_USER_PRESENT)
+        val pkgFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_CHANGED)
+            addDataScheme("package")
+        }
+        runCatching {
+            registerReceiver(systemReceiver, unlockFilter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(systemReceiver, pkgFilter, Context.RECEIVER_NOT_EXPORTED)
+            receiversRegistered = true
+        }
     }
 
-    private fun drainSilently(stream: InputStream) {
-        Thread({
-            runCatching {
-                val buf = ByteArray(512)
-                while (stream.read(buf) >= 0) {
-                    // Discard stderr so child process pipes never stall; never log or retain text.
+    private fun unregisterReceivers() {
+        if (!receiversRegistered) return
+        receiversRegistered = false
+        runCatching { unregisterReceiver(systemReceiver) }
+    }
+
+    private fun closeBridgeClient() {
+        synchronized(bridgeLock) {
+            runCatching { bridgeClient?.close() }
+            bridgeClient = null
+        }
+    }
+
+    private fun callBridge(method: String, extras: Bundle?): Bundle? {
+        synchronized(bridgeLock) {
+            repeat(2) { attempt ->
+                val client = bridgeClient
+                    ?: contentResolver.acquireUnstableContentProviderClient(BRIDGE_URI)?.also { bridgeClient = it }
+                    ?: return null
+                try {
+                    return client.call(method, null, extras)
+                } catch (_: Exception) {
+                    runCatching { client.close() }
+                    bridgeClient = null
+                    if (attempt == 1) return null
                 }
             }
-        }, "murmur-key-err").apply { isDaemon = true }.start()
+            return null
+        }
+    }
+
+    private fun warmUpTarget() {
+        if (closed || !prereqsValid) return
+        runCatching { callBridge("warmup", null) }
+    }
+
+    private fun verifyPrereqsAsync() {
+        if (closed) return
+        val ok = Settings.canDrawOverlays(this) && paired(this) && logsAllowed(this)
+        prereqsValid = ok
+        if (!ok) {
+            main.post { if (!closed) shutdown("Permission or pairing changed") }
+        }
+    }
+
+    private fun destroyProcess(p: Process?) {
+        if (p == null) return
+        runCatching {
+            p.destroy()
+            if (p.isAlive && !p.waitFor(50, TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly()
+            }
+        }
     }
 
     /**
      * Verifies that Android's LogcatManagerService actually granted system-UID log access
      * (and did not silently downgrade logcat to self-only logs during a 60s decline cooldown).
+     * Intentionally omits --uid=1000 so self-only downgrade remains detectable.
      */
     private fun verifySystemLogAccess(): Pair<Boolean, Long> {
         val started = SystemClock.uptimeMillis()
         var probe: Process? = null
         return try {
-            val p = ProcessBuilder("/system/bin/logcat", "-v", "brief", "-v", "uid", "-b", "system", "-d", "-t", "1").start()
+            val p = ProcessBuilder("/system/bin/logcat", "-v", "brief", "-v", "uid", "-b", "system", "-d", "-t", "1")
+                .redirectError(DEV_NULL)
+                .start()
             probe = p
             reader = p
             if (closed) {
-                p.destroy()
+                destroyProcess(p)
                 return false to (SystemClock.uptimeMillis() - started)
             }
-            drainSilently(p.errorStream)
             val myUid = AndroidProcess.myUid()
             var confirmed = false
-            p.inputStream.bufferedReader().use { input ->
+            BufferedReader(InputStreamReader(p.inputStream, Charsets.US_ASCII), 1024).use { input ->
                 while (!closed) {
                     val line = input.readLine() ?: break
                     if (SnapPress.isSystemLogLine(line, myUid)) confirmed = true
@@ -149,9 +265,25 @@ class KeyService : Service() {
         } catch (_: Exception) {
             false to (SystemClock.uptimeMillis() - started)
         } finally {
-            probe?.destroy()
+            destroyProcess(probe)
             if (reader === probe) reader = null
         }
+    }
+
+    private fun startLogcatListener(filterUid1000: Boolean): Process {
+        val cmd = ArrayList<String>(16).apply {
+            add("/system/bin/logcat")
+            add("-v"); add("brief")
+            add("-v"); add("uid")
+            if (filterUid1000) add("--uid=1000")
+            add("-b"); add("main,system")
+            add("-T"); add("1")
+            add("-e"); add("KEYCODE_ACTION_BUTTON_CLICK")
+            add("KEYLOG_PhoneWindowManagerExtImpl:D")
+            add("KEYLOG_Notify:D")
+            add("*:S")
+        }
+        return ProcessBuilder(cmd).redirectError(DEV_NULL).start()
     }
 
     private fun observe() {
@@ -169,39 +301,57 @@ class KeyService : Service() {
                 return
             }
 
-            // Reuses the fresh LogcatManagerService approval. Match strictly at source.
-            val detector = SnapPress(SystemClock.uptimeMillis())
-            val process = ProcessBuilder("/system/bin/logcat", "-v", "brief", "-v", "uid",
-                "-b", "main,system", "-T", "1", "-e", "KEYCODE_ACTION_BUTTON_CLICK",
-                "KEYLOG_PhoneWindowManagerExtImpl:D", "KEYLOG_Notify:D", "*:S").start()
-            reader = process
-            if (closed) { process.destroy(); return }
-            drainSilently(process.errorStream)
+            // Reuses the fresh LogcatManagerService approval. Filter to system UID (1000) in logd
+            // native code to eliminate 90-99% of idle app-log wakeups; fall back automatically if
+            // a ROM's logcat rejects --uid=1000 immediately.
+            var useUidFilter = true
+            while (!closed) {
+                val startedAt = SystemClock.uptimeMillis()
+                val detector = SnapPress(startedAt)
+                val process = startLogcatListener(filterUid1000 = useUidFilter)
+                reader = process
+                if (closed) {
+                    destroyProcess(process)
+                    return
+                }
 
-            state = State.Listening
-            message = "Ready — press Plus Key"
-            main.post {
-                if (!closed) getSystemService(NotificationManager::class.java).notify(NOTE, notification())
-            }
+                if (state != State.Listening) {
+                    updateState(State.Listening, "Ready — press Plus Key")
+                    main.post {
+                        if (!closed) getSystemService(NotificationManager::class.java).notify(NOTE, notification())
+                    }
+                }
 
-            process.inputStream.bufferedReader().use { input ->
-                while (!closed) {
-                    val line = input.readLine() ?: break
-                    val received = SystemClock.uptimeMillis()
-                    val event = detector.parse(line, received)
-                    if (event != null) {
-                        dispatcher.execute {
-                            if (!closed && SystemClock.uptimeMillis() - received < 2500) {
-                                dispatchPress(event, received)
+                var sawAnyLine = false
+                BufferedReader(InputStreamReader(process.inputStream, Charsets.US_ASCII), 1024).use { input ->
+                    while (!closed) {
+                        val line = input.readLine() ?: break
+                        sawAnyLine = true
+                        val received = SystemClock.uptimeMillis()
+                        val event = detector.parse(line, received)
+                        if (event != null) {
+                            dispatcher.execute {
+                                if (!closed && SystemClock.uptimeMillis() - received < 2500) {
+                                    dispatchPress(event, received)
+                                }
                             }
                         }
                     }
                 }
+                val livedMs = SystemClock.uptimeMillis() - startedAt
+                val exitCode = runCatching { if (process.waitFor(200, TimeUnit.MILLISECONDS)) process.exitValue() else -1 }.getOrDefault(-1)
+                destroyProcess(process)
+                if (reader === process) reader = null
+                if (useUidFilter && !closed && !sawAnyLine && livedMs < 1500L && exitCode != 0) {
+                    useUidFilter = false
+                    continue
+                }
+                break
             }
         } catch (_: Exception) {
             // Never forward system log text or the process error stream.
         } finally {
-            reader?.destroy()
+            destroyProcess(reader)
             reader = null
             running = false
             val finalMsg = exitMessage
@@ -210,10 +360,9 @@ class KeyService : Service() {
     }
 
     private fun dispatchPress(event: PressEvent, receivedMs: Long) {
-        if (!getSystemService(PowerManager::class.java).isInteractive ||
-            getSystemService(KeyguardManager::class.java).isKeyguardLocked) return
-        if (!Settings.canDrawOverlays(this) || !paired(this) || !logsAllowed(this)) {
-            main.post { if (!closed) shutdown("Permission or pairing changed") }
+        if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) return
+        if (!prereqsValid) {
+            verifyPrereqsAsync()
             return
         }
         val checked = SystemClock.uptimeMillis()
@@ -229,12 +378,12 @@ class KeyService : Service() {
         lastTrigger = if (event.isDown) "down" else "up"
         lastDetectMs = (receivedMs - event.eventMs).coerceAtLeast(0L)
 
-        val extras = Bundle().apply {
+        val extras = Bundle(2).apply {
             putLong("seq", seq)
             putLong("event_ms", event.eventMs)
         }
         val bridgeStatus = runCatching {
-            contentResolver.call(BRIDGE_URI, "snap", null, extras)?.getString("status")
+            callBridge("snap", extras)?.getString("status")
         }.getOrNull()
         val routed = SystemClock.uptimeMillis()
         val timing = "detect=$lastDetectMs checks=${checked - receivedMs} bridge=${routed - checked}"
@@ -276,9 +425,12 @@ class KeyService : Service() {
         // The activity reads the status directly. Don't compete with the Live Alert.
         val refreshNotification = nextMessage == "Could not open Murmur" || message == "Could not open Murmur"
         message = nextMessage
+        notifyStateChanged()
         if (refreshNotification) main.post {
             if (!closed) getSystemService(NotificationManager::class.java).notify(NOTE, notification())
         }
+        // Re-verify overlay/pairing permissions asynchronously off the press hot-path.
+        background.execute { verifyPrereqsAsync() }
     }
 
     private fun notification(): Notification {
@@ -299,9 +451,10 @@ class KeyService : Service() {
     private fun shutdown(status: String) {
         closed = true
         running = false
-        state = State.Off
-        message = status
-        reader?.destroy()
+        unregisterReceivers()
+        closeBridgeClient()
+        updateState(State.Off, status)
+        destroyProcess(reader)
         reader = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -310,6 +463,7 @@ class KeyService : Service() {
     override fun onDestroy() {
         if (!closed) shutdown("Off")
         dispatcher.shutdownNow()
+        background.shutdownNow()
         main.removeCallbacksAndMessages(null)
         super.onDestroy()
     }

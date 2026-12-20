@@ -23,6 +23,21 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    androidResources {
+        localeFilters += "en"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -36,6 +51,19 @@ android {
         // Store native libraries as real files: the NPU runtime (libQnnHtpV81Skel.so) is loaded
         // by the phone's DSP from the app's library folder, which can't read inside the APK.
         jniLibs.useLegacyPackaging = true
+        // libsherpa-onnx-jni.so links directly against libonnxruntime.so (verified via ELF refs);
+        // the C/C++ standalone wrapper libs in the CPU AAR are unused (~5.3 MB saved).
+        jniLibs.excludes += setOf(
+            "**/libsherpa-onnx-c-api.so",
+            "**/libsherpa-onnx-cxx-api.so",
+        )
+        resources.excludes += setOf(
+            "META-INF/*.version",
+            "META-INF/CHANGES",
+            "META-INF/README.md",
+            "DebugProbesKt.bin",
+            "kotlin/**/*.kotlin_builtins",
+        )
     }
 }
 

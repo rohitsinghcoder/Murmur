@@ -18,30 +18,30 @@ import kotlinx.coroutines.flow.first
 
 /** A late action from a previous notification must never affect the next microphone session. */
 internal class LiveAlertControls(private val token: String) {
-    var cancelled = false
+    @Volatile var cancelled = false
         private set
-    var copyRequested = false
+    @Volatile var copyRequested = false
         private set
-    var copied = false
+    @Volatile var copied = false
         private set
 
-    fun accepts(identifier: String?) = !cancelled && identifier == token
+    @Synchronized fun accepts(identifier: String?) = !cancelled && identifier == token
 
-    fun requestFinish(phase: Phase): Boolean {
+    @Synchronized fun requestFinish(phase: Phase): Boolean {
         if (cancelled || copyRequested || phase != Phase.Listening) return false
         copyRequested = true
         return true
     }
 
-    fun cancel() {
+    @Synchronized fun cancel() {
         cancelled = true
         copyRequested = false
         copied = false
     }
 
-    fun canCopy(locked: Boolean) = copyRequested && !cancelled && !locked && !copied
+    @Synchronized fun canCopy(locked: Boolean) = copyRequested && !cancelled && !locked && !copied
 
-    fun copyIfRequested(locked: Boolean, write: () -> Unit): Boolean {
+    @Synchronized fun copyIfRequested(locked: Boolean, write: () -> Unit): Boolean {
         if (!canCopy(locked)) return false
         write()
         copied = true
@@ -71,21 +71,22 @@ private enum class AlertStage { Listening, Transcribing }
 /** Main-thread ownership of one Quick Dictate recording. No user text is stored in the alert. */
 internal class QuickLiveSession(
     private val service: DictationService,
-    private var recorder: QuickDictateActivity?,
+    @Volatile private var recorder: QuickDictateActivity?,
     private val trace: SnapTrace?,
 ) {
     private val manager = service.getSystemService(NotificationManager::class.java)
     private val token = SystemClock.elapsedRealtimeNanos().toString()
     private val finishAction = service.packageName + ".FINISH_QUICK"
     private val cancelAction = service.packageName + ".CANCEL_QUICK"
+    private val cancelIntent by lazy { action(cancelAction) }
     private var job: Job? = null
     private var registered = false
     private var posted = false
     private var processing = false
     private var confirmCopy = false
     private var timerOrigin = 0L
-    private var startElapsed = 0L
-    private var stoppedDuration: Long? = null
+    @Volatile private var startElapsed = 0L
+    @Volatile private var stoppedDuration: Long? = null
     private val actions = LiveAlertControls(token)
     val detached get() = recorder == null
 
@@ -106,7 +107,10 @@ internal class QuickLiveSession(
     @RequiresApi(36)
     fun begin() {
         val started = Murmur.state.value.recordingStartedAt ?: return close()
-        job = CoroutineScope(Dispatchers.Main).launch {
+        startElapsed = started
+        // Main.immediate posts the Live Alert synchronously during onCreate instead of waiting
+        // behind ActivityThread's onCreate -> onStart -> onResume -> addView pipeline.
+        job = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
             try {
                 if (LiveAlerts.access(service) != LiveAlerts.Access.Ready) return@launch
                 LiveAlerts.cancelPreview(service)
@@ -116,15 +120,15 @@ internal class QuickLiveSession(
                     addAction(Intent.ACTION_SCREEN_OFF)
                 }, Context.RECEIVER_NOT_EXPORTED)
                 registered = true
-                startElapsed = started
                 timerOrigin = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - started)
                 if (!post(AlertStage.Listening)) return@launch
                 posted = true
                 SnapMetrics.markPosted(SystemClock.uptimeMillis())
                 trace?.let { it.posted = it.elapsed() }
-                // Check early, retaining the original 120, 300 and 600 ms fallback checks.
-                // Never close the activity on eligibility alone.
-                val promoted = listOf(16L, 16L, 88L, 180L, 300L).any { pause ->
+                // Fine-grained exponential promotion checks across the same 600 ms total budget:
+                // catches ColorOS FLAG_PROMOTED_ONGOING as soon as it lands (~4-12 ms) while
+                // keeping full fallback reliability. Never close the activity on eligibility alone.
+                val promoted = PROMOTION_POLL_MS.any { pause ->
                     delay(pause)
                     LiveAlerts.promoted(service, LiveAlerts.RECORDING)
                 }
@@ -164,17 +168,30 @@ internal class QuickLiveSession(
 
     fun finish(eventMs: Long = -1L): String {
         if (service.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return "locked"
+        return finishUnlocked(eventMs)
+    }
+
+    /** Fast Binder-thread finish called by [SnapBridge] after verifying the keyguard is unlocked. */
+    fun finishFromBridge(eventMs: Long = -1L): String = finishUnlocked(eventMs)
+
+    private fun finishUnlocked(eventMs: Long): String {
         if (!actions.requestFinish(Murmur.state.value.phase)) return "already_finishing"
         trace?.finish(eventMs, SystemClock.uptimeMillis())
         val activity = recorder
-        if (activity != null) activity.finishRecording() else service.finish()
+        if (activity != null) {
+            service.mainExecutor.execute { activity.finishRecording() }
+        } else {
+            service.finish()
+        }
         return "finishing"
     }
 
     fun onFinishRequested() {
         actions.requestFinish(Murmur.state.value.phase)
         trace?.finish(-1L, SystemClock.uptimeMillis())
-        if (stoppedDuration == null) stoppedDuration = SystemClock.elapsedRealtime() - startElapsed
+        if (stoppedDuration == null && startElapsed > 0L) {
+            stoppedDuration = SystemClock.elapsedRealtime() - startElapsed
+        }
         // Let the signed IPC call return before updating System UI.
         service.mainExecutor.execute {
             if (service.liveSession === this && android.os.Build.VERSION.SDK_INT >= 36) showProcessing()
@@ -227,16 +244,20 @@ internal class QuickLiveSession(
                 .setShowWhen(false)
                 .setShortCriticalText(frozenTimer(stoppedDuration ?: (SystemClock.elapsedRealtime() - startElapsed)))
         }
-        val cancel = action(cancelAction)
+        val cancel = cancelIntent
         val notification = builder
             .setTimeoutAfter(LiveAlerts.RECORDING_TIMEOUT_MS)
             .setDeleteIntent(cancel)
             .addAction(Notification.Action.Builder(null, "Cancel", cancel).build())
-            .setContentIntent(PendingIntent.getActivity(service, 0, Intent(service, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(LiveAlerts.mainIntent(service))
             .build()
         if (!notification.hasPromotableCharacteristics()) return false
         manager.notify(LiveAlerts.RECORDING, notification)
         true
     }.getOrDefault(false)
+
+    companion object {
+        // Total budget = 600 ms, identical ceiling to the legacy schedule with 4 ms early detection.
+        private val PROMOTION_POLL_MS = longArrayOf(4L, 4L, 8L, 8L, 12L, 16L, 24L, 34L, 50L, 70L, 110L, 130L, 130L)
+    }
 }

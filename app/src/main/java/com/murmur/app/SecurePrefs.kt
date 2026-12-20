@@ -23,26 +23,35 @@ object SecurePrefs {
     @Volatile
     private var cachedSecretKey: SecretKey? = null
 
-    @Synchronized
     private fun secretKey(): SecretKey {
         cachedSecretKey?.let { return it }
-        val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
-        (ks.getKey(ALIAS, null) as? SecretKey)?.let {
-            cachedSecretKey = it
-            return it
-        }
-        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
-        gen.init(
-            KeyGenParameterSpec.Builder(
-                ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+        synchronized(this) {
+            cachedSecretKey?.let { return it }
+            val ks = KeyStore.getInstance(PROVIDER).apply { load(null) }
+            (ks.getKey(ALIAS, null) as? SecretKey)?.let {
+                cachedSecretKey = it
+                return it
+            }
+            val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, PROVIDER)
+            gen.init(
+                KeyGenParameterSpec.Builder(
+                    ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
             )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-        )
-        return gen.generateKey().also { cachedSecretKey = it }
+            return gen.generateKey().also { cachedSecretKey = it }
+        }
+    }
+
+    /** Zero-IPC ciphertext format check used by UI/startup paths to avoid main-thread Keystore Binder calls. */
+    fun hasValidCiphertextFormat(stored: String?): Boolean {
+        if (stored.isNullOrEmpty() || !stored.startsWith(PREFIX)) return false
+        val colon = stored.indexOf(':', PREFIX.length)
+        return colon > PREFIX.length && colon < stored.length - 1
     }
 
     fun encrypt(plain: String): String? {

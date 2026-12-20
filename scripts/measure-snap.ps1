@@ -49,22 +49,22 @@ function Convert-SnapSample([string]$Line) {
         FirstAudio=Get-StageDuration $v.firstAudio 0
         Posted=Get-StageDuration $v.posted 0
         Handoff=Get-StageDuration $v.handoff 0
-        AudioMs=if ($v.ContainsKey('audioMs')) {Get-StageDuration $v.audioMs 0}
+        AudioMs=$(if ($v.ContainsKey('audioMs')) {Get-StageDuration $v.audioMs 0})
         StopKey=Get-StageDuration $v.stopDispatch 0
-        LiveEnd=if ($v.ContainsKey('liveEnd')) {Get-StageDuration $v.liveEnd 0}
+        LiveEnd=$(if ($v.ContainsKey('liveEnd')) {Get-StageDuration $v.liveEnd 0})
         LastRead=Get-StageDuration $v.lastBuffer 0
         Release=Get-StageDuration $v.released $v.lastBuffer
-        Prep=if ($v.ContainsKey('prepared')) {Get-StageDuration $v.prepared $v.released}
-        LiveWait=if ($hasLiveDone -and $v.ContainsKey('prepared')) {Get-StageDuration $v.liveDone $v.prepared}
-        Recognize=if ($batchOrigin -ge 0 -and $cloudEnd -ge 0) {Get-StageDuration $cloudEnd $batchOrigin}
-        GroqRetry=if ($hasGroq -and $groqEnd -ge 0) {Get-StageDuration $groqEnd $v.groqStart}
-        OfflineRetry=if ($hasFallback -and $v.ContainsKey('recognized')) {Get-StageDuration $v.recognized $v.fallback}
+        Prep=$(if ($v.ContainsKey('prepared')) {Get-StageDuration $v.prepared $v.released})
+        LiveWait=$(if ($hasLiveDone -and $v.ContainsKey('prepared')) {Get-StageDuration $v.liveDone $v.prepared})
+        Recognize=$(if ($batchOrigin -ge 0 -and $cloudEnd -ge 0) {Get-StageDuration $cloudEnd $batchOrigin})
+        GroqRetry=$(if ($hasGroq -and $groqEnd -ge 0) {Get-StageDuration $groqEnd $v.groqStart})
+        OfflineRetry=$(if ($hasFallback -and $v.ContainsKey('recognized')) {Get-StageDuration $v.recognized $v.fallback})
         OffMode=$offMode
-        LiveErr=if ($v.ContainsKey('liveErr') -and $v.liveErr -ne 0) {$v.liveErr}
-        BatchErr=if ($v.ContainsKey('batchErr') -and $v.batchErr -ne 0) {$v.batchErr}
-        GroqErr=if ($v.ContainsKey('groqErr') -and $v.groqErr -ne 0) {$v.groqErr}
-        Finalize=if ($v.ContainsKey('delivering')) {Get-StageDuration $v.delivering $v.recognized}
-        Write=if ($v.ContainsKey('delivering')) {Get-StageDuration $v.copied $v.delivering}
+        LiveErr=$(if ($v.ContainsKey('liveErr') -and $v.liveErr -ne 0) {$v.liveErr})
+        BatchErr=$(if ($v.ContainsKey('batchErr') -and $v.batchErr -ne 0) {$v.batchErr})
+        GroqErr=$(if ($v.ContainsKey('groqErr') -and $v.groqErr -ne 0) {$v.groqErr})
+        Finalize=$(if ($v.ContainsKey('delivering')) {Get-StageDuration $v.delivering $v.recognized})
+        Write=$(if ($v.ContainsKey('delivering')) {Get-StageDuration $v.copied $v.delivering})
         AfterRelease=Get-StageDuration $v.copied $v.released
         Clipboard=Get-StageDuration $v.copied 0
     }
@@ -88,7 +88,7 @@ if ($SelfTest) {
 
 $target = @()
 if ($Serial) { $target = @('-s',$Serial) }
-$lines = adb @target shell "dumpsys activity service com.murmur.app.beta/com.murmur.app.DictationService | grep 'SnapTiming '; dumpsys activity service com.murmur.snap/.KeyService | grep -E 'KeyLaunch |KeyFinish '"
+$lines = adb @target shell "dumpsys activity service com.murmur.app.beta/com.murmur.app.DictationService | grep 'SnapTiming ' || true; dumpsys activity service com.murmur.snap/.KeyService | grep -E 'KeyLaunch |KeyFinish ' || true"
 if ($LASTEXITCODE -ne 0) { throw 'Check ADB and make sure Murmur Key is listening.' }
 $lines | Where-Object { $_.Trim() -match '^Key(Launch|Finish) (?:[a-zA-Z]+=-?\d+ *)+$' }
 $rows = @($lines | ForEach-Object { Convert-SnapSample $_ } | Select-Object -Last $Last)

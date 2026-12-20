@@ -1,6 +1,7 @@
 package com.murmur.app
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.core.content.edit
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -40,8 +41,14 @@ enum class CloudModel(val label: String, val apiId: String) {
 
 object Prefs {
     private val keyCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+    private val decryptLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+    @Volatile private var cachedPrefs: SharedPreferences? = null
 
-    private fun prefs(ctx: Context) = ctx.getSharedPreferences("murmur", Context.MODE_PRIVATE)
+    private fun prefs(ctx: Context): SharedPreferences {
+        cachedPrefs?.let { return it }
+        val appCtx = ctx.applicationContext ?: ctx
+        return appCtx.getSharedPreferences("murmur", Context.MODE_PRIVATE).also { cachedPrefs = it }
+    }
 
     fun theme(ctx: Context): ThemeMode =
         prefs(ctx).getString("theme", null)
@@ -75,17 +82,36 @@ object Prefs {
 
     fun apiKey(ctx: Context, provider: Provider = provider(ctx)): String {
         if (provider == Provider.Offline) return ""
-        val stored = prefs(ctx).getString(provider.keyName, null)
+        val keyName = provider.keyName
+        val stored = prefs(ctx).getString(keyName, null)
         if (stored.isNullOrEmpty()) {
-            keyCache.remove(provider.keyName)
+            keyCache.remove(keyName)
             return ""
         }
-        keyCache[provider.keyName]?.let { (cipher, plain) ->
+        keyCache[keyName]?.let { (cipher, plain) ->
             if (cipher == stored) return plain
         }
-        val plain = SecurePrefs.decrypt(stored).orEmpty()
-        if (plain.isNotEmpty()) keyCache[provider.keyName] = stored to plain
-        return plain
+        val lock = decryptLocks.computeIfAbsent(keyName) { Any() }
+        synchronized(lock) {
+            keyCache[keyName]?.let { (cipher, plain) ->
+                if (cipher == stored) return plain
+            }
+            val plain = SecurePrefs.decrypt(stored).orEmpty()
+            if (plain.isNotEmpty()) keyCache[keyName] = stored to plain
+            return plain
+        }
+    }
+
+    /** Fast non-blocking presence check (zero Keystore Binder IPC on the main thread). */
+    fun hasApiKey(ctx: Context, provider: Provider = provider(ctx)): Boolean {
+        if (provider == Provider.Offline) return false
+        val keyName = provider.keyName
+        val stored = prefs(ctx).getString(keyName, null)
+        if (stored.isNullOrEmpty()) return false
+        keyCache[keyName]?.let { (cipher, plain) ->
+            if (cipher == stored) return plain.isNotBlank()
+        }
+        return SecurePrefs.hasValidCiphertextFormat(stored)
     }
 
     fun setApiKey(ctx: Context, provider: Provider, key: String): Boolean {
@@ -110,8 +136,14 @@ object Prefs {
         if (p.google) apiKey(ctx, Provider.Groq)
     }
 
+    /** Called early from [MurmurApp.onCreate] on a background thread so cold starts never block on XML/Keystore I/O. */
+    fun preload(ctx: Context) {
+        prefs(ctx)
+        warmCache(ctx)
+    }
+
     fun groqApiKey(ctx: Context) = apiKey(ctx, Provider.Groq)
-    fun useCloud(ctx: Context) = apiKey(ctx).isNotBlank()
+    fun useCloud(ctx: Context) = hasApiKey(ctx)
 
     fun cleanupStyle(ctx: Context): CleanupStyle =
         prefs(ctx).getString("cleanup_style", null)
@@ -144,12 +176,14 @@ object Prefs {
     fun useNpu(ctx: Context) = prefs(ctx).getBoolean("use_npu", true)
 
     /** Choosing a backend again also retries an NPU that failed before. */
-    fun setUseNpu(ctx: Context, on: Boolean) =
+    fun setUseNpu(ctx: Context, on: Boolean) {
+        val wasFailed = npuFailed(ctx)
         prefs(ctx).edit {
             putBoolean("use_npu", on)
             putBoolean("npu_failed", false)
-            remove("npu_verified_key")
+            if (wasFailed) remove("npu_verified_key")
         }
+    }
 
     /** The NPU couldn't load on this phone; the CPU model is used instead. */
     fun npuFailed(ctx: Context) = prefs(ctx).getBoolean("npu_failed", false)
@@ -183,6 +217,42 @@ object Prefs {
         prefs(ctx).edit { putString("language", language.code) }
 }
 
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFFFFAA8F), onPrimary = Color(0xFF471B0D),
+    primaryContainer = Color(0xFF583123), onPrimaryContainer = Color(0xFFFFDBCE),
+    secondary = Color(0xFFE4BEAC), secondaryContainer = Color(0xFF4B3730),
+    onSecondaryContainer = Color(0xFFFFDFD2),
+    background = Color(0xFF171716), surface = Color(0xFF171716),
+    surfaceContainerLowest = Color(0xFF121211), surfaceContainerLow = Color(0xFF212120),
+    surfaceContainer = Color(0xFF262625), surfaceContainerHigh = Color(0xFF302F2D),
+    surfaceContainerHighest = Color(0xFF393836), onSurface = Color(0xFFF7F4ED),
+    onBackground = Color(0xFFF7F4ED), onSurfaceVariant = Color(0xFFC1BDB6),
+    outlineVariant = Color(0xFF44433F),
+)
+
+private val LightColors = lightColorScheme(
+    primary = Color(0xFFAA3D1F), onPrimary = Color.White,
+    primaryContainer = Color(0xFFFFE0D4), onPrimaryContainer = Color(0xFF772609),
+    secondary = Color(0xFF7E5242), secondaryContainer = Color(0xFFFFE7DA),
+    onSecondaryContainer = Color(0xFF6A2E16),
+    background = Color(0xFFF6F5F1), surface = Color(0xFFF6F5F1),
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color.White,
+    surfaceContainer = Color(0xFFF0EEE8), surfaceContainerHigh = Color(0xFFEDEAE4),
+    surfaceContainerHighest = Color(0xFFE7E5DF), onSurface = Color(0xFF21211F),
+    onBackground = Color(0xFF21211F), onSurfaceVariant = Color(0xFF66635E),
+    outlineVariant = Color(0xFFDFDCD6),
+)
+
+private val AmoledColors = DarkColors.copy(
+    background = Color.Black,
+    surface = Color.Black,
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = Color(0xFF0B0B0B),
+    surfaceContainer = Color(0xFF111111),
+    surfaceContainerHigh = Color(0xFF181818),
+    surfaceContainerHighest = Color(0xFF202020),
+)
+
 @Composable
 fun MurmurTheme(mode: ThemeMode, edgeToEdge: Boolean = true, content: @Composable () -> Unit) {
     val dark = when (mode) {
@@ -191,38 +261,11 @@ fun MurmurTheme(mode: ThemeMode, edgeToEdge: Boolean = true, content: @Composabl
         ThemeMode.Dark, ThemeMode.Amoled -> true
     }
     val ctx = LocalContext.current
-    val base = if (dark) darkColorScheme(
-        primary = Color(0xFFFFAA8F), onPrimary = Color(0xFF471B0D),
-        primaryContainer = Color(0xFF583123), onPrimaryContainer = Color(0xFFFFDBCE),
-        secondary = Color(0xFFE4BEAC), secondaryContainer = Color(0xFF4B3730),
-        onSecondaryContainer = Color(0xFFFFDFD2),
-        background = Color(0xFF171716), surface = Color(0xFF171716),
-        surfaceContainerLowest = Color(0xFF121211), surfaceContainerLow = Color(0xFF212120),
-        surfaceContainer = Color(0xFF262625), surfaceContainerHigh = Color(0xFF302F2D),
-        surfaceContainerHighest = Color(0xFF393836), onSurface = Color(0xFFF7F4ED),
-        onBackground = Color(0xFFF7F4ED), onSurfaceVariant = Color(0xFFC1BDB6),
-        outlineVariant = Color(0xFF44433F),
-    ) else lightColorScheme(
-        primary = Color(0xFFAA3D1F), onPrimary = Color.White,
-        primaryContainer = Color(0xFFFFE0D4), onPrimaryContainer = Color(0xFF772609),
-        secondary = Color(0xFF7E5242), secondaryContainer = Color(0xFFFFE7DA),
-        onSecondaryContainer = Color(0xFF6A2E16),
-        background = Color(0xFFF6F5F1), surface = Color(0xFFF6F5F1),
-        surfaceContainerLowest = Color.White, surfaceContainerLow = Color.White,
-        surfaceContainer = Color(0xFFF0EEE8), surfaceContainerHigh = Color(0xFFEDEAE4),
-        surfaceContainerHighest = Color(0xFFE7E5DF), onSurface = Color(0xFF21211F),
-        onBackground = Color(0xFF21211F), onSurfaceVariant = Color(0xFF66635E),
-        outlineVariant = Color(0xFFDFDCD6),
-    )
-    val scheme = if (mode == ThemeMode.Amoled) base.copy(
-        background = Color.Black,
-        surface = Color.Black,
-        surfaceContainerLowest = Color.Black,
-        surfaceContainerLow = Color(0xFF0B0B0B),
-        surfaceContainer = Color(0xFF111111),
-        surfaceContainerHigh = Color(0xFF181818),
-        surfaceContainerHighest = Color(0xFF202020),
-    ) else base
+    val scheme = when {
+        mode == ThemeMode.Amoled -> AmoledColors
+        dark -> DarkColors
+        else -> LightColors
+    }
 
     if (edgeToEdge) {
         (ctx as? ComponentActivity)?.let { activity ->

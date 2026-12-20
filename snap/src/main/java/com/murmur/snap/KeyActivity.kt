@@ -22,7 +22,6 @@ class KeyActivity : Activity() {
     private lateinit var detail: TextView
     private lateinit var action: Button
     private lateinit var check: TextView
-    private val handler = Handler(Looper.getMainLooper())
     private val peach = Color.rgb(255, 152, 118)
     private val paper = Color.rgb(248, 245, 238)
     private val dim = Color.rgb(199, 193, 186)
@@ -183,21 +182,14 @@ class KeyActivity : Activity() {
         if (summary != check.text) check.text = summary
     }
 
-    private val update = object : Runnable {
-        override fun run() {
-            refresh()
-            val delayMs = if (KeyService.state == KeyService.State.Authorizing) 250L else 800L
-            handler.postDelayed(this, delayMs)
-        }
-    }
-
     override fun onResume() {
         super.onResume()
-        update.run()
+        KeyService.stateListener = { if (!isFinishing && !isDestroyed) refresh() }
+        refresh()
     }
 
     override fun onPause() {
-        handler.removeCallbacks(update)
+        KeyService.stateListener = null
         super.onPause()
     }
 }

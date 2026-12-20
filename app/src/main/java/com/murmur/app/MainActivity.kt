@@ -226,11 +226,12 @@ internal fun HomeContent(
     onEdit: (Dictation, String) -> Unit = { _, _ -> },
     onDelete: (Dictation) -> Unit = {},
 ) {
+    val recent = remember(history) { history.take(5) }
     LazyColumn(
         Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        item(key = "header") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Logo(Modifier.size(34.dp, 32.dp))
                 Spacer(Modifier.width(10.dp))
@@ -241,7 +242,7 @@ internal fun HomeContent(
                 }
             }
         }
-        item {
+        item(key = "recorder") {
             Recorder(
                 state = state,
                 provider = provider,
@@ -251,8 +252,8 @@ internal fun HomeContent(
                 tap = onTapRecorder,
             )
         }
-        if (state.error != null) item { Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error) }
-        if (state.pendingRetryAudioMs != null && !state.phase.isActive) item {
+        if (state.error != null) item(key = "error") { Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error) }
+        if (state.pendingRetryAudioMs != null && !state.phase.isActive) item(key = "retry") {
             Panel {
                 Text("A recording is saved for retry", fontWeight = FontWeight.SemiBold)
                 Row {
@@ -263,7 +264,7 @@ internal fun HomeContent(
                 }
             }
         }
-        if (!state.phase.isActive) item {
+        if (!state.phase.isActive) item(key = "keyboard") {
             Panel {
                 Text("Voice keyboard", fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                 Caption(when {
@@ -281,25 +282,30 @@ internal fun HomeContent(
                 }
             }
         }
-        item {
+        item(key = "recent-header") {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Recent", fontWeight = FontWeight.SemiBold, fontSize = 20.sp, modifier = Modifier.weight(1f))
                 TextButton(onClick = onDictionary) { Text("Dictionary") }
                 TextButton(onClick = onHistory) { Text("See all") }
             }
         }
-        if (loaded && history.isEmpty()) item {
+        if (loaded && history.isEmpty()) item(key = "empty") {
             Panel { Caption("Your dictations will appear here. Tap to copy or hold to edit and share.") }
         }
-        items(history.take(5), key = { it.id }) { d ->
+        items(recent, key = { it.id }) { d ->
             DictationRow(d, Modifier.fillMaxWidth(), timeFormat, { onCopy(d) }, { onEdit(d, it) }, { onDelete(d) })
         }
     }
 }
 
+private val PanelShape = RoundedCornerShape(24.dp)
+private val RecorderShape = RoundedCornerShape(30.dp)
+private val StopDotShape = RoundedCornerShape(3.dp)
+private val RecorderBgBrush = Brush.linearGradient(listOf(Color(0xFF373532), Color(0xFF202120)))
+
 @Composable
 internal fun Panel(content: @Composable ColumnScope.() -> Unit) {
-    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainerLow) {
+    Surface(shape = PanelShape, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.fillMaxWidth().padding(19.dp), verticalArrangement = Arrangement.spacedBy(9.dp), content = content)
     }
 }
@@ -328,6 +334,45 @@ private fun Logo(modifier: Modifier) {
 }
 
 @Composable
+private fun ElapsedTimer(startedAt: Long?, active: Boolean, fallback: String) {
+    var seconds by remember(startedAt) { mutableLongStateOf(0L) }
+    LaunchedEffect(startedAt, active) {
+        val since = startedAt ?: return@LaunchedEffect
+        if (!active) return@LaunchedEffect
+        while (true) {
+            val elapsed = (SystemClock.elapsedRealtime() - since).coerceAtLeast(0L)
+            seconds = elapsed / 1000L
+            delay(1000L - elapsed % 1000L)
+        }
+    }
+    val label = if (active) "%d:%02d".format(seconds / 60, seconds % 60) else fallback
+    Text(label, color = Color(0xFFD4D0C8))
+}
+
+@Composable
+private fun LiveWave(active: Boolean) {
+    var waveView by remember { mutableStateOf<VoiceWaveView?>(null) }
+    LaunchedEffect(waveView, active) {
+        val v = waveView ?: return@LaunchedEffect
+        if (!active) {
+            v.update(false, 0f)
+            return@LaunchedEffect
+        }
+        Murmur.audioLevel.collect { level ->
+            v.update(true, level)
+        }
+    }
+    androidx.compose.ui.viewinterop.AndroidView(
+        factory = { VoiceWaveView(it).also { view -> waveView = view } },
+        modifier = Modifier.fillMaxWidth().height(77.dp),
+        update = { view ->
+            if (waveView !== view) waveView = view
+            if (!active) view.update(false, 0f)
+        },
+    )
+}
+
+@Composable
 internal fun Recorder(
     state: DictationState,
     provider: Provider,
@@ -342,34 +387,21 @@ internal fun Recorder(
     val ctx = LocalContext.current
     val languageLabel = language ?: remember(provider, configured, phase) { Prefs.language(ctx).label }
     val busy = waiting || phase == Phase.Finishing || phase == Phase.Busy || phase == Phase.Loading
-    var seconds by remember { mutableLongStateOf(0) }
-    LaunchedEffect(state.recordingStartedAt) {
-        val since = state.recordingStartedAt ?: return@LaunchedEffect
-        while (true) {
-            seconds = (SystemClock.elapsedRealtime() - since) / 1000
-            delay(250)
-        }
-    }
-    Column(Modifier.fillMaxWidth().background(
-        Brush.linearGradient(listOf(Color(0xFF373532), Color(0xFF202120))), RoundedCornerShape(30.dp)
-    ).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally,
+    Column(Modifier.fillMaxWidth().background(RecorderBgBrush, RecorderShape).padding(22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(17.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(if (provider == Provider.Live) "Gemini Live" else provider.label, color = Color.White, fontWeight = FontWeight.Medium)
             Spacer(Modifier.weight(1f))
-            Text(if (phase.isActive) "%d:%02d".format(seconds / 60, seconds % 60) else languageLabel, color = Color(0xFFD4D0C8))
+            ElapsedTimer(state.recordingStartedAt, phase.isActive, languageLabel)
         }
-        androidx.compose.ui.viewinterop.AndroidView(
-            factory = { VoiceWaveView(it) },
-            modifier = Modifier.fillMaxWidth().height(77.dp),
-            update = { it.update(phase == Phase.Listening, state.levels.lastOrNull() ?: 0f) },
-        )
+        LiveWave(active = phase == Phase.Listening)
         if (state.partial.isNotBlank()) Text(state.partial.takeLast(160), color = Color.White)
         Button(onClick = tap, enabled = !busy, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Coral, contentColor = Color(0xFF301D16),
                 disabledContainerColor = Color(0xFF494846), disabledContentColor = Color.White)) {
             if (busy) CircularProgressIndicator(Modifier.size(20.dp), color = Color.White, strokeWidth = 2.dp)
-            else if (phase == Phase.Listening) Box(Modifier.size(16.dp).background(Color(0xFF301D16), RoundedCornerShape(3.dp)))
+            else if (phase == Phase.Listening) Box(Modifier.size(16.dp).background(Color(0xFF301D16), StopDotShape))
             else Icon(painterResource(R.drawable.ic_mic), null)
             Spacer(Modifier.width(10.dp))
             Text(when {

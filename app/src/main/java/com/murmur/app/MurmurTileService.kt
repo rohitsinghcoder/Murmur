@@ -25,6 +25,13 @@ class MurmurTileService : TileService() {
     @SuppressLint("StartActivityAndCollapseDeprecated")
     @Suppress("DEPRECATION")
     private fun launchRecorder() {
+        // Short-circuit finishing a detached System Live Alert without launching an Activity.
+        val live = DictationService.instance?.liveSession?.takeIf { it.detached }
+        if (live != null) {
+            live.finish()
+            return
+        }
+        SnapBridge.warmAsync(applicationContext, keyOnly = true)
         val intent = Intent(this, QuickDictateActivity::class.java)
             .addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or

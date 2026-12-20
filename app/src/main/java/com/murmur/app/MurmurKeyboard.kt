@@ -19,6 +19,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 
 internal fun protectedField(type: Int, options: Int): Boolean {
     if (options and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING != 0) return true
@@ -32,6 +33,9 @@ internal fun protectedField(type: Int, options: Int): Boolean {
         else -> false
     }
 }
+
+internal fun isEditableSelectionAllowed(provider: Provider, selected: String?): Boolean =
+    !selected.isNullOrBlank() && (!provider.google || !Gemini.isOversizedSourceText(selected))
 
 internal class KeyboardSessionGuard {
     var generation: Int = 0
@@ -192,13 +196,26 @@ class MurmurKeyboard : InputMethodService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val guard = KeyboardSessionGuard()
     private var observe: Job? = null
+    private var levelObserve: Job? = null
     private var pending: Job? = null
     private var owner = false
+    private var providerLabel = ""
     private lateinit var status: TextView
     private lateinit var mic: Button
     private lateinit var secondary: Button
     private lateinit var meter: VoiceWaveView
     private var returning = false
+
+    override fun onCreate() {
+        super.onCreate()
+        val appCtx = applicationContext
+        DictationService.diskPool.execute {
+            runCatching {
+                Prefs.warmCache(appCtx)
+                PersonalMemory.load(appCtx)
+            }
+        }
+    }
 
     override fun onEvaluateFullscreenMode() = false
 
@@ -251,10 +268,19 @@ class MurmurKeyboard : InputMethodService() {
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         returning = false
+        providerLabel = Prefs.provider(this).label
         abandon()
         guard.startField(info.initialSelStart, info.initialSelEnd)
         observe?.cancel()
+        levelObserve?.cancel()
         observe = scope.launch { Murmur.state.collect { render(it) } }
+        levelObserve = scope.launch {
+            Murmur.audioLevel.collect { level ->
+                if (::meter.isInitialized) {
+                    meter.update(owner && Murmur.state.value.phase == Phase.Listening, level)
+                }
+            }
+        }
     }
 
     override fun onFinishInput() {
@@ -272,7 +298,7 @@ class MurmurKeyboard : InputMethodService() {
         val cancellable = owner || pending?.isActive == true
         val actionLabel = if (cancellable) "Cancel" else "Edit"
         if (secondary.text != actionLabel) secondary.text = actionLabel
-        meter.update(owner && state.phase == Phase.Listening, state.levels.lastOrNull() ?: 0f)
+        meter.update(owner && state.phase == Phase.Listening, Murmur.audioLevel.value)
         mic.alpha = if (mic.isEnabled) 1f else .58f
         val label = when {
             protected -> "Unavailable"
@@ -288,7 +314,7 @@ class MurmurKeyboard : InputMethodService() {
             owner && state.phase == Phase.Listening -> "Listening…"
             state.error != null -> state.error
             busy -> "Preparing your dictation…"
-            else -> "Murmur Voice  ·  " + Prefs.provider(this).label
+            else -> "Murmur Voice  ·  " + providerLabel.ifEmpty { Prefs.provider(this).label }
         }
         if (status.text != hint) status.text = hint
     }
@@ -306,8 +332,8 @@ class MurmurKeyboard : InputMethodService() {
                 runCatching { DictationService.start(this@MurmurKeyboard) }.onFailure { openApp(); return@launch }
             }
             val ready = withTimeoutOrNull(10000) {
-                while (Murmur.state.value.phase != Phase.Ready) delay(80)
-                true
+                Murmur.state.first { it.phase == Phase.Ready || (it.phase == Phase.Off && it.error != null) }
+                    .phase == Phase.Ready
             }
             if (ready != true) { openApp(); return@launch }
             val startProtected = blocked()
@@ -325,6 +351,7 @@ class MurmurKeyboard : InputMethodService() {
                 readSelection = { connection.getSelectedText(0)?.toString() },
             )
             if (edit && selected == null) return@launch
+            if (edit && !isEditableSelectionAllowed(Prefs.provider(this@MurmurKeyboard), selected)) return@launch
             owner = true
             if (DictationService.instance?.listen(appPackage = pkg, selectedText = selected) { text ->
                     if (!guard.canCommit(
@@ -338,9 +365,7 @@ class MurmurKeyboard : InputMethodService() {
                             readSelection = { connection.getSelectedText(0)?.toString() },
                         )
                     ) return@listen
-                    val insertion = if (edit) text else Insertion.fit(
-                        connection.getTextBeforeCursor(24, 0)?.toString().orEmpty(), text,
-                        connection.getTextAfterCursor(24, 0)?.toString().orEmpty())
+                    val insertion = if (edit) text else fitAtCursor(connection, text)
                     owner = false
                     if (!connection.commitText(insertion, 1)) {
                         Toast.makeText(this@MurmurKeyboard, "Saved in Murmur History", Toast.LENGTH_SHORT).show()
@@ -351,6 +376,23 @@ class MurmurKeyboard : InputMethodService() {
         pending?.invokeOnCompletion { if (token == guard.generation) render(Murmur.state.value) }
         pending?.start()
         render(Murmur.state.value)
+    }
+
+    private fun fitAtCursor(connection: android.view.inputmethod.InputConnection, text: String): String {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val surrounding = runCatching { connection.getSurroundingText(24, 24, 0) }.getOrNull()
+            if (surrounding != null) {
+                val full = surrounding.text
+                val s = surrounding.selectionStart.coerceIn(0, full.length)
+                val e = surrounding.selectionEnd.coerceIn(s, full.length)
+                return Insertion.fit(full.subSequence(0, s).toString(), text, full.subSequence(e, full.length).toString())
+            }
+        }
+        return Insertion.fit(
+            connection.getTextBeforeCursor(24, 0)?.toString().orEmpty(),
+            text,
+            connection.getTextAfterCursor(24, 0)?.toString().orEmpty(),
+        )
     }
 
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
@@ -372,12 +414,14 @@ class MurmurKeyboard : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         observe?.cancel()
+        levelObserve?.cancel()
         abandon()
         super.onFinishInputView(finishingInput)
     }
 
     override fun onWindowHidden() {
         super.onWindowHidden()
+        if (returning) return
         // Respect a manual change to another keyboard. Only return while Murmur is still selected.
         val selected = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
         if (selected != null && ComponentName.unflattenFromString(selected)?.packageName == packageName) {

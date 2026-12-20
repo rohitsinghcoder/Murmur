@@ -28,6 +28,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import kotlinx.coroutines.*
 
+private val GOOGLE_STYLES = listOf(CleanupStyle.Smart, CleanupStyle.Exact)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun <T> Choices(values: List<T>, selected: T, name: (T) -> String, change: (T) -> Unit) {
@@ -57,10 +59,33 @@ internal fun SettingsPage(
     var npu by remember { mutableStateOf(Prefs.useNpu(ctx)) }
     var micHaptics by remember { mutableStateOf(Prefs.micHaptics(ctx)) }
     var keyDialog by remember { mutableStateOf(false) }
-    var hasKey by remember(provider) { mutableStateOf(Prefs.apiKey(ctx, provider).isNotBlank()) }
+    val keyRev by Prefs.keyRevision.collectAsState()
+    var hasKey by remember(provider, keyRev) {
+        mutableStateOf(Prefs.keyStatus(ctx, provider) == KeyStatus.Valid)
+    }
+    LaunchedEffect(provider, resume) {
+        if (provider != Provider.Offline) {
+            val st = Prefs.keyStatus(ctx, provider)
+            if (st == KeyStatus.Unknown || st == KeyStatus.Failed) {
+                withContext(Dispatchers.IO) { Prefs.apiKey(ctx, provider) }
+            }
+        }
+    }
     val status by ModelInstaller.status.collectAsState()
     val cpuInstalled = remember(status) { Engine.isCpuInstalled(ctx) }
     val npuInstalled = remember(status) { Engine.isNpuInstalled(ctx) }
+    val canDownloadNpu = remember { Engine.canDownloadNpu(ctx) }
+    val modelPacks = remember(canDownloadNpu, npuInstalled, cpuInstalled) {
+        ModelPack.entries
+            .filter { it != ModelPack.Npu || canDownloadNpu }
+            .map { it to if (it == ModelPack.Npu) npuInstalled else cpuInstalled }
+    }
+    val snapHelper = remember(resume) {
+        val intent = ctx.packageManager.getLaunchIntentForPackage("com.murmur.snap")
+        @Suppress("DEPRECATION")
+        if (intent != null && ctx.packageManager.checkSignatures(ctx.packageName, "com.murmur.snap") ==
+            android.content.pm.PackageManager.SIGNATURE_MATCH) intent else null
+    }
 
     Column {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 8.dp)) {
@@ -98,7 +123,7 @@ internal fun SettingsPage(
                             }
                         }
                         Text("Writing style", fontWeight = FontWeight.SemiBold)
-                        val styles = if (provider.google) listOf(CleanupStyle.Smart, CleanupStyle.Exact) else CleanupStyle.entries
+                        val styles = if (provider.google) GOOGLE_STYLES else CleanupStyle.entries
                         Choices(styles, if (style in styles) style else CleanupStyle.Smart, { it.label }) {
                             style = it
                             Prefs.setCleanupStyle(ctx, it)
@@ -132,11 +157,9 @@ internal fun SettingsPage(
                         })
                     }
                     HorizontalDivider()
-                    val helper = ctx.packageManager.getLaunchIntentForPackage("com.murmur.snap")
-                    if (helper != null && ctx.packageManager.checkSignatures(ctx.packageName, "com.murmur.snap") ==
-                        android.content.pm.PackageManager.SIGNATURE_MATCH) {
+                    if (snapHelper != null) {
                         Caption("Use Murmur Key to start dictation from other apps. Press again to finish and copy, then paste with Gboard.")
-                        FilledTonalButton(onClick = { ctx.startActivity(helper) }) { Text("Open Murmur Key") }
+                        FilledTonalButton(onClick = { ctx.startActivity(snapHelper) }) { Text("Open Murmur Key") }
                     } else {
                         Caption("Check whether your phone sends side button presses to Murmur.")
                         FilledTonalButton(onClick = {
@@ -174,9 +197,7 @@ internal fun SettingsPage(
             item {
                 OfflineModelsPanel(
                     state = OfflineModelsUiState(
-                        packs = ModelPack.entries
-                            .filter { it != ModelPack.Npu || Engine.canDownloadNpu(ctx) }
-                            .map { it to if (it == ModelPack.Npu) npuInstalled else cpuInstalled },
+                        packs = modelPacks,
                         status = status,
                         showNpuToggle = npuInstalled && cpuInstalled,
                         preferNpu = npu,

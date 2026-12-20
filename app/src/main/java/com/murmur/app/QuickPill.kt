@@ -36,6 +36,8 @@ import kotlin.math.sin
 private val coral = Color(0xFFFF916B)
 private val surface = Brush.verticalGradient(listOf(Color.Black, Color(0xFF101012)))
 private val rim = Brush.verticalGradient(listOf(Color(0x54FFFFFF), Color(0x19FFFFFF)))
+private val badgeBrush = Brush.linearGradient(listOf(Color(0xFFFFB17D), Color(0xFFFF684E)))
+private val stopBoxShape = RoundedCornerShape(3.dp)
 
 @Composable
 internal fun PillPreview(close: () -> Unit) {
@@ -78,16 +80,6 @@ internal fun QuickPill(
         else -> "Preparing…"
     }
     val started = state.recordingStartedAt
-    var seconds by remember(started) { mutableLongStateOf(0L) }
-    LaunchedEffect(started, listening) {
-        if (started == null || !listening) return@LaunchedEffect
-        while (true) {
-            val elapsed = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0)
-            seconds = elapsed / 1000
-            delay(1000 - elapsed % 1000)
-        }
-    }
-    val time = remember(seconds) { "%d:%02d".format(seconds / 60, seconds % 60) }
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) .965f else 1f,
@@ -131,8 +123,7 @@ internal fun QuickPill(
                 .padding(start = lerp(4.dp, 16.dp, p), end = lerp(10.dp, 18.dp, p)),
                 verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(lerp(22.dp, 40.dp, p))
-                    .background(Brush.linearGradient(listOf(Color(0xFFFFB17D), Color(0xFFFF684E))),
-                        RoundedCornerShape(lerp(8.dp, 14.dp, p))),
+                    .background(badgeBrush, RoundedCornerShape(lerp(8.dp, 14.dp, p))),
                     contentAlignment = Alignment.Center) {
                     Icon(painterResource(R.drawable.ic_mic), label, Modifier.fillMaxSize(.68f), tint = Color.Black)
                 }
@@ -143,13 +134,13 @@ internal fun QuickPill(
                             fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
                             color = Color.White, maxLines = 1)
                     }
-                    Text(time, Modifier.align(Alignment.CenterStart).offset(y = (11 * p * font).dp),
-                        style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum"), color = Color.White.copy(alpha = 1f - .3f * p),
-                        maxLines = 1)
+                    PillTimer(started, listening, p, font, Modifier.align(Alignment.CenterStart))
                 }
                 if (listening) {
-                    Meter(state.levels, Modifier.size(lerp(28.dp, 62.dp, p), lerp(18.dp, 30.dp, p)))
+                    Meter(
+                        previewLevels = if (preview) state.levels else null,
+                        modifier = Modifier.size(lerp(28.dp, 62.dp, p), lerp(18.dp, 30.dp, p)),
+                    )
                 } else {
                     CircularProgressIndicator(Modifier.size(lerp(15.dp, 22.dp, p)), color = coral, strokeWidth = 2.dp)
                 }
@@ -169,7 +160,7 @@ internal fun QuickPill(
                             modifier = Modifier.weight(1f).height(buttonHeight),
                             colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Color.Black),
                             contentPadding = PaddingValues(horizontal = 10.dp)) {
-                            Box(Modifier.size(12.dp).background(Color.Black, RoundedCornerShape(3.dp)))
+                            Box(Modifier.size(12.dp).background(Color.Black, stopBoxShape))
                             Spacer(Modifier.width(10.dp))
                             Text(if (preview) "End preview" else "Finish & copy", fontWeight = FontWeight.SemiBold,
                                 maxLines = 1)
@@ -179,6 +170,24 @@ internal fun QuickPill(
             }
         }
     }
+}
+
+@Composable
+private fun PillTimer(started: Long?, listening: Boolean, p: Float, font: Float, modifier: Modifier) {
+    var seconds by remember(started) { mutableLongStateOf(0L) }
+    LaunchedEffect(started, listening) {
+        if (started == null || !listening) return@LaunchedEffect
+        while (true) {
+            val elapsed = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
+            seconds = elapsed / 1000L
+            delay(1000L - elapsed % 1000L)
+        }
+    }
+    val time = remember(seconds) { "%d:%02d".format(seconds / 60, seconds % 60) }
+    Text(time, modifier.offset(y = (11 * p * font).dp),
+        style = TextStyle(fontSize = 13.sp, fontWeight = FontWeight.Medium,
+            fontFeatureSettings = "tnum"), color = Color.White.copy(alpha = 1f - .3f * p),
+        maxLines = 1)
 }
 
 /** Protect only the window showing actual speech. The controls remain screenshot-friendly. */
@@ -198,7 +207,14 @@ private fun PrivateTranscript(text: String) {
 }
 
 @Composable
-private fun Meter(levels: List<Float>, modifier: Modifier) {
+private fun Meter(previewLevels: List<Float>?, modifier: Modifier) {
+    var recent by remember { mutableStateOf(emptyList<Float>()) }
+    if (previewLevels == null) {
+        LaunchedEffect(Unit) {
+            Murmur.meterTicks.collect { recent = (recent + it).takeLast(9) }
+        }
+    }
+    val levels = previewLevels ?: recent
     val animate = remember { ValueAnimator.areAnimatorsEnabled() }
     val phase = if (animate) rememberInfiniteTransition(label = "Wave").animateFloat(
         0f, (2 * Math.PI).toFloat(),

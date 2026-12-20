@@ -16,7 +16,8 @@
         android:icon="@drawable/key_icon"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false"
-        android:fullBackupContent="false">
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
         <activity android:name=".KeyActivity" android:exported="true"
             android:launchMode="singleTop">
             <intent-filter>

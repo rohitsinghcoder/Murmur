@@ -18,30 +18,36 @@ import kotlinx.coroutines.flow.first
 
 /** A late action from a previous notification must never affect the next microphone session. */
 internal class LiveAlertControls(private val token: String) {
-    var cancelled = false
+    @Volatile var cancelled = false
         private set
-    var copyRequested = false
+    @Volatile var closed = false
         private set
-    var copied = false
+    @Volatile var copyRequested = false
+        private set
+    @Volatile var copied = false
         private set
 
-    fun accepts(identifier: String?) = !cancelled && identifier == token
+    @Synchronized fun accepts(identifier: String?) = !cancelled && !closed && identifier == token
 
-    fun requestFinish(phase: Phase): Boolean {
-        if (cancelled || copyRequested || phase != Phase.Listening) return false
+    @Synchronized fun requestFinish(phase: Phase): Boolean {
+        if (cancelled || closed || copyRequested || phase != Phase.Listening) return false
         copyRequested = true
         return true
     }
 
-    fun cancel() {
+    @Synchronized fun close() {
+        closed = true
+    }
+
+    @Synchronized fun cancel() {
         cancelled = true
         copyRequested = false
         copied = false
     }
 
-    fun canCopy(locked: Boolean) = copyRequested && !cancelled && !locked && !copied
+    @Synchronized fun canCopy(locked: Boolean) = copyRequested && !cancelled && !locked && !copied
 
-    fun copyIfRequested(locked: Boolean, write: () -> Unit): Boolean {
+    @Synchronized fun copyIfRequested(locked: Boolean, write: () -> Unit): Boolean {
         if (!canCopy(locked)) return false
         write()
         copied = true
@@ -71,23 +77,34 @@ private enum class AlertStage { Listening, Transcribing }
 /** Main-thread ownership of one Quick Dictate recording. No user text is stored in the alert. */
 internal class QuickLiveSession(
     private val service: DictationService,
-    private var recorder: QuickDictateActivity?,
+    @Volatile private var recorder: QuickDictateActivity?,
     private val trace: SnapTrace?,
 ) {
     private val manager = service.getSystemService(NotificationManager::class.java)
     private val token = SystemClock.elapsedRealtimeNanos().toString()
     private val finishAction = service.packageName + ".FINISH_QUICK"
     private val cancelAction = service.packageName + ".CANCEL_QUICK"
+    private val cancelIntent by lazy { action(cancelAction) }
+    private val stateLock = Any()
+    private var closed = false
+    private var boundSessionId = 0L
     private var job: Job? = null
     private var registered = false
     private var posted = false
     private var processing = false
     private var confirmCopy = false
     private var timerOrigin = 0L
-    private var startElapsed = 0L
-    private var stoppedDuration: Long? = null
+    @Volatile private var startElapsed = 0L
+    @Volatile private var stoppedDuration: Long? = null
     private val actions = LiveAlertControls(token)
-    val detached get() = recorder == null
+    val detached get() = synchronized(stateLock) { !closed && recorder == null }
+
+    fun bindServiceSession(sessionId: Long) {
+        synchronized(stateLock) { boundSessionId = sessionId }
+    }
+
+    fun ownsSession(sessionId: Long): Boolean =
+        synchronized(stateLock) { !closed && boundSessionId != 0L && boundSessionId == sessionId }
 
     private val controls = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -106,7 +123,10 @@ internal class QuickLiveSession(
     @RequiresApi(36)
     fun begin() {
         val started = Murmur.state.value.recordingStartedAt ?: return close()
-        job = CoroutineScope(Dispatchers.Main).launch {
+        startElapsed = started
+        // Main.immediate posts the Live Alert synchronously during onCreate instead of waiting
+        // behind ActivityThread's onCreate -> onStart -> onResume -> addView pipeline.
+        job = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
             try {
                 if (LiveAlerts.access(service) != LiveAlerts.Access.Ready) return@launch
                 LiveAlerts.cancelPreview(service)
@@ -116,22 +136,26 @@ internal class QuickLiveSession(
                     addAction(Intent.ACTION_SCREEN_OFF)
                 }, Context.RECEIVER_NOT_EXPORTED)
                 registered = true
-                startElapsed = started
                 timerOrigin = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - started)
                 if (!post(AlertStage.Listening)) return@launch
                 posted = true
                 SnapMetrics.markPosted(SystemClock.uptimeMillis())
                 trace?.let { it.posted = it.elapsed() }
-                // Check early, retaining the original 120, 300 and 600 ms fallback checks.
-                // Never close the activity on eligibility alone.
-                val promoted = listOf(16L, 16L, 88L, 180L, 300L).any { pause ->
+                // Fine-grained exponential promotion checks across the same 600 ms total budget:
+                // catches ColorOS FLAG_PROMOTED_ONGOING as soon as it lands (~4-12 ms) while
+                // keeping full fallback reliability. Never close the activity on eligibility alone.
+                val promoted = PROMOTION_POLL_MS.any { pause ->
                     delay(pause)
                     LiveAlerts.promoted(service, LiveAlerts.RECORDING)
                 }
-                if (!promoted || actions.cancelled || Murmur.state.value.recordingStartedAt != started ||
+                if (!promoted || actions.cancelled || actions.copyRequested ||
+                    Murmur.state.value.recordingStartedAt != started ||
                     Murmur.state.value.phase != Phase.Listening ||
                     recorder?.releaseToAlert() != true) return@launch
-                recorder = null
+                synchronized(stateLock) {
+                    if (closed) return@launch
+                    recorder = null
+                }
                 SnapMetrics.markHandoff(SystemClock.uptimeMillis())
                 trace?.let { it.handoff = it.elapsed() }
                 var end = Murmur.state.first { it.recordingStartedAt != started || it.phase != Phase.Listening }
@@ -153,28 +177,68 @@ internal class QuickLiveSession(
     }
 
     fun close() {
-        if (service.liveSession !== this) return
-        service.liveSession = null
+        val wasDetached: Boolean
+        val activity: QuickDictateActivity?
+        synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            actions.close()
+            wasDetached = recorder == null
+            activity = recorder
+            // Failed promotion still delivers through session::deliver to this activity.
+        }
+        if (service.liveSession === this) service.liveSession = null
         job?.cancel()
         if (registered) service.unregisterReceiver(controls)
         if (posted) service.finishLiveAlert(confirmCopy)
-        if (detached) trace?.persist(service.applicationContext)
-        recorder?.showRecorderControls()
+        if (wasDetached) trace?.persist(service.applicationContext)
+        activity?.showRecorderControls()
     }
 
     fun finish(eventMs: Long = -1L): String {
         if (service.getSystemService(KeyguardManager::class.java).isKeyguardLocked) return "locked"
-        if (!actions.requestFinish(Murmur.state.value.phase)) return "already_finishing"
+        return finishUnlocked(eventMs)
+    }
+
+    /** Fast Binder-thread finish called by [SnapBridge] after verifying the keyguard is unlocked. */
+    fun finishFromBridge(eventMs: Long = -1L): String = finishUnlocked(eventMs)
+
+    private fun finishUnlocked(eventMs: Long): String {
+        val targetSessionId: Long
+        val activityToNotify: QuickDictateActivity?
+        synchronized(stateLock) {
+            if (closed || service.liveSession !== this) return "stale"
+            if (boundSessionId == 0L || !service.isSessionActive(boundSessionId)) return "stale"
+            if (!actions.requestFinish(Murmur.state.value.phase)) return "already_finishing"
+            targetSessionId = boundSessionId
+            activityToNotify = recorder
+        }
         trace?.finish(eventMs, SystemClock.uptimeMillis())
-        val activity = recorder
-        if (activity != null) activity.finishRecording() else service.finish()
+        if (activityToNotify != null) {
+            service.mainExecutor.execute {
+                val stillAttached = synchronized(stateLock) { !closed && recorder === activityToNotify }
+                if (stillAttached && !activityToNotify.isFinishing && !activityToNotify.isDestroyed) {
+                    activityToNotify.finishRecording()
+                } else {
+                    // Handoff completed before this runnable ran -> finish our bound session directly.
+                    service.finishSession(targetSessionId)
+                }
+            }
+        } else {
+            if (!service.finishSession(targetSessionId)) return "stale"
+        }
         return "finishing"
     }
 
     fun onFinishRequested() {
-        actions.requestFinish(Murmur.state.value.phase)
+        synchronized(stateLock) {
+            if (closed || service.liveSession !== this) return
+            actions.requestFinish(Murmur.state.value.phase)
+        }
         trace?.finish(-1L, SystemClock.uptimeMillis())
-        if (stoppedDuration == null) stoppedDuration = SystemClock.elapsedRealtime() - startElapsed
+        if (stoppedDuration == null && startElapsed > 0L) {
+            stoppedDuration = SystemClock.elapsedRealtime() - startElapsed
+        }
         // Let the signed IPC call return before updating System UI.
         service.mainExecutor.execute {
             if (service.liveSession === this && android.os.Build.VERSION.SDK_INT >= 36) showProcessing()
@@ -189,13 +253,20 @@ internal class QuickLiveSession(
     }
 
     private fun cancel() {
-        actions.cancel()
-        recorder?.exitRecorder() ?: service.cancel()
+        val targetSessionId: Long
+        val activity: QuickDictateActivity?
+        synchronized(stateLock) {
+            actions.cancel()
+            targetSessionId = boundSessionId
+            activity = recorder
+        }
+        if (activity != null) activity.exitRecorder()
+        else if (targetSessionId != 0L) service.cancelSession(targetSessionId)
     }
 
     fun deliver(text: String) {
         if (actions.cancelled || actions.copied || text.isBlank()) return
-        val activity = recorder
+        val activity = synchronized(stateLock) { if (closed && recorder == null) return else recorder }
         if (activity != null) return activity.receiveText(text)
         val locked = service.getSystemService(KeyguardManager::class.java).isKeyguardLocked
         runCatching { actions.copyIfRequested(locked) { copyText(service, text) } }
@@ -227,16 +298,20 @@ internal class QuickLiveSession(
                 .setShowWhen(false)
                 .setShortCriticalText(frozenTimer(stoppedDuration ?: (SystemClock.elapsedRealtime() - startElapsed)))
         }
-        val cancel = action(cancelAction)
+        val cancel = cancelIntent
         val notification = builder
             .setTimeoutAfter(LiveAlerts.RECORDING_TIMEOUT_MS)
             .setDeleteIntent(cancel)
             .addAction(Notification.Action.Builder(null, "Cancel", cancel).build())
-            .setContentIntent(PendingIntent.getActivity(service, 0, Intent(service, MainActivity::class.java),
-                PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(LiveAlerts.mainIntent(service))
             .build()
         if (!notification.hasPromotableCharacteristics()) return false
         manager.notify(LiveAlerts.RECORDING, notification)
         true
     }.getOrDefault(false)
+
+    companion object {
+        // Total budget = 600 ms, identical ceiling to the legacy schedule with 4 ms early detection.
+        private val PROMOTION_POLL_MS = longArrayOf(4L, 4L, 8L, 8L, 12L, 16L, 24L, 34L, 50L, 70L, 110L, 130L, 130L)
+    }
 }

@@ -8,10 +8,12 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.Icon
+import java.io.ByteArrayOutputStream
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -47,6 +49,11 @@ internal object LiveAlerts {
     private const val SUCCESS_COLOR = 0xFF50E58F.toInt()
     private const val PREVIEW_MS = 12_000L
     private val previewHandler by lazy { Handler(Looper.getMainLooper()) }
+    @Volatile private var previewActive = false
+    @Volatile private var channelCreated = false
+    @Volatile private var smallIcon: Icon? = null
+    @Volatile private var mainPendingIntent: PendingIntent? = null
+    @Volatile private var previewPendingIntent: PendingIntent? = null
 
     enum class Access { Unsupported, NotificationsOff, ChannelOff, PromotionOff, Ready }
 
@@ -63,40 +70,88 @@ internal object LiveAlerts {
     }
 
     // The expanded card can display the entire adaptive background, including its square corners.
-    // Bake in a circular mask but keep the same foreground scale as the compact launcher icon.
-    private var roundBadge: Icon? = null
+    // Bake in a circular mask compressed as ~2 KB PNG (Icon.createWithData) instead of an 83 KB
+    // uncompressed ARGB_8888 Binder bitmap payload on every notification post/update.
+    @Volatile private var roundBadge: Icon? = null
+
+    fun warmBadge(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= 36 && roundBadge == null) {
+            runCatching { expandedBadge(ctx.applicationContext ?: ctx) }
+        }
+    }
+
+    internal fun mainIntent(ctx: Context): PendingIntent {
+        mainPendingIntent?.let { return it }
+        val appCtx = ctx.applicationContext ?: ctx
+        return PendingIntent.getActivity(
+            appCtx, 0, Intent(appCtx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        ).also { mainPendingIntent = it }
+    }
+
+    private fun previewIntent(ctx: Context): PendingIntent {
+        previewPendingIntent?.let { return it }
+        val appCtx = ctx.applicationContext ?: ctx
+        return PendingIntent.getActivity(
+            appCtx, PREVIEW, Intent(appCtx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        ).also { previewPendingIntent = it }
+    }
+
+    private fun launcherSmallIcon(ctx: Context): Icon {
+        smallIcon?.let { return it }
+        val appCtx = ctx.applicationContext ?: ctx
+        return Icon.createWithResource(appCtx, R.mipmap.ic_launcher).also { smallIcon = it }
+    }
 
     private fun expandedBadge(ctx: Context): Icon {
         roundBadge?.let { return it }
-        val size = 144
-        val bitmap = createBitmap(size, size)
-        val canvas = Canvas(bitmap)
-        val radius = size / 2f
-        canvas.drawCircle(radius, radius, radius, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = ctx.getColor(R.color.ic_bg)
-        })
-        val inset = (size * AdaptiveIconDrawable.getExtraInsetFraction()).toInt()
-        requireNotNull(ctx.getDrawable(R.drawable.ic_launcher_fg)).apply {
-            setBounds(-inset, -inset, size + inset, size + inset)
-            draw(canvas)
+        synchronized(this) {
+            roundBadge?.let { return it }
+            val appCtx = ctx.applicationContext ?: ctx
+            val size = 144
+            val bitmap = createBitmap(size, size)
+            try {
+                val canvas = Canvas(bitmap)
+                val radius = size / 2f
+                canvas.drawCircle(radius, radius, radius, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = appCtx.getColor(R.color.ic_bg)
+                })
+                val inset = (size * AdaptiveIconDrawable.getExtraInsetFraction()).toInt()
+                requireNotNull(appCtx.getDrawable(R.drawable.ic_launcher_fg)).apply {
+                    setBounds(-inset, -inset, size + inset, size + inset)
+                    draw(canvas)
+                }
+                val pngOut = ByteArrayOutputStream(4096)
+                val icon = if (bitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut)) {
+                    val bytes = pngOut.toByteArray()
+                    Icon.createWithData(bytes, 0, bytes.size)
+                } else {
+                    Icon.createWithBitmap(bitmap.copy(Bitmap.Config.ARGB_8888, false))
+                }
+                roundBadge = icon
+                return icon
+            } finally {
+                bitmap.recycle()
+            }
         }
-        return Icon.createWithBitmap(bitmap).also { roundBadge = it }
     }
 
     @RequiresApi(36)
     fun builder(ctx: Context, title: CharSequence, detail: String): Notification.Builder {
-        val nm = ctx.getSystemService(NotificationManager::class.java)
-        if (nm.getNotificationChannel(CHANNEL) == null) {
-            nm.createNotificationChannel(NotificationChannel(
-                CHANNEL, "Quick Dictate", NotificationManager.IMPORTANCE_DEFAULT
-            ).apply {
-                setSound(null, null)
-                enableVibration(false)
-                setShowBadge(false)
-            })
+        if (!channelCreated) {
+            val nm = ctx.getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(CHANNEL) == null) {
+                nm.createNotificationChannel(NotificationChannel(
+                    CHANNEL, "Quick Dictate", NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                })
+            }
+            channelCreated = true
         }
         return Notification.Builder(ctx, CHANNEL)
-            .setSmallIcon(Icon.createWithResource(ctx, R.mipmap.ic_launcher))
+            .setSmallIcon(launcherSmallIcon(ctx))
             .setLargeIcon(expandedBadge(ctx))
             .setContentTitle(title)
             .setContentText(detail)
@@ -133,8 +188,7 @@ internal object LiveAlerts {
             .setColor(SUCCESS_COLOR)
             .setShowWhen(false)
             .setShortCriticalText(CHECK)
-            .setContentIntent(PendingIntent.getActivity(ctx, if (preview) PREVIEW else 0,
-                Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE))
+            .setContentIntent(if (preview) previewIntent(ctx) else mainIntent(ctx))
             .setTimeoutAfter(CONFIRMATION_MS)
             .build()
         if (!notification.hasPromotableCharacteristics()) return false
@@ -143,6 +197,8 @@ internal object LiveAlerts {
     }.getOrDefault(false)
 
     fun cancelPreview(ctx: Context) {
+        if (!previewActive) return
+        previewActive = false
         previewHandler.removeCallbacksAndMessages(null)
         ctx.getSystemService(NotificationManager::class.java).cancel(PREVIEW)
     }
@@ -151,19 +207,19 @@ internal object LiveAlerts {
     fun preview(ctx: Context) {
         if (ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
         previewHandler.removeCallbacksAndMessages(null)
+        previewActive = true
         val app = ctx.applicationContext
-        val open = PendingIntent.getActivity(ctx, PREVIEW,
-            Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val duration = PREVIEW_MS - CONFIRMATION_MS
         val notification = builder(ctx, "Live Alert preview", "Microphone off · Ends in 12 seconds")
             .setWhen(System.currentTimeMillis() + duration)
             .setUsesChronometer(true)
             .setChronometerCountDown(true)
             .setTimeoutAfter(PREVIEW_MS)
-            .setContentIntent(open)
+            .setContentIntent(previewIntent(ctx))
             .build()
         ctx.getSystemService(NotificationManager::class.java).notify(PREVIEW, notification)
         previewHandler.postDelayed({
+            previewActive = false
             if (promoted(app, PREVIEW)) showConfirmation(app, PREVIEW)
         }, duration)
     }

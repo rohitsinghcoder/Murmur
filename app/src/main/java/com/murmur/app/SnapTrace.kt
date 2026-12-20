@@ -4,9 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import androidx.core.content.edit
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 
 /** Durations only. No wall times, IDs, audio, transcript, app names or raw key events. */
 internal class SnapTrace(
@@ -18,9 +15,9 @@ internal class SnapTrace(
     private val launch: Long,
     private val create: Long,
 ) {
-    var ready = -1L
-    var posted = -1L
-    var handoff = -1L
+    @Volatile var ready = -1L
+    @Volatile var posted = -1L
+    @Volatile var handoff = -1L
     @Volatile var worker = -1L
     @Volatile var allocStart = -1L
     @Volatile var setupDone = -1L
@@ -29,7 +26,7 @@ internal class SnapTrace(
     @Volatile var mic = -1L
     @Volatile var firstAudio = -1L
     @Volatile private var stop = -1L
-    private var stopDispatch = -1L
+    @Volatile private var stopDispatch = -1L
     @Volatile var tailMs = -1L
     @Volatile var localSilence = false
     @Volatile var lastBuffer = -1L
@@ -49,10 +46,36 @@ internal class SnapTrace(
     @Volatile var offlineMode = 0
     @Volatile var prepared = -1L
     @Volatile var recognized = -1L
-    var delivering = -1L
-    var copied = -1L
+    @Volatile var delivering = -1L
+    @Volatile var copied = -1L
+
+    private val persistLock = Any()
+    private var expectingRelease = false
+    private var releaseDone = false
+    private var persisted = false
+    private var pendingPersist: (() -> Unit)? = null
+
+    fun expectRelease() {
+        synchronized(persistLock) {
+            expectingRelease = true
+        }
+    }
+
+    fun markReleased() {
+        val action = synchronized(persistLock) {
+            releaseDone = true
+            val pending = pendingPersist
+            if (pending != null && !persisted) {
+                persisted = true
+                pendingPersist = null
+                pending
+            } else null
+        }
+        action?.invoke()
+    }
 
     fun elapsed(now: Long = SystemClock.uptimeMillis()) = (now - press).coerceIn(0L, 60000L)
+    @Synchronized
     fun finish(event: Long, received: Long) {
         if (stop >= 0) return
         val physical = event in press..received
@@ -74,9 +97,30 @@ internal class SnapTrace(
         "offlineMode=$offlineMode audioMs=$audioMs " +
         "prepared=$prepared recognized=$recognized delivering=$delivering"
 
+    /**
+     * Persists this trace sample once without blocking the UI thread. When HAL audio release is
+     * still overlapping transcription ([expectRelease] called and [markReleased] not yet reached),
+     * defers snapshotting [row] until [markReleased] so `released` is recorded accurately.
+     */
     fun persist(app: Context) {
-        val sample = row()
-        CoroutineScope(Dispatchers.IO).launch { runCatching { save(app, sample) } }
+        val appCtx = app.applicationContext ?: app
+        persistWith { sample ->
+            DictationService.diskPool.execute { runCatching { save(appCtx, sample) } }
+        }
+    }
+
+    internal fun persistWith(sink: (String) -> Unit) {
+        val runNow = synchronized(persistLock) {
+            if (persisted) return
+            if (expectingRelease && !releaseDone) {
+                pendingPersist = { sink(row()) }
+                false
+            } else {
+                persisted = true
+                true
+            }
+        }
+        if (runNow) sink(row())
     }
 
     companion object {

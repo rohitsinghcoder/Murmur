@@ -8,6 +8,7 @@ import java.io.InputStream
 import java.security.MessageDigest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
@@ -26,6 +27,13 @@ internal object ModelInstaller {
     private const val MIN_FREE_SPACE_BYTES = 1_800_000_000L
     private const val MAX_ARCHIVE_BYTES = 500_000_000L
 
+    // Shared singleton client prevents per-download thread/connection pool leaks.
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .followSslRedirects(false)
+            .build()
+    }
+
     data class Status(val running: Boolean = false, val message: String = "")
 
     internal class InstallRunner(
@@ -34,10 +42,16 @@ internal object ModelInstaller {
     ) {
         private val lock = Any()
         private var job: Job? = null
+        @Volatile private var activeCall: Call? = null
+
+        internal fun attachCall(call: Call?) {
+            activeCall = call
+        }
 
         fun cancel() {
-            val current = synchronized(lock) { job }
+            val (current, call) = synchronized(lock) { job to activeCall }
             current?.cancel()
+            call?.cancel()
         }
 
         fun start(run: (checkActive: () -> Unit, onStatus: (Status) -> Unit) -> Status): Boolean {
@@ -47,14 +61,18 @@ internal object ModelInstaller {
                 status.value = Status(true, "Connecting…")
                 lateinit var created: Job
                 created = scope.launch(start = CoroutineStart.LAZY) {
-                    val finalStatus = run(
-                        { coroutineContext.ensureActive() },
-                        { update ->
-                            synchronized(lock) {
-                                if (job === created && coroutineContext.isActive) status.value = update
-                            }
-                        },
-                    )
+                    val finalStatus = try {
+                        run(
+                            { coroutineContext.ensureActive() },
+                            { update ->
+                                synchronized(lock) {
+                                    if (job === created && coroutineContext.isActive) status.value = update
+                                }
+                            },
+                        )
+                    } finally {
+                        activeCall = null
+                    }
                     synchronized(lock) {
                         if (job === created) {
                             status.value = finalStatus
@@ -90,6 +108,9 @@ internal object ModelInstaller {
     fun cancel() = runner.cancel()
 
     private fun availableStorageBytes(ctx: Context, dir: File, requiredBytes: Long): Long {
+        // Avoid evicting other apps' caches via allocateBytes() when plenty of free space exists.
+        val statBytes = runCatching { StatFs(dir.path).availableBytes }.getOrDefault(0L)
+        if (statBytes > requiredBytes) return statBytes
         val storage = ctx.getSystemService(StorageManager::class.java)
         if (storage != null) {
             val allocatable = runCatching {
@@ -102,7 +123,7 @@ internal object ModelInstaller {
             }.getOrNull()
             if (allocatable != null) return allocatable
         }
-        return StatFs(dir.path).availableBytes
+        return statBytes
     }
 
     /**
@@ -126,10 +147,7 @@ internal object ModelInstaller {
         return false
     }
 
-    /**
-     * Downloads, verifies, unpacks, and commits [pack] without touching [target] until the
-     * archive digest and all required files have been verified in [stage].
-     */
+    // Verify the pinned digest before allowing even skipped tar entries into the decompressor.
     internal fun installPack(
         pack: ModelPack,
         tmp: File,
@@ -149,6 +167,7 @@ internal object ModelInstaller {
             check(stage.mkdirs()) { "Could not prepare offline storage." }
             val digest = MessageDigest.getInstance("SHA-256")
             val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/" + pack.asset + ".tar.bz2"
+            checkActive()
             openDownload(url).use { input ->
                 tmp.outputStream().use { output ->
                     val buffer = ByteArray(128 * 1024)
@@ -161,7 +180,8 @@ internal object ModelInstaller {
                         check(bytes <= maxArchiveBytes) { "Unexpected model size." }
                         output.write(buffer, 0, size)
                         digest.update(buffer, 0, size)
-                        onStatus(Status(true, "Downloaded " + bytes / 1_000_000 + " MB"))
+                        val mb = bytes / 1_000_000
+                        if (mb != (bytes - size) / 1_000_000) onStatus(Status(true, "Downloaded $mb MB"))
                     }
                 }
             }
@@ -193,6 +213,7 @@ internal object ModelInstaller {
             if (npu) File(stage, "soc.txt").writeText("SM8850")
             checkActive()
             check(swapDirectory(stage, target)) { "Could not install the offline files." }
+            Engine.invalidateInstallCache()
             Status(message = "Model installed")
         } catch (_: CancellationException) {
             Status(message = "Download cancelled")
@@ -206,19 +227,22 @@ internal object ModelInstaller {
     }
 
     fun start(ctx: Context, pack: ModelPack) {
+        val appCtx = ctx.applicationContext
         runner.start { checkActive, onStatus ->
-            val tmp = File(ctx.cacheDir, "offline.tar.bz2")
-            val stage = File(ctx.filesDir, "model-install")
-            val target = if (pack == ModelPack.Npu) Engine.npuDir(ctx) else Engine.modelDir(ctx)
-            val client = OkHttpClient.Builder().followSslRedirects(false).build()
-            installPack(
+            val tmp = File(appCtx.cacheDir, "offline.tar.bz2")
+            val stage = File(appCtx.filesDir, "model-install")
+            val target = if (pack == ModelPack.Npu) Engine.npuDir(appCtx) else Engine.modelDir(appCtx)
+            val result = installPack(
                 pack = pack,
                 tmp = tmp,
                 stage = stage,
                 target = target,
-                availableSpaceBytes = { availableStorageBytes(ctx, ctx.filesDir, MIN_FREE_SPACE_BYTES) },
+                availableSpaceBytes = { availableStorageBytes(appCtx, appCtx.filesDir, MIN_FREE_SPACE_BYTES) },
                 openDownload = { url ->
-                    val response = client.newCall(Request.Builder().url(url).build()).execute()
+                    val call = httpClient.newCall(Request.Builder().url(url).build())
+                    runner.attachCall(call)
+                    checkActive()
+                    val response = call.execute()
                     if (!response.isSuccessful) {
                         response.close()
                         error("Download unavailable. Try again later.")
@@ -232,6 +256,11 @@ internal object ModelInstaller {
                 onStatus = onStatus,
                 checkActive = checkActive,
             )
+            if (result.message != "Model installed") checkActive()
+            if (result.message == "Model installed") {
+                DictationService.instance?.reloadModel()
+            }
+            result
         }
     }
 }

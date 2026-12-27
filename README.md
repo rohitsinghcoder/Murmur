@@ -12,6 +12,23 @@ is typed straight into the active text field.
 >
 > **Windows:** See [Murmur Desktop](https://github.com/rohitsinghcoder/murmur-desktop) (x64 & ARM64).
 
+<p align="center">
+  <img src="docs/screens/cover.webp" width="820" alt="Murmur for Android · beta">
+</p>
+
+These screens show the Android beta (3.0-beta.28), including Gemini Live, offline dictation and the voice keyboard. The original app on `main` uses a floating button.
+
+<details>
+<summary>View 4 screenshots</summary>
+
+<p align="center">
+  <a href="docs/screens/murmur-live.webp"><img src="docs/screens/murmur-live.webp" width="30%" alt="Gemini Live"></a>
+  <a href="docs/screens/murmur-light.webp"><img src="docs/screens/murmur-light.webp" width="30%" alt="Light theme"></a>
+  <a href="docs/screens/murmur-offline.webp"><img src="docs/screens/murmur-offline.webp" width="30%" alt="Offline engine"></a>
+  <a href="docs/screens/murmur-options.webp"><img src="docs/screens/murmur-options.webp" width="30%" alt="Transcription preferences"></a>
+</p>
+</details>
+
 ## Highlights
 
 - **Hybrid Cloud + Offline engine:**

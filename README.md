@@ -13,21 +13,37 @@ is typed straight into the active text field.
 > **Windows:** See [Murmur Desktop](https://github.com/rohitsinghcoder/murmur-desktop) (x64 & ARM64).
 
 <p align="center">
-  <img src="docs/screens/cover.webp" width="820" alt="Murmur for Android · beta">
+  <a href="docs/screens/cover.webp">
+    <img src="docs/screens/cover.webp" width="720" alt="Murmur for Android beta showing the Gemini Live dictation interface and app icon over a warm waveform backdrop">
+  </a>
 </p>
 
-These screens show the Android beta (3.0-beta.28), including Gemini Live, offline dictation and the voice keyboard. The original app on `main` uses a floating button.
+These screens show the [Android beta (3.0-beta.28)](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.28), including Gemini Live, offline dictation and the voice keyboard. The original app on `main` uses a floating button.
 
-<details>
-<summary>View 4 screenshots</summary>
+<table>
+  <tr>
+    <td align="center" valign="top" width="350">
+      <a href="docs/screens/murmur-live.webp"><img src="docs/screens/murmur-live.webp" width="250" alt="Murmur Android beta dark theme home screen ready for Gemini Live English dictation with voice keyboard controls"></a><br>
+      <sub><strong>Gemini Live (dark)</strong> — Streaming dictation and voice keyboard controls in the Android beta</sub>
+    </td>
+    <td align="center" valign="top" width="350">
+      <a href="docs/screens/murmur-light.webp"><img src="docs/screens/murmur-light.webp" width="250" alt="Murmur Android beta light theme home screen with Gemini Live and voice keyboard options"></a><br>
+      <sub><strong>Light theme</strong> — Light interface with Quick Dictate and keyboard switcher</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="350">
+      <a href="docs/screens/murmur-offline.webp"><img src="docs/screens/murmur-offline.webp" width="250" alt="Murmur Android beta dark theme configured for on-device offline English dictation"></a><br>
+      <sub><strong>Offline dictation</strong> — On-device English recognition with no network required</sub>
+    </td>
+    <td align="center" valign="top" width="350">
+      <a href="docs/screens/murmur-options.webp"><img src="docs/screens/murmur-options.webp" width="195" alt="Murmur Android beta Settings screen with Gemini, Live, Groq, and Offline engines, writing styles, languages, themes, and Quick Dictate Live Alerts"></a><br>
+      <sub><strong>Transcription &amp; appearance</strong> — Engine selector, Smart/Exact styles, languages, themes, and Live Alerts</sub>
+    </td>
+  </tr>
+</table>
 
-<p align="center">
-  <a href="docs/screens/murmur-live.webp"><img src="docs/screens/murmur-live.webp" width="30%" alt="Gemini Live"></a>
-  <a href="docs/screens/murmur-light.webp"><img src="docs/screens/murmur-light.webp" width="30%" alt="Light theme"></a>
-  <a href="docs/screens/murmur-offline.webp"><img src="docs/screens/murmur-offline.webp" width="30%" alt="Offline engine"></a>
-  <a href="docs/screens/murmur-options.webp"><img src="docs/screens/murmur-options.webp" width="30%" alt="Transcription preferences"></a>
-</p>
-</details>
+[View Murmur for Android in the portfolio ↗](https://rohit-singh-dev.vercel.app/#project/Murmur)
 
 ## Highlights
 

@@ -76,6 +76,7 @@ dependencies {
     val qnnAar = file("libs/sherpa-onnx-2.0.2-qnn.aar")
     implementation(files(if (qnnAar.exists()) qnnAar else file("libs/sherpa-onnx-2.0.2.aar")))
     implementation("androidx.core:core-ktx:1.16.0")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")

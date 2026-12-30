@@ -39,13 +39,24 @@ class OptimizationVerificationTest {
         assertTrue(CleanupGate.shouldSkipLlmCleanup("Sounds good.", CleanupStyle.Smart, Language.English, null, false))
         assertTrue(CleanupGate.shouldSkipLlmCleanup("On my way right now.", CleanupStyle.Smart, Language.English, "Hi!", false))
         assertTrue(CleanupGate.shouldSkipLlmCleanup("yes please", CleanupStyle.Smart, Language.English, null, false))
+        assertTrue(CleanupGate.shouldSkipLlmCleanup("Thanks for the update, I will review the document and reply shortly.", CleanupStyle.Smart, Language.English, null, false))
+        assertTrue(CleanupGate.shouldSkipLlmCleanup("Sounds good, I will share the report this afternoon.", CleanupStyle.Smart, Language.Auto, null, false))
 
-        // Must NOT skip fillers, self-corrections, format commands, repeats, long speech, Polish, Voice-Edit, or mid-sentence.
+        // Must NOT skip fillers, self-corrections, format commands, repeats, spoken numbers, >14 words, Polish, Voice-Edit, or mid-sentence.
         assertFalse(CleanupGate.shouldSkipLlmCleanup("Um sounds good.", CleanupStyle.Smart, Language.English, null, false))
         assertFalse(CleanupGate.shouldSkipLlmCleanup("Five no wait six.", CleanupStyle.Smart, Language.English, null, false))
         assertFalse(CleanupGate.shouldSkipLlmCleanup("Hello new line world.", CleanupStyle.Smart, Language.English, null, false))
         assertFalse(CleanupGate.shouldSkipLlmCleanup("Let's go go now.", CleanupStyle.Smart, Language.English, null, false))
         assertFalse(CleanupGate.shouldSkipLlmCleanup("One two three four five six seven eight.", CleanupStyle.Smart, Language.English, null, false))
+        assertFalse(
+            CleanupGate.shouldSkipLlmCleanup(
+                "I will review the project document after our team meeting and send you my full feedback.",
+                CleanupStyle.Smart,
+                Language.English,
+                null,
+                false,
+            ),
+        )
         assertFalse(CleanupGate.shouldSkipLlmCleanup("Sounds good.", CleanupStyle.Polish, Language.English, null, false))
         assertFalse(CleanupGate.shouldSkipLlmCleanup("Sounds good.", CleanupStyle.Smart, Language.English, null, true))
         assertFalse(CleanupGate.shouldSkipLlmCleanup("Sounds good.", CleanupStyle.Smart, Language.English, "I think we should", false))

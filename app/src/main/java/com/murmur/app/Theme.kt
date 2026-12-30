@@ -260,11 +260,38 @@ object Prefs {
             else putString("npu_verified_key", key)
         }
 
-    fun npuLoading(ctx: Context) = prefs(ctx).getBoolean("npu_loading", false)
+    internal fun npuLoadingSentinel(filesDir: java.io.File) = java.io.File(filesDir, ".npu_loading")
 
-    /** Written synchronously: it must be on disk before native code gets a chance to crash. */
-    fun setNpuLoading(ctx: Context, loading: Boolean) =
-        prefs(ctx).edit(commit = true) { putBoolean("npu_loading", loading) }
+    internal fun isNpuLoadingFile(filesDir: java.io.File): Boolean = npuLoadingSentinel(filesDir).exists()
+
+    internal fun setNpuLoadingFile(filesDir: java.io.File, loading: Boolean) {
+        val sentinel = npuLoadingSentinel(filesDir)
+        runCatching {
+            if (loading) {
+                filesDir.mkdirs()
+                if (!sentinel.exists()) sentinel.createNewFile()
+            } else {
+                if (sentinel.exists()) sentinel.delete()
+            }
+        }
+    }
+
+    fun npuLoading(ctx: Context): Boolean {
+        val appDir = (ctx.applicationContext ?: ctx).filesDir
+        return isNpuLoadingFile(appDir) || prefs(ctx).getBoolean("npu_loading", false)
+    }
+
+    /**
+     * Crash-safe 0-byte sentinel in app-private storage: visible immediately if native QNN aborts,
+     * eliminating two synchronous SharedPreferences XML rewrites + fsyncs per NPU load.
+     */
+    fun setNpuLoading(ctx: Context, loading: Boolean) {
+        val appDir = (ctx.applicationContext ?: ctx).filesDir
+        setNpuLoadingFile(appDir, loading)
+        if (!loading && prefs(ctx).getBoolean("npu_loading", false)) {
+            prefs(ctx).edit { remove("npu_loading") }
+        }
+    }
 
     fun language(ctx: Context): Language =
         prefs(ctx).getString("language", null)

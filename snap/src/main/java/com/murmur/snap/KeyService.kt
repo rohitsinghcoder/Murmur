@@ -39,6 +39,7 @@ class KeyService : Service() {
         private const val STOP = "com.murmur.snap.STOP"
         private const val NOTE = 35
         private const val UNLOCK_WARMUP_COOLDOWN_MS = 60_000L
+        private const val PREREQ_REVERIFY_MS = 60_000L
         private val DEV_NULL = File("/dev/null")
 
         @Volatile var state = State.Off
@@ -83,6 +84,7 @@ class KeyService : Service() {
     private val sequence = AtomicLong(0L)
     private var lastPressElapsed = -1L
     private var lastUnlockWarmMs = 0L
+    @Volatile private var lastPrereqCheckMs = 0L
     @Volatile private var lastLaunch = "none"
     @Volatile private var lastFinish = "none"
     private val dispatcher = Executors.newSingleThreadExecutor { r ->
@@ -172,6 +174,7 @@ class KeyService : Service() {
         startForeground(NOTE, notification())
         val valid = paired(this) && logsAllowed(this) && Settings.canDrawOverlays(this)
         prereqsValid = valid
+        if (valid) lastPrereqCheckMs = SystemClock.elapsedRealtime()
         if (!valid) {
             shutdown("Check setup and try again")
             return START_NOT_STICKY
@@ -252,6 +255,7 @@ class KeyService : Service() {
         if (closed) return
         val ok = hasValidPrereqs()
         prereqsValid = ok
+        if (ok) lastPrereqCheckMs = SystemClock.elapsedRealtime()
         if (!ok) {
             main.post { if (!closed) shutdown("Permission or pairing changed") }
             return
@@ -267,6 +271,7 @@ class KeyService : Service() {
         if (closed) return
         val ok = hasValidPrereqs()
         prereqsValid = ok
+        if (ok) lastPrereqCheckMs = SystemClock.elapsedRealtime()
         if (!ok) {
             main.post { if (!closed) shutdown("Permission or pairing changed") }
         }
@@ -413,14 +418,20 @@ class KeyService : Service() {
     private fun dispatchPress(event: PressEvent, receivedMs: Long) {
         if (closed) return
         if (!powerManager.isInteractive || keyguardManager.isKeyguardLocked) return
-        val ok = hasValidPrereqs()
-        prereqsValid = ok
-        if (!ok) {
-            main.post { if (!closed) shutdown("Permission or pairing changed") }
-            return
+        val now = SystemClock.elapsedRealtime()
+        if (!prereqsValid) {
+            val ok = hasValidPrereqs()
+            prereqsValid = ok
+            if (ok) lastPrereqCheckMs = now
+            if (!ok) {
+                main.post { if (!closed) shutdown("Permission or pairing changed") }
+                return
+            }
+        } else if (now - lastPrereqCheckMs >= PREREQ_REVERIFY_MS) {
+            lastPrereqCheckMs = now
+            submitSafe(background) { verifyPrereqsAsync() }
         }
         val checked = SystemClock.uptimeMillis()
-        val now = SystemClock.elapsedRealtime()
         val idle = when {
             lastPressElapsed < 0L -> -1L
             now - lastPressElapsed >= 30 * 60_000L -> 1L

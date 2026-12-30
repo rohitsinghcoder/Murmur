@@ -7,15 +7,50 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Positive-only short-TTL cache keyed by `(callerPkg, callerUid)` to skip repeated
+ * `PackageManager.checkSignatures` Binder IPCs on every Snap Key press. Reinstalling a package
+ * under a different cert assigns a new UID and immediately misses the cache.
+ */
+internal class CallerVerificationCache(private val ttlMs: Long = 30_000L) {
+    @Volatile private var cachedPkg: String? = null
+    @Volatile private var cachedUid: Int = -1
+    @Volatile private var cachedUntilMs: Long = 0L
+
+    fun isVerified(
+        callerPkg: String,
+        callerUid: Int,
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        verify: () -> Boolean,
+    ): Boolean {
+        if (callerUid >= 0 && callerPkg == cachedPkg && callerUid == cachedUid && nowMs < cachedUntilMs) {
+            return true
+        }
+        val ok = verify()
+        if (ok && callerUid >= 0) {
+            cachedPkg = callerPkg
+            cachedUid = callerUid
+            cachedUntilMs = nowMs + ttlMs
+        }
+        return ok
+    }
+
+    fun invalidate() {
+        cachedPkg = null
+        cachedUid = -1
+        cachedUntilMs = 0L
+    }
+}
 
 /** Rejects duplicate, replayed or bounced snap signals while staying idempotent across IPC retries. */
 internal class SnapSignalGate(private val debounceMs: Long = 350L) {
@@ -167,15 +202,21 @@ class SnapBridge : ContentProvider() {
         const val EXTRA_STATUS = "status"
 
         private const val SNAP_COMPANION = "com.murmur.snap"
-        private val main = Handler(Looper.getMainLooper())
+        private val main by lazy { Handler(Looper.getMainLooper()) }
         private val gate = SnapSignalGate()
-        private val warmPool = Executors.newSingleThreadExecutor { r ->
-            Thread(r, "murmur-warm").apply { isDaemon = true }
-        }
+        private val callerCache = CallerVerificationCache()
+
+        /**
+         * Avoid racing an HTTP/1.1 HEAD warmup against an imminent Gemini Live WebSocket upgrade
+         * on `handleSnap("launch")` (`keyOnly = true`), since both compete for the single pooled
+         * HTTP/1.1 socket. Still pre-warm on unlock/idle warmup (`keyOnly = false`) and batch Gemini.
+         */
+        internal fun shouldWarmGeminiNetworkOnSnap(active: Provider, keyOnly: Boolean): Boolean =
+            active.google && !(keyOnly && active == Provider.Live)
 
         internal fun warmAsync(ctx: Context, keyOnly: Boolean = false) {
             val appCtx = ctx.applicationContext
-            warmPool.execute {
+            AppExecutors.fastWarmPool.execute {
                 runCatching {
                     Prefs.warmCache(appCtx)
                     LiveAlerts.warmBadge(appCtx)
@@ -183,15 +224,23 @@ class SnapBridge : ContentProvider() {
                     val cloud = Prefs.useCloud(appCtx)
                     if (active.google) {
                         Gemini.warmUp()
-                        if (cloud) Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
+                        if (cloud && shouldWarmGeminiNetworkOnSnap(active, keyOnly)) {
+                            AppExecutors.netPool.execute {
+                                Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
+                            }
+                        }
                     }
-                    if (cloud && (active == Provider.Groq || Prefs.groqApiKey(appCtx).isNotBlank())) {
-                        GroqClient.warmUp()
+                    if (cloud && (active == Provider.Groq || (!keyOnly && Prefs.hasApiKey(appCtx, Provider.Groq)))) {
+                        AppExecutors.netPool.execute { GroqClient.warmUp() }
                     }
-                    // On a real press, leave heavy history/memory disk reads to the service disk pool.
-                    if (keyOnly) return@runCatching
-                    History.load(appCtx)
-                    PersonalMemory.load(appCtx)
+                }
+            }
+            if (!keyOnly) {
+                AppExecutors.bgDiskPool.execute {
+                    runCatching {
+                        History.load(appCtx)
+                        PersonalMemory.load(appCtx)
+                    }
                 }
             }
         }
@@ -217,8 +266,11 @@ class SnapBridge : ContentProvider() {
         val caller = callingPackage ?: return false
         if (caller == ctx.packageName) return true
         if (caller != SNAP_COMPANION) return false
-        @Suppress("DEPRECATION")
-        return ctx.packageManager.checkSignatures(ctx.packageName, caller) == PackageManager.SIGNATURE_MATCH
+        val uid = Binder.getCallingUid()
+        return callerCache.isVerified(caller, uid) {
+            @Suppress("DEPRECATION")
+            ctx.packageManager.checkSignatures(ctx.packageName, caller) == PackageManager.SIGNATURE_MATCH
+        }
     }
 
     private fun handleSnap(ctx: Context, extras: Bundle?): Bundle {

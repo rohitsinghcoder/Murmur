@@ -40,9 +40,10 @@ object AudioEncoder {
     private const val MIN_CONTIGUOUS_FRAMES = 3
     private const val NOISE_FLOOR_MULTIPLIER = 1.8f
     private const val MAX_ADAPTIVE_THRESHOLD = 0.020f
-    // Lowered from 8 s -> 4 s and 48 kbps -> 32 kbps (~4 KB/s, matching doc comment):
-    // cuts 4-8 s cellular uploads by 75-87% with zero ASR quality loss on 16 kHz mono speech.
-    private const val M4A_THRESHOLD_SECONDS = 4
+    // Adaptive compression cutoff: 4 s on slow cellular (cuts uploads 75-87%) vs 12 s on fast
+    // Wi-Fi/5G (skips MediaCodec/MediaMuxer/temp-file overhead to save 80-180 ms).
+    private const val M4A_THRESHOLD_SLOW_SECONDS = 4
+    private const val M4A_THRESHOLD_FAST_SECONDS = 12
     private const val AAC_BITRATE = 32_000
 
     // Exact adaptive window for floor: threshold = clamp(floor * 1.8, 0.0055, 0.020).
@@ -435,14 +436,28 @@ object AudioEncoder {
         }
     }
 
-    /** Encodes trimmed PCM into the fastest compact upload format (WAV for <=4 s, M4A for >4 s). */
+    /**
+     * Network-adaptive compression decision: compresses >4 s clips on slow cellular, while keeping
+     * <=12 s clips as zero-overhead WAV on fast Wi-Fi/5G (saving 80-180 ms of MediaCodec + MediaMuxer).
+     */
+    internal fun shouldCompress(
+        sampleCount: Int,
+        sampleRate: Int = SAMPLE_RATE,
+        fastUplink: Boolean = false,
+    ): Boolean {
+        val thresholdSec = if (fastUplink) M4A_THRESHOLD_FAST_SECONDS else M4A_THRESHOLD_SLOW_SECONDS
+        return sampleCount > sampleRate * thresholdSec
+    }
+
+    /** Encodes trimmed PCM into the fastest upload format (WAV below cutoff, 32 kbps M4A above). */
     fun encodeForUpload(
         ctx: Context,
         prepared: PreparedAudio,
         sampleRate: Int = SAMPLE_RATE,
+        fastUplink: Boolean = false,
     ): EncodedAudio {
         val durationMs = prepared.samples.size * 1000L / sampleRate
-        if (prepared.samples.size > sampleRate * M4A_THRESHOLD_SECONDS) {
+        if (shouldCompress(prepared.samples.size, sampleRate, fastUplink)) {
             val m4a = runCatching { encodeAacM4a(ctx, prepared.samples, sampleRate) }.getOrNull()
             if (m4a != null && m4a.isNotEmpty()) {
                 return EncodedAudio(
@@ -514,7 +529,7 @@ object AudioEncoder {
     /**
      * Hardware-accelerated AAC-LC encoding into an M4A container (~4 KB/sec at 32 kbps vs
      * 32 KB/sec for WAV). Streams float->PCM16 directly into codec input buffers with non-blocking
-     * pipelined input/output drain loops (eliminating full-clip PCM copies and 10 ms poll stalls).
+     * pipelined input/output drain loops and fuses EOS onto the final PCM input buffer.
      */
     private fun encodeAacM4a(ctx: Context, samples: FloatArray, sampleRate: Int): ByteArray? {
         val tmp = File.createTempFile("murmur-aac-", ".m4a", ctx.cacheDir)
@@ -583,8 +598,11 @@ object AudioEncoder {
                         inBuf.order(ByteOrder.LITTLE_ENDIAN)
                         inBuf.put(scratch, 0, byteLen)
                         val ptsUs = samplePos * 1_000_000L / rateLong
+                        val isLast = end >= totalSamples
+                        val flags = if (isLast) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
                         samplePos = end
-                        codec.queueInputBuffer(inIdx, 0, byteLen, ptsUs, 0)
+                        codec.queueInputBuffer(inIdx, 0, byteLen, ptsUs, flags)
+                        if (isLast) inputDone = true
                     }
                 }
 

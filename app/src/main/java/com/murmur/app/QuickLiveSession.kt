@@ -143,10 +143,14 @@ internal class QuickLiveSession(
                 trace?.let { it.posted = it.elapsed() }
                 // Fine-grained exponential promotion checks across the same 600 ms total budget:
                 // catches ColorOS FLAG_PROMOTED_ONGOING as soon as it lands (~4-12 ms) while
-                // keeping full fallback reliability. Never close the activity on eligibility alone.
-                val promoted = PROMOTION_POLL_MS.any { pause ->
+                // keeping full fallback reliability and keeping getActiveNotifications() off main.
+                var promoted = false
+                for (pause in PROMOTION_POLL_MS) {
                     delay(pause)
-                    LiveAlerts.promoted(service, LiveAlerts.RECORDING)
+                    if (withContext(Dispatchers.IO) { LiveAlerts.promoted(service, LiveAlerts.RECORDING) }) {
+                        promoted = true
+                        break
+                    }
                 }
                 if (!promoted || actions.cancelled || actions.copyRequested ||
                     Murmur.state.value.recordingStartedAt != started ||

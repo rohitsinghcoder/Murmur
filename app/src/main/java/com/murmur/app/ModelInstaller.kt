@@ -26,6 +26,7 @@ internal enum class ModelPack(val label: String, val asset: String, val hash: St
 internal object ModelInstaller {
     private const val MIN_FREE_SPACE_BYTES = 1_800_000_000L
     private const val MAX_ARCHIVE_BYTES = 500_000_000L
+    private const val IO_BUFFER_BYTES = 256 * 1024
 
     // Shared singleton client prevents per-download thread/connection pool leaks.
     private val httpClient by lazy {
@@ -167,10 +168,10 @@ internal object ModelInstaller {
             check(stage.mkdirs()) { "Could not prepare offline storage." }
             val digest = MessageDigest.getInstance("SHA-256")
             val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/" + pack.asset + ".tar.bz2"
+            val buffer = ByteArray(IO_BUFFER_BYTES)
             checkActive()
             openDownload(url).use { input ->
-                tmp.outputStream().use { output ->
-                    val buffer = ByteArray(128 * 1024)
+                java.io.BufferedOutputStream(tmp.outputStream(), IO_BUFFER_BYTES).use { output ->
                     var bytes = 0L
                     while (true) {
                         checkActive()
@@ -192,19 +193,24 @@ internal object ModelInstaller {
             val npu = pack == ModelPack.Npu
             val suffix = if (npu) ".bin" else ".int8.onnx"
             val files = mutableSetOf("encoder" + suffix, "decoder" + suffix, "joiner" + suffix, "tokens.txt")
-            TarArchiveInputStream(BZip2CompressorInputStream(tmp.inputStream().buffered())).use { tar ->
+            TarArchiveInputStream(
+                BZip2CompressorInputStream(java.io.BufferedInputStream(tmp.inputStream(), IO_BUFFER_BYTES))
+            ).use { tar ->
                 while (files.isNotEmpty()) {
                     checkActive()
                     val entry = tar.nextEntry ?: break
                     val name = entry.name.substringAfterLast('/')
                     if (!entry.isFile || !files.remove(name)) continue
-                    File(stage, name).outputStream().use { output ->
-                        val buffer = ByteArray(128 * 1024)
+                    val entrySize = entry.size
+                    var written = 0L
+                    java.io.BufferedOutputStream(File(stage, name).outputStream(), IO_BUFFER_BYTES).use { output ->
                         while (true) {
                             checkActive()
                             val size = tar.read(buffer)
                             if (size < 0) break
                             output.write(buffer, 0, size)
+                            written += size
+                            if (entrySize >= 0L && written >= entrySize) output.flush()
                         }
                     }
                 }

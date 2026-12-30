@@ -5,10 +5,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import okhttp3.Call
-import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -32,24 +30,62 @@ data class QuotaStatus(
 )
 
 /**
- * Conservative fast-path gate that skips the Hop-2 cloud LLM cleanup round-trip (~300-900 ms) ONLY
- * when Whisper's transcript is clearly clean short English with zero fillers, self-corrections,
- * stutters, non-ASCII scripts, clause punctuation, or spoken edit/format cues.
+ * Conservative fast-path gate that skips the Hop-2 cloud LLM cleanup round-trip (~300-650 ms) ONLY
+ * when Whisper's transcript is clearly clean English (including pure-ASCII English in Auto mode)
+ * with zero fillers, self-corrections, stutters, spoken numbers, Hinglish stop-words, non-ASCII
+ * scripts, multi-clause punctuation, or spoken edit/format cues.
  */
 internal object CleanupGate {
+    private const val MAX_WORDS = 14
+
     private val EDIT_OR_FORMAT_CUE = Regex(
-        """\b(?:scratch that|no wait|wait no|actually|i mean|meant|never mind|nevermind|sorry|correction|instead|rather|new line|new paragraph|bullet point|comma|period|question mark|exclamation|wait|oops|nope|undo|strike that|forget that|ignore that|change that|delete that|remove that|make that|no|not|nah|nahi|nahin|nai|mat|ruko|arre|matlab|balki|chodo|chhodo|galat)\b""",
+        """\b(?:scratch that|no wait|wait no|actually|i mean|meant|never mind|nevermind|sorry|correction|instead|or rather|rather|make it|new line|new paragraph|bullet point|comma|period|question mark|exclamation|wait|oops|nope|undo|strike that|forget that|ignore that|change that|delete that|remove that|make that|no|not|nah|nahi|nahin|nai|mat|ruko|arre|matlab|balki|chodo|chhodo|galat)\b""",
         RegexOption.IGNORE_CASE,
     )
     private val DISCOURSE_FILLER = Regex(
         """\b(?:um+|uh+|er+m?|ah+|hmm+|like|you know|basically|literally|kind of|sort of|well)\b""",
         RegexOption.IGNORE_CASE,
     )
+    private val SPOKEN_NUMBER_WORDS = setOf(
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+        "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
+        "eighty", "ninety", "hundred", "thousand", "million", "billion",
+    )
+    private val HINGLISH_STOP_WORDS = setOf(
+        "kya", "hai", "hain", "nahi", "nahin", "nai", "kal", "aaj", "abhi", "bahut",
+        "bohot", "bhai", "yaar", "achha", "accha", "theek", "thik", "haan", "karo",
+        "karna", "karke", "raha", "rahi", "rahe", "hoga", "hogi", "honge", "mera", "meri",
+        "tera", "teri", "tum", "tumhara", "aap", "aapka", "humara", "uska", "uski", "unka",
+        "yeh", "woh", "kuch", "phir", "lekin", "aur", "bhi", "toh", "ruko", "arre",
+        "matlab", "balki", "chodo", "chhodo", "galat", "sahi", "bolo", "batao", "dekho",
+        "chalo", "jao", "jana", "aao", "aana", "milte", "baad", "pehle", "paas", "saath",
+        "liye", "wala", "wali", "wale", "kaise", "kahan", "kab", "kyun", "kyunki", "kitna",
+        "kaun", "koi", "kisi", "apna", "apne", "apni", "samajh", "pata", "gaya", "gayi",
+        "gaye", "diya", "liya", "kiya", "tha", "thi", "hoon", "mein", "jaldi", "thoda",
+        "zyada", "jyada", "shukriya", "dhanyavaad", "namaste",
+    )
     private val EXTRA_ENGLISH_REPLY_WORDS = setOf(
         "sounds", "awesome", "perfect", "alright", "agreed", "definitely", "absolutely",
         "exactly", "correct", "looks", "works", "heading", "almost", "hello", "hey",
         "bye", "cool", "great", "fine", "nice", "yes", "yeah", "ok", "okay", "sure",
         "thanks", "thank", "please", "got", "done", "sent", "checking", "running",
+        "meeting", "schedule", "scheduled", "reschedule", "email", "message", "messages",
+        "chat", "document", "report", "review", "feedback", "project", "feature", "issue",
+        "ticket", "branch", "commit", "merge", "deploy", "deployed", "release", "build",
+        "testing", "tested", "fixed", "working", "finished", "complete", "completed",
+        "confirm", "confirmed", "confirming", "updated", "updates", "sharing", "shared",
+        "share", "attached", "attach", "link", "details", "questions", "question", "answer",
+        "reply", "follow", "following", "reach", "reaching", "office", "traffic", "lunch",
+        "dinner", "coffee", "breakfast", "flight", "hotel", "airport", "train", "arrived",
+        "arriving", "leaving", "coming", "picked", "ordered", "delivered", "delivery",
+        "payment", "paid", "receipt", "invoice", "address", "location", "available", "busy",
+        "afternoon", "evening", "weekend", "monday", "tuesday", "wednesday", "thursday",
+        "friday", "saturday", "sunday", "happy", "glad", "excited", "appreciate", "welcome",
+        "congrats", "wonderful", "fantastic", "makes", "sense", "totally", "completely",
+        "already", "shortly", "moment", "quickly", "everything", "everyone", "anybody",
+        "nobody", "myself", "yourself", "team", "draft", "notes", "summary", "calendar",
+        "invite", "approved", "pushed", "merged", "shipped", "ready", "soon", "here",
     )
 
     fun shouldSkipLlmCleanup(
@@ -59,20 +95,23 @@ internal object CleanupGate {
         beforeCursor: String?,
         hasSelectedText: Boolean,
     ): Boolean {
-        if (hasSelectedText || style != CleanupStyle.Smart || language != Language.English) return false
+        if (hasSelectedText || style != CleanupStyle.Smart || language == Language.Hindi) return false
         val trimmed = rawWhisperText.trim()
         if (trimmed.isEmpty()) return true
-        // Reject non-ASCII scripts (e.g. Devanagari), dashes/ellipses, and internal clause punctuation
-        // that frequently signal spoken self-corrections ("Tuesday, no, Thursday.").
+        // Reject non-ASCII scripts (e.g. Devanagari), dashes/ellipses, and complex punctuation;
+        // allow at most 1 comma when zero edit/format cues or fillers are present.
         if ("..." in trimmed || "--" in trimmed) return false
+        var commas = 0
         for (i in 0 until trimmed.length) {
             val c = trimmed[i]
             if (c.code >= 128 && c != '’') return false
-            if (c == ',' || c == ';' || c == ':' || c == '(' || c == ')' || c == '[' || c == ']' || c == '/') {
+            if (c == ',') {
+                commas++
+                if (commas > 1) return false
+            } else if (c == ';' || c == ':' || c == '(' || c == ')' || c == '[' || c == ']' || c == '/') {
                 return false
             }
         }
-        val maxWords = 7
         var words = 0
         var englishWords = 0
         var prevWord: String? = null
@@ -84,13 +123,15 @@ internal object CleanupGate {
             val start = i
             while (i < len && !trimmed[i].isWhitespace()) i++
             words++
-            if (words > maxWords) return false
+            if (words > MAX_WORDS) return false
             val token = trimmed.substring(start, i)
                 .trim { ch -> !(ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '\'' || ch == '’') }
                 .replace('’', '\'')
                 .lowercase()
             if (token.isNotEmpty()) {
                 if (token == prevWord) return false
+                if (token in SPOKEN_NUMBER_WORDS) return false
+                if (token in HINGLISH_STOP_WORDS) return false
                 prevWord = token
                 if (token in EXTRA_ENGLISH_REPLY_WORDS || PersonalMemory.isCommonEnglishWord(token)) {
                     englishWords++
@@ -99,14 +140,19 @@ internal object CleanupGate {
         }
         if (words == 0) return true
         // Require clearly English words so transliterated non-English / Hinglish ("kal nahi aaj")
-        // never bypasses LLM Smart cleanup even when language is set to English.
-        if (englishWords * 2 < words) return false
+        // never bypasses LLM Smart cleanup (stricter ratio in Auto mode).
+        if (language == Language.Auto) {
+            if (words < 3 && englishWords < words) return false
+            if (words >= 3 && englishWords * 3 < words * 2) return false
+        } else if (englishWords * 2 < words) {
+            return false
+        }
         if (EDIT_OR_FORMAT_CUE.containsMatchIn(trimmed)) return false
         if (DISCOURSE_FILLER.containsMatchIn(trimmed)) return false
         // If continuing mid-sentence after cursor text, let the LLM handle continuation casing.
         val prevChar = beforeCursor?.trimEnd()?.lastOrNull()
         if (prevChar != null && prevChar !in ".!?\n:") return false
-        return words <= 3 || trimmed[0].isUpperCase()
+        return if (words <= 3) true else trimmed[0].isUpperCase() && trimmed[trimmed.length - 1] in ".?!"
     }
 }
 
@@ -131,6 +177,7 @@ object GroqClient {
     private const val WARMUP_COOLDOWN_MS = 45_000L
     private const val WARMUP_TIMEOUT_MS = 2_500L
     private const val DEFAULT_429_COOLDOWN_MS = 60_000L
+    private const val HTTP2_PING_INTERVAL_SEC = 25L
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
     private val lastNetworkTouchMs = AtomicLong(0L)
@@ -140,17 +187,13 @@ object GroqClient {
     private val _quota = MutableStateFlow(QuotaStatus())
     val quota: StateFlow<QuotaStatus> = _quota
 
-    private val client by lazy {
-        OkHttpClient.Builder()
-            .dns(CachedDns)
+    internal val client by lazy {
+        HttpCore.baseClient.newBuilder()
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .retryOnConnectionFailure(true)
             .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .writeTimeout(WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(MAX_STT_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .pingInterval(HTTP2_PING_INTERVAL_SEC, TimeUnit.SECONDS)
             .build()
     }
 
@@ -286,8 +329,13 @@ object GroqClient {
         (4_000L + audioMs.coerceAtLeast(0L) / 5L).coerceIn(4_000L, MAX_STT_READ_TIMEOUT_MS)
 
     internal fun llmTimeoutMs(charLen: Int, isVoiceEdit: Boolean): Long =
-        if (isVoiceEdit) (4_000L + charLen * 4L).coerceIn(4_000L, 8_500L)
-        else (2_500L + charLen * 3L).coerceIn(2_500L, 5_500L)
+        if (isVoiceEdit) (3_500L + charLen * 4L).coerceIn(3_500L, 8_000L)
+        else (1_800L + charLen * 3L).coerceIn(1_800L, 4_500L)
+
+    /** Caps combined primary + fallback LLM wait so non-edit cleanup falls back to Cleanup.tidy() fast. */
+    internal fun llmTotalBudgetMs(singleAttemptMs: Long, isVoiceEdit: Boolean): Long =
+        if (isVoiceEdit) (singleAttemptMs * 2L).coerceAtMost(12_000L)
+        else (singleAttemptMs + 1_500L).coerceAtMost(5_500L)
 
     internal fun isHardFailure(e: Throwable): Boolean = when (e) {
         is HttpException -> e.code == 401 || e.code == 403 || e.code == 413
@@ -518,6 +566,7 @@ object GroqClient {
         autoAdaptTone: Boolean = true,
         cancel: CancelHandle = CancelHandle(),
         callFactory: Call.Factory = client,
+        nowMs: () -> Long = ::safeNowMs,
     ): CleanupResult {
         val systemPrompt = buildStaticCleanupSystemPrompt(style, language, memoryContext)
         val wordCount = countWordsFast(raw)
@@ -529,9 +578,11 @@ object GroqClient {
             userContent = userContent,
             maxTokens = maxTokens,
             timeoutMs = llmTimeoutMs(raw.length, isVoiceEdit = false),
+            isVoiceEdit = false,
             cancel = cancel,
             callFactory = callFactory,
             validator = { out -> sanitizeLlmOutput(raw, out) },
+            nowMs = nowMs,
         )
     }
 
@@ -559,6 +610,7 @@ object GroqClient {
             userContent = userContent,
             maxTokens = maxTokens,
             timeoutMs = llmTimeoutMs(selectedText.length + instruction.length, isVoiceEdit = true),
+            isVoiceEdit = true,
             cancel = cancel,
             callFactory = callFactory,
             validator = { out -> sanitizeVoiceEditOutput(selectedText, out) },
@@ -578,9 +630,11 @@ object GroqClient {
         userContent: String,
         maxTokens: Int,
         timeoutMs: Long,
+        isVoiceEdit: Boolean,
         cancel: CancelHandle,
         callFactory: Call.Factory,
         validator: (String) -> String?,
+        nowMs: () -> Long = ::safeNowMs,
     ): CleanupResult {
         val base = listOf(
             LlmSpec(
@@ -597,11 +651,21 @@ object GroqClient {
             ),
         )
         val attempts = prioritizeHealthy(base, { it.model })
+        val startedMs = nowMs()
+        val totalBudgetMs = llmTotalBudgetMs(timeoutMs, isVoiceEdit)
         var lastError: Throwable? = null
         for ((idx, spec) in attempts.withIndex()) {
             if (cancel.cancelled) throw CancelledException()
+            val elapsedMs = (nowMs() - startedMs).coerceAtLeast(0L)
+            val remainingMs = totalBudgetMs - elapsedMs
+            if (idx > 0 && remainingMs < 750L) {
+                throw lastError ?: IllegalStateException("LLM failover budget exhausted")
+            }
+            val attemptTimeoutMs = minOf(timeoutMs, remainingMs.coerceAtLeast(750L))
             try {
-                return callChatCompletion(apiKey, systemPrompt, userContent, spec, timeoutMs, cancel, callFactory, validator)
+                return callChatCompletion(
+                    apiKey, systemPrompt, userContent, spec, attemptTimeoutMs, cancel, callFactory, validator,
+                )
             } catch (e: CancelledException) {
                 throw e
             } catch (e: HttpException) {

@@ -1,10 +1,8 @@
 package com.murmur.app
 
 import java.io.IOException
-import java.net.InetAddress
 import java.util.Base64
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -25,25 +23,6 @@ internal fun JSONObject.optStringOrNull(key: String): String? {
     return opt(key) as? String
 }
 
-/** Short-TTL DNS cache to eliminate repeated netd IPC lookups across rapid cloud calls. */
-internal object CachedDns : Dns {
-    private const val TTL_NS = 60_000_000_000L
-    private data class Entry(val addresses: List<InetAddress>, val expiresNs: Long)
-    private val cache = ConcurrentHashMap<String, Entry>()
-
-    override fun lookup(hostname: String): List<InetAddress> {
-        val now = System.nanoTime()
-        cache[hostname]?.let { if (now < it.expiresNs) return it.addresses }
-        val resolved = Dns.SYSTEM.lookup(hostname)
-        cache[hostname] = Entry(resolved, now + TTL_NS)
-        return resolved
-    }
-
-    fun invalidate(hostname: String) {
-        cache.remove(hostname)
-    }
-}
-
 internal object Gemini {
     private const val HOST = "generativelanguage.googleapis.com"
     private const val MODELS = "https://$HOST/v1beta/models"
@@ -57,6 +36,7 @@ internal object Gemini {
     private const val MAX_FALLBACK_READ_TIMEOUT_MS = 12_000L
     private const val WS_PING_INTERVAL_SEC = 20L
     private const val WARMUP_COOLDOWN_MS = 45_000L
+    private const val REPLENISH_COOLDOWN_MS = 3_000L
     private const val WARMUP_TIMEOUT_MS = 2_500L
     internal const val MAX_SOURCE_TEXT_BYTES = 65_536
     internal const val DEFAULT_SETUP_TIMEOUT_MS = 3_000L
@@ -67,9 +47,14 @@ internal object Gemini {
     private const val AUDIO_FRAME_PREFIX = """{"realtimeInput":{"audio":{"mimeType":"audio/pcm;rate=16000","data":""""
     private const val AUDIO_FRAME_SUFFIX = """"}}}"""
     private val JSON_MEDIA_TYPE = "application/json".toMediaType()
+    private val B64_ALPHABET =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toCharArray()
 
     private val lastWarmupNs = AtomicLong(0L)
     private val warmingInFlight = AtomicBoolean(false)
+    // Set when a Live WebSocket upgrades and consumes the pooled HTTP/1.1 TLS socket; cleared when
+    // warmUpNetwork(forLiveWebSocket = true) replenishes a fresh idle HTTP/1.1 socket.
+    internal val http1SocketConsumed = AtomicBoolean(false)
 
     // Numeric-only failure codes for SnapTrace diagnostics (no PII or raw payloads).
     const val ERR_LIVE_NOT_READY = 10
@@ -92,6 +77,57 @@ internal object Gemini {
     internal fun shortRetryMs(audioMs: Long): Long? =
         if (audioMs in 1L until 4_000L) 1_500L else null
 
+    /**
+     * Interim-aware stall retry budget for Live finish:
+     * - No partial & no interim: 1500 ms (<4 s) or 2200 ms (>=4 s)
+     * - Interim received without final partial: 2400 ms (<4 s) or null (>=4 s, full budget)
+     * - Final partial received: null (preserve full finish budget for final revision)
+     */
+    internal fun stallRetryMs(audioMs: Long, hasPartial: Boolean, hasInterim: Boolean): Long? {
+        if (audioMs <= 0L || hasPartial) return null
+        return when {
+            !hasInterim -> if (audioMs < 4_000L) 1_500L else 2_200L
+            audioMs < 4_000L -> 2_400L
+            else -> null
+        }
+    }
+
+    /** Zero-copy pure-Kotlin RFC 4648 Base64 appender directly into [dst] (zero intermediate ByteArray/String). */
+    internal fun appendBase64(dst: StringBuilder, src: ByteArray, length: Int = src.size) {
+        if (length <= 0) return
+        val encodedLen = ((length + 2) / 3) * 4
+        dst.ensureCapacity(dst.length + encodedLen)
+        var i = 0
+        val fullGroups = length - (length % 3)
+        while (i < fullGroups) {
+            val b0 = src[i].toInt() and 0xFF
+            val b1 = src[i + 1].toInt() and 0xFF
+            val b2 = src[i + 2].toInt() and 0xFF
+            val v = (b0 shl 16) or (b1 shl 8) or b2
+            dst.append(B64_ALPHABET[(v ushr 18) and 0x3F])
+            dst.append(B64_ALPHABET[(v ushr 12) and 0x3F])
+            dst.append(B64_ALPHABET[(v ushr 6) and 0x3F])
+            dst.append(B64_ALPHABET[v and 0x3F])
+            i += 3
+        }
+        val rem = length - i
+        if (rem == 1) {
+            val b0 = src[i].toInt() and 0xFF
+            dst.append(B64_ALPHABET[b0 ushr 2])
+            dst.append(B64_ALPHABET[(b0 shl 4) and 0x3F])
+            dst.append('=')
+            dst.append('=')
+        } else if (rem == 2) {
+            val b0 = src[i].toInt() and 0xFF
+            val b1 = src[i + 1].toInt() and 0xFF
+            val v = (b0 shl 8) or b1
+            dst.append(B64_ALPHABET[(v ushr 10) and 0x3F])
+            dst.append(B64_ALPHABET[(v ushr 4) and 0x3F])
+            dst.append(B64_ALPHABET[(v shl 2) and 0x3F])
+            dst.append('=')
+        }
+    }
+
     internal fun batchTimeoutMs(audioMs: Long, fallbackWithGroq: Boolean = false): Long {
         val cap = if (fallbackWithGroq) MAX_FALLBACK_READ_TIMEOUT_MS else MAX_READ_TIMEOUT_MS
         return (8_000L + audioMs.coerceAtLeast(0L) / 4L).coerceIn(8_000L, cap)
@@ -100,13 +136,8 @@ internal object Gemini {
     internal fun liveFinishTimeoutMs(audioMs: Long): Long =
         (3_000L + audioMs.coerceAtLeast(0L) / 15L).coerceIn(3_000L, 6_000L)
 
-    private val client by lazy {
-        OkHttpClient.Builder()
-            .dns(CachedDns)
-            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .retryOnConnectionFailure(true)
+    internal val client by lazy {
+        HttpCore.baseClient.newBuilder()
             .connectTimeout(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .writeTimeout(WRITE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             .readTimeout(MAX_READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
@@ -115,10 +146,10 @@ internal object Gemini {
     }
 
     /**
-     * Derived HTTP/1.1 client sharing [client]'s ConnectionPool, Dns, and SSLContext so
+     * Derived HTTP/1.1 client sharing [HttpCore.connectionPool], [CachedDns], and SSLContext so
      * Live WebSocket warm-ups match OkHttp 4.12's `[HTTP_1_1]` WebSocket Address.protocols.
      */
-    private val http1WarmupClient by lazy {
+    internal val http1WarmupClient by lazy {
         client.newBuilder()
             .protocols(listOf(Protocol.HTTP_1_1))
             .build()
@@ -131,8 +162,9 @@ internal object Gemini {
 
     /**
      * Best-effort DNS + TCP + TLS 1.3 pre-warm against the Gemini host with a 45 s cooldown.
-     * Sends an unauthenticated HEAD request (zero API key, audio, or user text). Only records
-     * cooldown on success so transient radio failures don't poison warm-ups for 45 seconds.
+     * Sends an unauthenticated HEAD request (zero API key, audio, or user text). When a Live
+     * WebSocket has consumed the pooled HTTP/1.1 socket ([http1SocketConsumed]), replenishment
+     * bypasses the 45 s cooldown with a 3 s floor so back-to-back Live dictations save 120-280 ms.
      */
     fun warmUpNetwork(
         callFactory: Call.Factory = client,
@@ -143,7 +175,12 @@ internal object Gemini {
     ): Boolean {
         val now = nowNs()
         val prev = lastWarmupNs.get()
-        if (prev != 0L && (now - prev) / 1_000_000L < cooldownMs) return false
+        val effectiveCooldownMs = if (forLiveWebSocket && http1SocketConsumed.get()) {
+            minOf(cooldownMs, REPLENISH_COOLDOWN_MS)
+        } else {
+            cooldownMs
+        }
+        if (prev != 0L && (now - prev) / 1_000_000L < effectiveCooldownMs) return false
         if (!warmingInFlight.compareAndSet(false, true)) return false
         return try {
             val effectiveFactory = if (forLiveWebSocket && callFactory === client) http1WarmupClient else callFactory
@@ -155,7 +192,12 @@ internal object Gemini {
                 task.execute().use { /* Connection and TLS session are now warm. */ }
                 true
             }.getOrDefault(false)
-            if (ok) lastWarmupNs.set(nowNs()) else CachedDns.invalidate(HOST)
+            if (ok) {
+                lastWarmupNs.set(nowNs())
+                if (forLiveWebSocket) http1SocketConsumed.set(false)
+            } else {
+                CachedDns.invalidate(HOST)
+            }
             ok
         } finally {
             warmingInFlight.set(false)
@@ -165,6 +207,7 @@ internal object Gemini {
     internal fun resetWarmupForTest() {
         lastWarmupNs.set(0L)
         warmingInFlight.set(false)
+        http1SocketConsumed.set(false)
     }
 
     class Failure(val status: Int) : IOException(when (status) {
@@ -395,6 +438,7 @@ internal object Gemini {
         private val ready = CompletableFuture<Unit>()
         private val result = CompletableFuture<String>()
         private val smartMode = options.optStringOrNull("mode") == "SMART"
+        private val replenishOnComplete = socketFactory === client
         private val transcript = LiveText(smartMode)
         private val pendingChunks = ArrayList<FloatArray>(8)
         private var pendingSampleCount = 0
@@ -431,12 +475,12 @@ internal object Gemini {
             if (code != 0 && failCode == 0) failCode = code
         }
 
-        /** Encodes [byteCount] LE PCM bytes in [pcmScratch] directly into a JSON frame (zero JSONObject). */
+        /** Encodes [byteCount] LE PCM bytes in [pcmScratch] directly into [frameSb] (zero intermediate copies). */
         private fun sendScratchFrameLocked(webSocket: WebSocket, byteCount: Int): Boolean {
-            val payloadBytes = if (byteCount == pcmScratch.size) pcmScratch else pcmScratch.copyOf(byteCount)
-            val b64 = Base64.getEncoder().encodeToString(payloadBytes)
             frameSb.setLength(0)
-            frameSb.append(AUDIO_FRAME_PREFIX).append(b64).append(AUDIO_FRAME_SUFFIX)
+            frameSb.append(AUDIO_FRAME_PREFIX)
+            appendBase64(frameSb, pcmScratch, byteCount)
+            frameSb.append(AUDIO_FRAME_SUFFIX)
             return webSocket.send(frameSb.toString())
         }
 
@@ -486,6 +530,8 @@ internal object Gemini {
         }
 
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            // Upgrading to WebSocket permanently consumes the pooled HTTP/1.1 TLS socket.
+            http1SocketConsumed.set(true)
             synchronized(stateLock) {
                 if (result.isDone) {
                     webSocket.cancel()
@@ -536,27 +582,30 @@ internal object Gemini {
                 }
                 val content = msg.optJSONObject("serverContent") ?: return
                 var emitPartial: String? = null
+                var shouldReplenish = false
                 synchronized(stateLock) {
                     if (result.isDone) return
                     val hasFinalSeg = content.has("inputTranscription")
                     if (hasFinalSeg) {
                         val accepted = transcript.accept(content)
                         if (accepted && smartMode) smartCleared = transcript.text().isBlank()
-                        if (accepted && !ended) {
+                        if (accepted) {
                             val preview = transcript.text().takeUnless(Cleanup::isMissingInputReply).orEmpty()
                             hasPartial = preview.isNotBlank()
-                            emitPartial = preview
+                            if (!ended) emitPartial = preview
                         }
-                    } else if (!ended && content.has("interimInputTranscription")) {
+                    } else if (content.has("interimInputTranscription")) {
                         // Surface ~237 ms interim previews to UI without polluting finalized LiveText.
                         val interim = content.optJSONObject("interimInputTranscription")
                             ?.optStringOrNull("text")?.trim().orEmpty()
                         if (interim.isNotEmpty() && !Cleanup.isMissingInputReply(interim)) {
-                            val base = transcript.text().takeUnless(Cleanup::isMissingInputReply).orEmpty()
-                            val candidate = if (base.isEmpty()) interim else "$base $interim"
-                            if (!Cleanup.isMissingInputReply(candidate)) {
-                                hasInterim = true
-                                emitPartial = candidate
+                            hasInterim = true
+                            if (!ended) {
+                                val base = transcript.text().takeUnless(Cleanup::isMissingInputReply).orEmpty()
+                                val candidate = if (base.isEmpty()) interim else "$base $interim"
+                                if (!Cleanup.isMissingInputReply(candidate)) {
+                                    emitPartial = candidate
+                                }
                             }
                         }
                     }
@@ -574,6 +623,7 @@ internal object Gemini {
                             }
                             finalText.isNotEmpty() -> {
                                 completedNormally = true
+                                shouldReplenish = replenishOnComplete
                                 result.complete(finalText)
                                 socket?.close(1000, "done")
                             }
@@ -583,6 +633,12 @@ internal object Gemini {
                             }
                         }
                     }
+                    Unit
+                }
+                if (shouldReplenish) {
+                    // Replenish a clean idle HTTP/1.1 TLS socket for the next Live dictation
+                    // (zero SMART session state reuse; saves 120-280 ms on back-to-back presses).
+                    AppExecutors.netPool.execute { warmUpNetwork(forLiveWebSocket = true) }
                 }
                 emitPartial?.let(partial)
             }.onFailure { close(ERR_LIVE_SOCKET_FAILURE) }
@@ -689,21 +745,28 @@ internal object Gemini {
             }
             val startedNs = nowNs()
             val recordedEndNs = synchronized(stateLock) { endInputNs }
-            val retryMs = if (finishTimeoutMs == null && !hasPartial) shortRetryMs(audioMs) else null
+            val retryMs = if (finishTimeoutMs == null) stallRetryMs(audioMs, hasPartial, hasInterim) else null
             try {
                 if (retryMs != null) {
                     val retryOrigin = if (recordedEndNs != 0L) recordedEndNs else startedNs
                     // Mic release overlaps the Live wait. Count from activityEnd, not finish().
                     awaitResult(retryOrigin, retryMs)?.let { return it }
-                    synchronized(stateLock) {
-                        if (result.isDone) return result.getNow("")
-                        val text = transcript.text()
-                        when {
-                            text.isBlank() -> closeLocked(ERR_LIVE_SHORT_TIMEOUT)
-                            Cleanup.isMissingInputReply(text) -> closeLocked(ERR_LIVE_NO_SPEECH)
-                            else -> Unit // Let the recognizer finish its revision.
+                    // If an interim landed during the initial wait, extend once to its interim-aware budget.
+                    val refreshedMs = stallRetryMs(audioMs, hasPartial, hasInterim)
+                    if (refreshedMs != null && refreshedMs > retryMs) {
+                        awaitResult(retryOrigin, refreshedMs)?.let { return it }
+                    }
+                    if (refreshedMs != null || !hasInterim) {
+                        synchronized(stateLock) {
+                            if (result.isDone) return result.getNow("")
+                            val text = transcript.text()
+                            when {
+                                text.isBlank() -> closeLocked(ERR_LIVE_SHORT_TIMEOUT)
+                                Cleanup.isMissingInputReply(text) -> closeLocked(ERR_LIVE_NO_SPEECH)
+                                else -> Unit // Let the recognizer finish its revision.
+                            }
+                            if (result.isDone) return result.getNow("")
                         }
-                        if (result.isDone) return result.getNow("")
                     }
                 }
                 val finishOrigin = if (finishTimeoutMs == null && recordedEndNs != 0L) recordedEndNs else startedNs

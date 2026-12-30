@@ -10,11 +10,14 @@ class MurmurApp : Application() {
     override fun onCreate() {
         super.onCreate()
         val appCtx = applicationContext
-        DictationService.diskPool.execute {
+        AppExecutors.fastWarmPool.execute {
             runCatching {
                 Prefs.preload(appCtx)
                 LiveAlerts.warmBadge(appCtx)
             }
+        }
+        AppExecutors.bgDiskPool.execute {
+            runCatching { PersonalMemory.load(appCtx) }
         }
     }
 }

@@ -105,6 +105,40 @@ internal class KeyboardSessionGuard {
     }
 }
 
+/**
+ * Caches API 30+ `EditorInfo.getInitialTextBeforeCursor/AfterCursor` captured during
+ * `onStartInputView` for zero-IPC `fitAtCursor()` formatting on commit. Invalidated immediately
+ * on any selection change, protected field, commit, or input finish.
+ */
+internal class InitialSurroundingCache {
+    private var before: String? = null
+    private var after: String? = null
+    private var valid: Boolean = false
+
+    fun capture(beforeText: CharSequence?, afterText: CharSequence?) {
+        if (beforeText != null && afterText != null) {
+            before = beforeText.toString()
+            after = afterText.toString()
+            valid = true
+        } else {
+            invalidate()
+        }
+    }
+
+    fun consume(): Pair<String, String>? {
+        if (!valid) return null
+        val out = before.orEmpty() to after.orEmpty()
+        invalidate()
+        return out
+    }
+
+    fun invalidate() {
+        before = null
+        after = null
+        valid = false
+    }
+}
+
 internal class KeyboardViews(
     val root: LinearLayout,
     val status: TextView,
@@ -195,6 +229,7 @@ internal fun buildKeyboardPanel(
 class MurmurKeyboard : InputMethodService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val guard = KeyboardSessionGuard()
+    private val initialSurrounding = InitialSurroundingCache()
     private var observe: Job? = null
     private var levelObserve: Job? = null
     private var pending: Job? = null
@@ -209,11 +244,11 @@ class MurmurKeyboard : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         val appCtx = applicationContext
-        DictationService.diskPool.execute {
-            runCatching {
-                Prefs.warmCache(appCtx)
-                PersonalMemory.load(appCtx)
-            }
+        AppExecutors.fastWarmPool.execute {
+            runCatching { Prefs.warmCache(appCtx) }
+        }
+        AppExecutors.bgDiskPool.execute {
+            runCatching { PersonalMemory.load(appCtx) }
         }
     }
 
@@ -271,6 +306,29 @@ class MurmurKeyboard : InputMethodService() {
         providerLabel = Prefs.provider(this).label
         abandon()
         guard.startField(info.initialSelStart, info.initialSelEnd)
+        val isProtected = protectedField(info.inputType, info.imeOptions)
+        if (Build.VERSION.SDK_INT >= 30 && !isProtected) {
+            val before = runCatching { info.getInitialTextBeforeCursor(24, 0) }.getOrNull()
+            val after = runCatching { info.getInitialTextAfterCursor(24, 0) }.getOrNull()
+            initialSurrounding.capture(before, after)
+        } else {
+            initialSurrounding.invalidate()
+        }
+        if (!isProtected && Prefs.useCloud(this)) {
+            val appCtx = applicationContext
+            AppExecutors.netPool.execute {
+                runCatching {
+                    val active = Prefs.provider(appCtx)
+                    if (active.google) {
+                        Gemini.warmUp()
+                        Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
+                    } else if (active == Provider.Groq) {
+                        GroqClient.warmUp()
+                    }
+                    Unit
+                }
+            }
+        }
         observe?.cancel()
         levelObserve?.cancel()
         observe = scope.launch { Murmur.state.collect { render(it) } }
@@ -284,6 +342,7 @@ class MurmurKeyboard : InputMethodService() {
     }
 
     override fun onFinishInput() {
+        initialSurrounding.invalidate()
         abandon()
         super.onFinishInput()
     }
@@ -379,6 +438,9 @@ class MurmurKeyboard : InputMethodService() {
     }
 
     private fun fitAtCursor(connection: android.view.inputmethod.InputConnection, text: String): String {
+        initialSurrounding.consume()?.let { (before, after) ->
+            return Insertion.fit(before, text, after)
+        }
         if (Build.VERSION.SDK_INT >= 31) {
             val surrounding = runCatching { connection.getSurroundingText(24, 24, 0) }.getOrNull()
             if (surrounding != null) {
@@ -399,6 +461,7 @@ class MurmurKeyboard : InputMethodService() {
                                    candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (guard.updateSelection(newSelStart, newSelEnd)) {
+            initialSurrounding.invalidate()
             abandon()
         }
     }
@@ -413,6 +476,7 @@ class MurmurKeyboard : InputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        initialSurrounding.invalidate()
         observe?.cancel()
         levelObserve?.cancel()
         abandon()

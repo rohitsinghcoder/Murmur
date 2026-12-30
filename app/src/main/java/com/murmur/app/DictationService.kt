@@ -18,6 +18,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Handler
 import android.os.IBinder
@@ -198,6 +199,56 @@ internal enum class SessionRoute {
 internal fun isUsableNetwork(hasInternet: Boolean, isCaptivePortal: Boolean): Boolean =
     hasInternet && !isCaptivePortal
 
+internal fun isFastUplink(
+    hasWifiOrEthernet: Boolean,
+    linkUpstreamBandwidthKbps: Int,
+    isMetered: Boolean,
+): Boolean =
+    (hasWifiOrEthernet && (linkUpstreamBandwidthKbps <= 0 || linkUpstreamBandwidthKbps >= 3_000)) ||
+        (!isMetered && linkUpstreamBandwidthKbps >= 5_000) ||
+        linkUpstreamBandwidthKbps >= 15_000
+
+/** True for any explicit user stop (Quick Dictate, Snap Key, MurmurKeyboard, or MainActivity). */
+internal fun isExplicitStop(finishAt: Long): Boolean = finishAt >= 0L
+
+/** Suppresses DictationState partial copies when a detached Live Alert has no visible transcript UI. */
+internal fun shouldEmitDetachedPartial(liveDetached: Boolean): Boolean = !liveDetached
+
+/**
+ * Batches 20 ms mic reads into 280 ms (4,480-sample) buffers before offline sherpa-onnx JNI calls
+ * (14x fewer JNI crossings while staying an exact 1/2 divisor of Nemotron's 560 ms chunk step).
+ */
+internal class OfflineChunkBatcher(private val targetSamples: Int = SAMPLE_RATE * 280 / 1000) {
+    private val buf = FloatArray(targetSamples.coerceAtLeast(1))
+    private var pos = 0
+
+    fun add(chunk: FloatArray, onBatch: (FloatArray) -> Unit) {
+        if (chunk.isEmpty()) return
+        if (pos == 0 && chunk.size >= buf.size) {
+            onBatch(chunk)
+            return
+        }
+        var offset = 0
+        while (offset < chunk.size) {
+            val take = minOf(buf.size - pos, chunk.size - offset)
+            chunk.copyInto(buf, pos, offset, offset + take)
+            pos += take
+            offset += take
+            if (pos == buf.size) {
+                pos = 0
+                onBatch(buf)
+            }
+        }
+    }
+
+    fun flush(onBatch: (FloatArray) -> Unit) {
+        if (pos == 0) return
+        val tail = buf.copyOf(pos)
+        pos = 0
+        onBatch(tail)
+    }
+}
+
 @Suppress("DEPRECATION")
 internal fun shouldUnloadOnTrimMemory(level: Int): Boolean =
     level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
@@ -337,16 +388,9 @@ class DictationService : Service() {
             }, "murmur-mic").apply { isDaemon = true }
         }
 
-        private val netPool = Executors.newFixedThreadPool(4) { r ->
-            Thread(r, "murmur-net").apply { isDaemon = true }
-        }
+        private val netPool get() = AppExecutors.netPool
 
-        internal val diskPool = Executors.newSingleThreadExecutor { r ->
-            Thread({
-                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-                r.run()
-            }, "murmur-disk").apply { isDaemon = true }
-        }
+        internal val diskPool get() = AppExecutors.bgDiskPool
 
         private val audioFocusRequest by lazy {
             AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
@@ -406,14 +450,20 @@ class DictationService : Service() {
 
                     val groqKey = Prefs.groqApiKey(appCtx)
                     val unloadOffline = Prefs.useCloud(appCtx)
+                    val fastUplink = instance?.cachedFastUplink ?: false
                     var lastErr: Throwable? = null
                     var decodedSamples: FloatArray? = null
                     fun getSamples(): FloatArray = decodedSamples ?: wavBytesToFloats(wavBytes).also { decodedSamples = it }
                     var compressedUpload: EncodedAudio? = null
                     fun getUpload(): EncodedAudio {
                         compressedUpload?.let { return it }
-                        val encoded = if (audioMs > 4_000L) {
-                            AudioEncoder.encodeForUpload(appCtx, AudioEncoder.PreparedAudio(getSamples(), 0.2f))
+                        val sampleEst = (audioMs * SAMPLE_RATE / 1000L).toInt()
+                        val encoded = if (AudioEncoder.shouldCompress(sampleEst, SAMPLE_RATE, fastUplink)) {
+                            AudioEncoder.encodeForUpload(
+                                appCtx,
+                                AudioEncoder.PreparedAudio(getSamples(), 0.2f),
+                                fastUplink = fastUplink,
+                            )
                         } else {
                             EncodedAudio(wavBytes, "retry.wav", "audio/wav", audioMs, 0.2f)
                         }
@@ -480,11 +530,14 @@ class DictationService : Service() {
                         val samples = getSamples()
                         var t: Transcriber? = null
                         val raw = try {
-                            t = Engine.transcriber(appCtx, transientFallback = unloadOffline)
+                            t = Engine.transcriber(appCtx, transientFallback = unloadOffline, htpPerfMode = true)
                             val english = t.backend != Backend.Npu || language == Language.English
                             t.transcribeBatch(samples) to english
                         } finally {
-                            try { t?.release() } finally { if (unloadOffline) Engine.unload() }
+                            try { t?.release() } finally {
+                                if (unloadOffline) Engine.unload()
+                                else if (Engine.backend == Backend.Npu) Engine.scheduleIdleUnload()
+                            }
                         }
                         finalText = PersonalMemory.applyDeterministic(appCtx, Cleanup.tidy(raw.first, raw.second))
                         source = "Offline"
@@ -537,6 +590,10 @@ class DictationService : Service() {
     @Volatile private var session: Session? = null
     @Volatile private var destroyed = false
     @Volatile private var loading = false
+    @Volatile private var networkCallbackRegistered = false
+    @Volatile private var cachedNetworkAvailable = true
+    @Volatile private var cachedFastUplink = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val idle get() = if (destroyed) Phase.Off else Phase.Ready
 
@@ -545,11 +602,72 @@ class DictationService : Service() {
         if (current == null || current === this) Murmur.update(change)
     }
 
+    private fun updateNetworkFromCapabilities(caps: NetworkCapabilities?) {
+        if (caps == null) {
+            cachedNetworkAvailable = false
+            cachedFastUplink = false
+            return
+        }
+        cachedNetworkAvailable = isUsableNetwork(
+            hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            isCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),
+        )
+        cachedFastUplink = isFastUplink(
+            hasWifiOrEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+            linkUpstreamBandwidthKbps = caps.linkUpstreamBandwidthKbps,
+            isMetered = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+        )
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching {
+            updateNetworkFromCapabilities(cm.activeNetwork?.let(cm::getNetworkCapabilities))
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    updateNetworkFromCapabilities(caps)
+                }
+
+                override fun onLost(network: Network) {
+                    val activeCaps = runCatching { cm.activeNetwork?.let(cm::getNetworkCapabilities) }.getOrNull()
+                    updateNetworkFromCapabilities(activeCaps)
+                }
+
+                override fun onUnavailable() {
+                    cachedNetworkAvailable = false
+                    cachedFastUplink = false
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        networkCallbackRegistered = false
+        runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+    }
+
+    private fun scheduleNpuIdleUnloadIfNeeded() {
+        if (Engine.backend == Backend.Npu && !Prefs.useCloud(this)) {
+            Engine.scheduleIdleUnload {
+                if (!destroyed && Murmur.state.value.phase == Phase.Ready) {
+                    report { it.copy(backend = Engine.backend) }
+                }
+            }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         instance = this
+        registerNetworkCallback()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -587,7 +705,7 @@ class DictationService : Service() {
                 Gemini.warmUp()
                 if (hasActiveKey) Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
             }
-            if (hasActiveKey && (active == Provider.Groq || Prefs.groqApiKey(applicationContext).isNotBlank())) {
+            if (hasActiveKey && (active == Provider.Groq || Prefs.hasApiKey(applicationContext, Provider.Groq))) {
                 GroqClient.warmUp()
             }
         }
@@ -621,7 +739,7 @@ class DictationService : Service() {
                 if (active.google && hasActiveKey) {
                     Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
                 }
-                if (hasActiveKey && (active == Provider.Groq || Prefs.groqApiKey(appCtx).isNotBlank())) {
+                if (hasActiveKey && (active == Provider.Groq || Prefs.hasApiKey(appCtx, Provider.Groq))) {
                     GroqClient.warmUp()
                 }
             }
@@ -672,7 +790,7 @@ class DictationService : Service() {
         val t0 = SystemClock.elapsedRealtime()
         try {
             val wasLoaded = Engine.isLoaded
-            Engine.transcriber(this).run {
+            Engine.transcriber(this, htpPerfMode = true).run {
                 try {
                     // Skip redundant dummy inference if loadNpu() just executed the safety probe;
                     // otherwise feed a single 560 ms Nemotron chunk without calling finish().
@@ -691,6 +809,7 @@ class DictationService : Service() {
                     backend = Engine.backend,
                 )
             }
+            scheduleNpuIdleUnloadIfNeeded()
         } catch (e: Throwable) {
             if (Prefs.useCloud(this)) {
                 report { it.copy(phase = idle, error = null) }
@@ -710,6 +829,7 @@ class DictationService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        unregisterNetworkCallback()
         liveSession?.close()
         dismissLiveAlert()
         cancel()
@@ -738,7 +858,7 @@ class DictationService : Service() {
             val result = try {
                 runCatching { SpeedTest.run(this) }
             } finally {
-                if (unloadAfter) Engine.unload()
+                if (unloadAfter) Engine.unload() else scheduleNpuIdleUnloadIfNeeded()
             }
             report {
                 it.copy(
@@ -905,11 +1025,29 @@ class DictationService : Service() {
         val setup = if (route == SessionRoute.Gemini) {
             FutureTask { prepareGemini(s, selectedText, activeProvider, activeKey) }.also(netPool::execute)
         } else null
+        if (route == SessionRoute.Groq) {
+            netPool.execute { GroqClient.warmUp() }
+        }
+
+        val audioManager = getSystemService(AudioManager::class.java)
+        var focusFuture: Future<Boolean>? = null
+
+        fun abandonFocusIfGranted() {
+            val f = focusFuture ?: return
+            focusFuture = null
+            val am = audioManager ?: return
+            AppExecutors.fastWarmPool.execute {
+                if (runCatching { f.get(300, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
+                    runCatching { am.abandonAudioFocusRequest(audioFocusRequest) }
+                }
+            }
+        }
 
         fun micUnavailable(message: String) {
             s.cancelled = true
             setup?.cancel(false)
             s.google?.cancel()
+            abandonFocusIfGranted()
             fail(message)
         }
 
@@ -923,6 +1061,16 @@ class DictationService : Service() {
             setup?.cancel(false)
             s.google?.cancel()
             return resetToIdle()
+        }
+
+        // Overlap AudioManager focus request with AudioRecord HAL allocation so background media
+        // pauses before audio.startRecording() with zero added start-to-mic latency.
+        if (audioManager != null) {
+            focusFuture = AppExecutors.fastWarmPool.submit(Callable {
+                runCatching {
+                    audioManager.requestAudioFocus(audioFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                }.getOrDefault(false)
+            })
         }
 
         s.trace?.let { it.allocStart = it.elapsed() }
@@ -949,9 +1097,14 @@ class DictationService : Service() {
         val emitInputEnded = setup != null || route == SessionRoute.OfflineTranscribe
         prevReleaseDone = s.releaseDone
         s.trace?.expectRelease()
+        val handedOffFocus = focusFuture
+        focusFuture = null
         try {
-            micExecutor.execute { record(s, audio, queue, emitInputEnded = emitInputEnded) }
+            micExecutor.execute {
+                record(s, audio, queue, emitInputEnded = emitInputEnded, audioManager = audioManager, focusFuture = handedOffFocus)
+            }
         } catch (_: Throwable) {
+            focusFuture = handedOffFocus
             runCatching { audio.release() }
             s.releaseDone.countDown()
             s.trace?.markReleased()
@@ -1008,7 +1161,9 @@ class DictationService : Service() {
         val stream = if (provider == Provider.Live && selection == null) google.stream(
             onEndSent = { s.trace?.let { it.liveEnd = it.sinceStop() } },
         ) { partial ->
-            if (session === s && !s.cancelled) report { it.copy(partial = partial) }
+            if (session === s && !s.cancelled && shouldEmitDetachedPartial(liveSession?.detached == true)) {
+                report { it.copy(partial = partial) }
+            }
         } else null
         s.trace?.let { it.setupDone = it.elapsed() }
         return PreparedGemini(provider, language, style, google, stream)
@@ -1030,10 +1185,15 @@ class DictationService : Service() {
             return resetToIdle()
         }
         s.trace?.provider = if (stream != null) SnapTrace.LIVE else SnapTrace.GEMINI
-        val groqKey = Prefs.groqApiKey(this)
+        // Zero-IPC presence check on happy Live path; only decrypt Groq key if fallback actually runs.
+        val hasGroqConfigured = Prefs.hasApiKey(this, Provider.Groq)
+        var cachedGroqKey: String? = null
+        fun resolveGroqKey(): String = cachedGroqKey ?: Prefs.groqApiKey(this).also { cachedGroqKey = it }
         val blocks = ArrayList<FloatArray>()
         val speechTracker = AudioEncoder.IncrementalSpeechTracker()
         var lastSpeech = SystemClock.elapsedRealtime()
+        var adaptiveSil = SILENCE_RMS
+        var framesSinceThresh = 0
         var count = 0L
         var source = "Gemini"
         var raw = ""
@@ -1067,7 +1227,10 @@ class DictationService : Service() {
                 blocks.add(block)
                 count += block.size
                 speechTracker.add(block)
-                val adaptiveSil = maxOf(SILENCE_RMS, speechTracker.adaptiveThreshold())
+                if (framesSinceThresh == 0) {
+                    adaptiveSil = maxOf(SILENCE_RMS, speechTracker.adaptiveThreshold())
+                }
+                if (++framesSinceThresh >= 5) framesSinceThresh = 0
                 if (speechTracker.lastFrameRms >= adaptiveSil) lastSpeech = SystemClock.elapsedRealtime()
                 if (SystemClock.elapsedRealtime() - lastSpeech >= AUTO_STOP_MS) s.recording = false
                 if (stream?.send(block) == false) {
@@ -1076,7 +1239,7 @@ class DictationService : Service() {
                     stream.close()
                     stream = null
                     // Proactively warm Groq connection while user finishes speaking so fallback is instant.
-                    if (groqKey.isNotBlank()) netPool.execute { GroqClient.warmUp() }
+                    if (hasGroqConfigured) netPool.execute { GroqClient.warmUp() }
                     report { it.copy(partial = "", statusHint = "Live unavailable · using Gemini") }
                 }
             }
@@ -1105,12 +1268,13 @@ class DictationService : Service() {
                     encodedAudio?.let { return it }
                     val prep = getPrepared()
                     if (prep.samples.isEmpty()) return null
-                    return AudioEncoder.encodeForUpload(this, prep).also { encodedAudio = it }
+                    return AudioEncoder.encodeForUpload(this, prep, fastUplink = cachedFastUplink)
+                        .also { encodedAudio = it }
                 }
 
                 val outcome = TranscriptionCascade.run(
                     hasLive = activeStream != null,
-                    hasGroq = groqKey.isNotBlank(),
+                    hasGroq = hasGroqConfigured,
                     canOffline = { selection == null && Engine.isModelInstalled(this) },
                     isCancelled = { s.cancelled },
                     liveFailureCode = { activeStream?.failCode ?: 0 },
@@ -1140,7 +1304,7 @@ class DictationService : Service() {
                         } else {
                             val batchTimeout = Gemini.batchTimeoutMs(
                                 audioMs = upload.durationMs,
-                                fallbackWithGroq = (activeStream != null || midRecordingLiveErr != 0) && groqKey.isNotBlank(),
+                                fallbackWithGroq = (activeStream != null || midRecordingLiveErr != 0) && hasGroqConfigured,
                             )
                             val batchRaw = google.transcribe(upload.bytes, upload.mimeType, upload.durationMs, batchTimeout)
                             if (batchRaw.isBlank()) "" to ""
@@ -1152,7 +1316,8 @@ class DictationService : Service() {
                     },
                     onBatchFailure = { e -> s.trace?.batchErr = classifyGeminiError(e) },
                     tryGroq = {
-                        val upload = getEncoded()
+                        val groqKey = resolveGroqKey()
+                        val upload = if (groqKey.isNotBlank()) getEncoded() else null
                         if (upload == null) {
                             Triple("", "", "Groq")
                         } else {
@@ -1222,14 +1387,12 @@ class DictationService : Service() {
         }
         val duration = count * 1000 / SAMPLE_RATE
         val latency = SystemClock.elapsedRealtime() - stopped
-        History.load(applicationContext)
-        val resolvedAppLabel = if (finalText.isNotBlank()) History.resolveAppLabel(applicationContext, appPackage) else null
         main.post {
             if (s.cancelled) return@post resetToIdle()
             if (finalText.isNotBlank()) {
                 s.trace?.let { it.delivering = it.sinceStop() }
                 onText(finalText)
-                History.addResolved(applicationContext, finalText, duration, resolvedAppLabel, source)
+                History.addAsync(applicationContext, finalText, duration, appPackage, source)
             } else if (error == null) error = "Didn't catch any words"
             report {
                 it.copy(phase = idle, partial = "", statusHint = "", levels = emptyList(),
@@ -1328,11 +1491,8 @@ class DictationService : Service() {
         val preferFast = cloudModel == CloudModel.Fast
         val appLabel = History.resolveAppLabel(this, appPackage)
         val isVoiceEdit = !selectedText.isNullOrBlank()
-        History.load(applicationContext)
         val groqCancel = s.cancelHandle
         PersonalMemory.load(this)
-
-        netPool.execute { GroqClient.warmUp() }
 
         val allChunks = ArrayList<FloatArray>()
         var totalSamples = 0
@@ -1342,6 +1502,8 @@ class DictationService : Service() {
         var hadSpeech = false
         var lastSpeechMs = SystemClock.elapsedRealtime()
         val speechTracker = AudioEncoder.IncrementalSpeechTracker()
+        var adaptiveSil = SILENCE_RMS
+        var framesSinceThresh = 0
 
         val chunkFutures = ArrayList<Future<String>>()
         val completedChunkTexts = ArrayList<String>()
@@ -1375,7 +1537,10 @@ class DictationService : Service() {
                     pendingSamples += block.size
 
                     speechTracker.add(block)
-                    val adaptiveSil = maxOf(SILENCE_RMS, speechTracker.adaptiveThreshold())
+                    if (framesSinceThresh == 0) {
+                        adaptiveSil = maxOf(SILENCE_RMS, speechTracker.adaptiveThreshold())
+                    }
+                    if (++framesSinceThresh >= 5) framesSinceThresh = 0
                     val blockRms = speechTracker.lastFrameRms
                     val blockMs = block.size * 1000L / SAMPLE_RATE
                     if (blockRms >= adaptiveSil) {
@@ -1398,10 +1563,11 @@ class DictationService : Service() {
                         pendingSegment.clear()
                         pendingSamples = 0
                         val tailHint = lastCompletedTail
+                        val fastUp = cachedFastUplink
                         chunkFutures += netPool.submit(Callable {
                             val prepared = AudioEncoder.prepareBlocks(segBlocks)
                             if (prepared.samples.isEmpty() || s.cancelled) return@Callable ""
-                            val encoded = AudioEncoder.encodeForUpload(this, prepared)
+                            val encoded = AudioEncoder.encodeForUpload(this, prepared, fastUplink = fastUp)
                             val prompt = PersonalMemory.whisperPrompt(this, tailHint)
                             GroqClient.transcribeAudio(
                                 audio = encoded,
@@ -1456,10 +1622,11 @@ class DictationService : Service() {
                 pendingSegment.clear()
                 pendingSamples = 0
                 val tailHint = lastCompletedTail.ifBlank { null }
+                val fastUp = cachedFastUplink
                 tailFuture = netPool.submit(Callable {
                     val prepared = AudioEncoder.prepareBlocks(tailBlocks)
                     if (prepared.samples.isEmpty() || s.cancelled) return@Callable null
-                    val encoded = AudioEncoder.encodeForUpload(this, prepared)
+                    val encoded = AudioEncoder.encodeForUpload(this, prepared, fastUplink = fastUp)
                     val prompt = PersonalMemory.whisperPrompt(this, tailHint)
                     GroqClient.transcribeAudio(
                         audio = encoded,
@@ -1488,7 +1655,7 @@ class DictationService : Service() {
             } else if (pendingSamples > 0 && !s.cancelled) {
                 val prepared = AudioEncoder.prepareBlocks(pendingSegment)
                 if (prepared.samples.isNotEmpty()) {
-                    val encoded = AudioEncoder.encodeForUpload(this, prepared)
+                    val encoded = AudioEncoder.encodeForUpload(this, prepared, fastUplink = cachedFastUplink)
                     val tailContext = parts.lastOrNull()?.takeLast(140)
                     val prompt = PersonalMemory.whisperPrompt(this, tailContext)
                     val stt = GroqClient.transcribeAudio(
@@ -1622,7 +1789,14 @@ class DictationService : Service() {
             if (finalText.isNotBlank() && !s.cancelled) {
                 s.trace?.let { it.delivering = it.sinceStop() }
                 onText(finalText)
-                History.addResolved(applicationContext, finalText, audioMs, appLabel, shortSource)
+                History.addAsync(
+                    applicationContext,
+                    finalText,
+                    audioMs,
+                    appPackage,
+                    shortSource,
+                    preResolvedAppLabel = appLabel,
+                )
             }
             report {
                 it.copy(
@@ -1671,7 +1845,11 @@ class DictationService : Service() {
     ): LocalResult {
         var t: Transcriber? = null
         return try {
-            val transcriber = Engine.transcriber(this, transientFallback = transientFallback).also { t = it }
+            val transcriber = Engine.transcriber(
+                this,
+                transientFallback = transientFallback,
+                htpPerfMode = true,
+            ).also { t = it }
             val backend = transcriber.backend
             val english = backend != Backend.Npu || language == Language.English
             val raw = transcriber.transcribeBatch(samples, isCancelled = isCancelled)
@@ -1723,15 +1901,37 @@ class DictationService : Service() {
         val unloadAfter = Prefs.useCloud(this)
         var transcriber: Transcriber? = null
         try {
-            val t = Engine.transcriber(this, transientFallback = unloadAfter).also { transcriber = it }
+            val t = Engine.transcriber(
+                this,
+                transientFallback = unloadAfter,
+                htpPerfMode = true,
+            ).also { transcriber = it }
             val loadedBackend = t.backend
             val english = loadedBackend != Backend.Npu || Prefs.language(this) == Language.English
             var samples = 0L
             var lastText = ""
             var lastChange = SystemClock.elapsedRealtime()
             val pending = ArrayList<FloatArray>()
+            val batcher = OfflineChunkBatcher()
             var earlyFinishRaw: String? = null
             var t0 = SystemClock.elapsedRealtime()
+
+            fun feedAccept(feed: FloatArray) {
+                t.accept(feed)?.let { raw ->
+                    val text = PersonalMemory.applyDeterministic(
+                        this,
+                        Cleanup.tidy(raw, english, live = true),
+                    ).takeUnless(Cleanup::isMissingInputReply).orEmpty()
+                    if (text != lastText) {
+                        lastText = text
+                        lastChange = SystemClock.elapsedRealtime()
+                        if (shouldEmitDetachedPartial(liveSession?.detached == true)) {
+                            report { it.copy(partial = text) }
+                        }
+                    }
+                }
+            }
+
             while (true) {
                 pending.add(queue.take())
                 queue.drainTo(pending)
@@ -1752,22 +1952,13 @@ class DictationService : Service() {
                     val chunk = concat(pending)
                     if (chunk.isNotEmpty()) {
                         samples += chunk.size
-                        t.accept(chunk)?.let { raw ->
-                            val text = PersonalMemory.applyDeterministic(
-                                this,
-                                Cleanup.tidy(raw, english, live = true),
-                            ).takeUnless(Cleanup::isMissingInputReply).orEmpty()
-                            if (text != lastText) {
-                                lastText = text
-                                lastChange = SystemClock.elapsedRealtime()
-                                report { it.copy(partial = text) }
-                            }
-                        }
+                        batcher.add(chunk, ::feedAccept)
                         if (s.recording && SystemClock.elapsedRealtime() - lastChange >= AUTO_STOP_MS) {
                             s.recording = false
                         }
                     }
                     if (gotInputEnded && earlyFinishRaw == null && samples > 0) {
+                        batcher.flush(::feedAccept)
                         report { it.copy(phase = Phase.Finishing, statusHint = "Finishing…") }
                         t0 = SystemClock.elapsedRealtime()
                         s.trace?.let { it.prepared = it.sinceStop() }
@@ -1784,6 +1975,7 @@ class DictationService : Service() {
             }
             s.micError?.let { return fail(it) }
             val raw = earlyFinishRaw ?: run {
+                batcher.flush(::feedAccept)
                 report { it.copy(phase = Phase.Finishing, statusHint = "Finishing…") }
                 t0 = SystemClock.elapsedRealtime()
                 s.trace?.let { it.prepared = it.sinceStop() }
@@ -1802,13 +1994,11 @@ class DictationService : Service() {
             val problem = if (text.isBlank()) s.micError ?: "Didn't catch any words" else null
             val srcLabel = "Offline · ${loadedBackend?.label ?: "Local"}"
 
-            History.load(applicationContext)
-            val resolvedAppLabel = if (text.isNotBlank()) History.resolveAppLabel(applicationContext, appPackage) else null
             main.post {
                 if (text.isNotBlank() && !s.cancelled) {
                     s.trace?.let { it.delivering = it.sinceStop() }
                     onText(text)
-                    History.addResolved(applicationContext, text, audioMs, resolvedAppLabel, "Offline")
+                    History.addAsync(applicationContext, text, audioMs, appPackage, "Offline")
                 }
                 report {
                     it.copy(
@@ -1828,7 +2018,11 @@ class DictationService : Service() {
                 }
             }
         } finally {
-            try { transcriber?.release() } finally { if (unloadAfter) Engine.unload() }
+            try {
+                transcriber?.release()
+            } finally {
+                if (unloadAfter) Engine.unload() else scheduleNpuIdleUnloadIfNeeded()
+            }
         }
     }
 
@@ -1851,20 +2045,29 @@ class DictationService : Service() {
         audio: AudioRecord,
         queue: LinkedBlockingQueue<FloatArray>,
         emitInputEnded: Boolean,
+        audioManager: AudioManager? = getSystemService(AudioManager::class.java),
+        focusFuture: Future<Boolean>? = null,
     ) {
         val buf = FloatArray(MIC_READ_SAMPLES)
         var remaining = MAX_AUDIO_SAMPLES
         var quietMs = 0L
         var first = true
+        var sawZeroEnergyFrame = false
         var endSent = false
-        val audioManager = getSystemService(AudioManager::class.java)
         var focusRequested = false
+        var focusWaitTimedOut = false
         val appCtx = applicationContext
         try {
             if (s.cancelled) return
-            // Request audio focus BEFORE opening mic capture so background music pauses before
-            // the first PCM frame (zero speaker bleed into live stream).
-            if (audioManager != null) {
+            // Collect overlapped audio focus result BEFORE opening mic capture so background music
+            // pauses before the first PCM frame without adding Binder latency to start-to-mic.
+            if (focusFuture != null) {
+                try {
+                    focusRequested = focusFuture.get(150L, TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) {
+                    focusWaitTimedOut = true
+                }
+            } else if (audioManager != null) {
                 focusRequested = runCatching {
                     audioManager.requestAudioFocus(audioFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
                 }.getOrDefault(false)
@@ -1879,18 +2082,21 @@ class DictationService : Service() {
             s.trace?.let { it.mic = it.elapsed(started) }
             if (s.quick) {
                 SnapMetrics.markMicStarted(started)
-                diskPool.execute {
+                AppExecutors.fastWarmPool.execute {
                     if (session === s && s.recording && !s.cancelled && !destroyed) MicHaptics.tick(appCtx)
                 }
             }
             var stopAt = Long.MAX_VALUE
             val vadTracker = AudioEncoder.IncrementalSpeechTracker()
             val meterWindow = MeterWindow()
+            var adaptiveSil = SILENCE_RMS
+            var framesSinceThresh = 0
             while (!s.cancelled) {
                 if (!s.recording && stopAt == Long.MAX_VALUE) {
-                    // Count from the press, not from the end of the next blocking read.
+                    // Count from the explicit user stop for ALL entry points (Snap Key, Quick Dictate,
+                    // MurmurKeyboard, MainActivity); preserve FULL_MS for non-explicit auto-stops.
                     val finishAt = s.finishAt
-                    val explicit = s.quick && finishAt >= 0L
+                    val explicit = isExplicitStop(finishAt)
                     val origin = if (explicit) finishAt else SystemClock.elapsedRealtime()
                     val tail = StopTail.duration(explicit, quietMs)
                     s.trace?.tailMs = tail
@@ -1910,9 +2116,13 @@ class DictationService : Service() {
                     first = false
                     s.trace?.let { it.firstAudio = it.elapsed() }
                 }
-                val chunkRms = rms(chunk)
                 vadTracker.add(chunk)
-                val adaptiveSil = maxOf(SILENCE_RMS, vadTracker.adaptiveThreshold())
+                val chunkRms = if (take == MIC_READ_SAMPLES) vadTracker.lastFrameRms else rms(chunk)
+                if (chunkRms < 1e-6f) sawZeroEnergyFrame = true
+                if (framesSinceThresh == 0) {
+                    adaptiveSil = maxOf(SILENCE_RMS, vadTracker.adaptiveThreshold())
+                }
+                if (++framesSinceThresh >= 5) framesSinceThresh = 0
                 if (chunkRms >= adaptiveSil) {
                     quietMs = 0L
                 } else {
@@ -1931,9 +2141,9 @@ class DictationService : Service() {
             }
             s.trailingQuietMs = quietMs
             s.trace?.let { it.lastBuffer = it.sinceStop() }
-            // Always recheck client silencing before stop/release so mid-recording mic takeover
-            // (after earlier speech energy) is still detected accurately.
-            if (!s.cancelled && s.micError == null) {
+            // Gate AudioService Binder IPC on zero-energy frames only (AudioFlinger zeroes PCM
+            // whenever another app silences our client, including mid-recording mic takeovers).
+            if (!s.cancelled && s.micError == null && (first || sawZeroEnergyFrame)) {
                 if (runCatching { audio.activeRecordingConfiguration?.isClientSilenced == true }.getOrDefault(false)) {
                     s.micError = "Another app is using the microphone."
                 }
@@ -1944,7 +2154,7 @@ class DictationService : Service() {
             queue.offer(END)
             endSent = true
             if (s.quick && s.finishAt >= 0L && !first && !s.cancelled) {
-                diskPool.execute {
+                AppExecutors.fastWarmPool.execute {
                     if (session === s && !s.cancelled && !destroyed) MicHaptics.tick(appCtx)
                 }
             }
@@ -1961,8 +2171,16 @@ class DictationService : Service() {
                 runCatching { audio.release() }
                 s.trace?.let { it.released = it.sinceStop() }
                 // Release audio focus immediately on mic close so Spotify/YouTube resume right away.
-                if (focusRequested && audioManager != null) {
-                    runCatching { audioManager.abandonAudioFocusRequest(audioFocusRequest) }
+                if (audioManager != null) {
+                    if (focusRequested) {
+                        runCatching { audioManager.abandonAudioFocusRequest(audioFocusRequest) }
+                    } else if (focusWaitTimedOut && focusFuture != null) {
+                        AppExecutors.fastWarmPool.execute {
+                            if (runCatching { focusFuture.get(300L, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
+                                runCatching { audioManager.abandonAudioFocusRequest(audioFocusRequest) }
+                            }
+                        }
+                    }
                 }
             } finally {
                 s.releaseDone.countDown()
@@ -1972,6 +2190,7 @@ class DictationService : Service() {
     }
 
     private fun isNetworkAvailable(): Boolean {
+        if (networkCallbackRegistered) return cachedNetworkAvailable
         val cm = getSystemService(ConnectivityManager::class.java) ?: return true
         val active = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false

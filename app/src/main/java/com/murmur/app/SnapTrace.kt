@@ -105,7 +105,7 @@ internal class SnapTrace(
     fun persist(app: Context) {
         val appCtx = app.applicationContext ?: app
         persistWith { sample ->
-            DictationService.diskPool.execute { runCatching { save(appCtx, sample) } }
+            AppExecutors.bgDiskPool.execute { runCatching { save(appCtx, sample) } }
         }
     }
 
@@ -170,9 +170,11 @@ internal object StopTail {
         val ms = (deadline - now).coerceAtLeast(0)
         return minOf(capacity.toLong(), ms * SAMPLE_RATE / 1000).toInt()
     }
-    fun duration(quick: Boolean, quietMs: Long): Long =
+
+    /** Shortens stop tail on quiet endings for all explicit user stops; preserves [FULL_MS] for non-explicit stops. */
+    fun duration(explicit: Boolean, quietMs: Long): Long =
         when {
-            !quick -> FULL_MS
+            !explicit -> FULL_MS
             // Seven quiet 50 ms blocks already cover the end of the last syllable.
             quietMs >= 350 -> 0L
             quietMs >= 150 -> 50L

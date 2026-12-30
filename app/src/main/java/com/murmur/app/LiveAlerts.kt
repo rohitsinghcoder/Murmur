@@ -60,9 +60,11 @@ internal object LiveAlerts {
     fun access(ctx: Context): Access {
         if (Build.VERSION.SDK_INT < 36) return Access.Unsupported
         val nm = ctx.getSystemService(NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled()) return Access.NotificationsOff
+        val channel = nm.getNotificationChannel(CHANNEL)
+        if (channel != null) channelCreated = true
         return when {
-            !nm.areNotificationsEnabled() -> Access.NotificationsOff
-            (nm.getNotificationChannel(CHANNEL)?.importance ?: NotificationManager.IMPORTANCE_DEFAULT)
+            (channel?.importance ?: NotificationManager.IMPORTANCE_DEFAULT)
                 <= NotificationManager.IMPORTANCE_MIN -> Access.ChannelOff
             !runCatching { nm.canPostPromotedNotifications() }.getOrDefault(false) -> Access.PromotionOff
             else -> Access.Ready
@@ -220,7 +222,9 @@ internal object LiveAlerts {
         ctx.getSystemService(NotificationManager::class.java).notify(PREVIEW, notification)
         previewHandler.postDelayed({
             previewActive = false
-            if (promoted(app, PREVIEW)) showConfirmation(app, PREVIEW)
+            AppExecutors.fastWarmPool.execute {
+                if (promoted(app, PREVIEW)) previewHandler.post { showConfirmation(app, PREVIEW) }
+            }
         }, duration)
     }
 }

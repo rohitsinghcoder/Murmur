@@ -148,6 +148,27 @@ object History {
         addResolved(appCtx, text, audioMs, appPackage?.let { appLabel(appCtx, it) }, source)
     }
 
+    /**
+     * Records a finished dictation completely off the caller and main threads so text delivery
+     * ([onText]) never waits on history file loading, PackageManager IPC, or monitor contention.
+     */
+    fun addAsync(
+        ctx: Context,
+        text: String,
+        audioMs: Long,
+        appPackage: String?,
+        source: String? = null,
+        preResolvedAppLabel: String? = null,
+    ) {
+        val appCtx = ctx.applicationContext ?: ctx
+        io.execute {
+            runCatching {
+                val label = preResolvedAppLabel ?: appPackage?.let { appLabel(appCtx, it) }
+                addResolved(appCtx, text, audioMs, label, source)
+            }
+        }
+    }
+
     @Synchronized
     internal fun addResolved(appCtx: Context, text: String, audioMs: Long, appLabel: String?, source: String?) {
         load(appCtx)

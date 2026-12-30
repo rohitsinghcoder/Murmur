@@ -27,7 +27,7 @@ object SpeedTest {
 
     fun run(ctx: Context, wav: File = sample(ctx)): SpeedResult {
         val samples = readWav(wav)
-        val t = Engine.transcriber(ctx)
+        val t = Engine.transcriber(ctx, htpPerfMode = true)
         val backend = t.backend
         val t0 = SystemClock.elapsedRealtime()
         val cpu0 = Process.getElapsedCpuTime()

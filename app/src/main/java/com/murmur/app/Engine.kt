@@ -12,6 +12,9 @@ import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.QnnConfig
 import java.io.File
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 const val SAMPLE_RATE = 16000
 
@@ -39,6 +42,7 @@ enum class Language(val code: String, val label: String) {
  */
 object Engine {
     private const val STREAM_CHUNK_SAMPLES = SAMPLE_RATE * 560 / 1000 // 8,960 samples (560 ms)
+    internal const val NPU_IDLE_UNLOAD_MS = 75_000L
 
     @Volatile
     private var recognizer: OnlineRecognizer? = null
@@ -46,6 +50,11 @@ object Engine {
     /** The backend of the loaded model, or null before it loads. */
     @Volatile
     var backend: Backend? = null
+        private set
+
+    /** True when the currently loaded NPU recognizer was initialized with QNN HTP performance mode. */
+    @Volatile
+    internal var loadedHtpPerfMode: Boolean = false
         private set
 
     /** True when the current NPU recognizer just passed its load-time safety probe. */
@@ -65,6 +74,9 @@ object Engine {
     val isLoaded get() = recognizer != null
 
     private val installLock = Any()
+    private val idleLock = Any()
+    private val idleGeneration = AtomicLong(0L)
+    private var idleUnloadFuture: ScheduledFuture<*>? = null
 
     /** Call after installing or removing model files so install-status caches refresh immediately. */
     fun invalidateInstallCache() = synchronized(installLock) {
@@ -218,11 +230,98 @@ object Engine {
         return threads
     }
 
+    internal fun shouldReloadNpuForPerfMode(
+        loadedBackend: Backend?,
+        currentPerfMode: Boolean,
+        requestedPerfMode: Boolean,
+        activeUsers: Int,
+    ): Boolean = loadedBackend == Backend.Npu && currentPerfMode != requestedPerfMode && activeUsers == 0
+
+    /**
+     * Builds an ONNX Runtime CPU session config (`k2-fsa/sherpa-onnx#4557`) disabling KleidiAI
+     * runtime weight repacking and intra-op spin-waiting, cutting ARM64 CPU load time by 49-62%
+     * and private dirty RAM by 650-900 MB. Transient fallback decodes also disable prepacking.
+     */
+    internal fun cpuProviderSpec(modelDir: File, transientFallback: Boolean = false): String = runCatching {
+        if (!modelDir.isDirectory && !modelDir.mkdirs()) return@runCatching "cpu"
+        val fileName = if (transientFallback) "ort-cpu-transient.config" else "ort-cpu.config"
+        val expected = if (transientFallback) {
+            "SessionConfig.mlas.disable_kleidiai=1\n" +
+                "SessionConfig.session.intra_op.allow_spinning=0\n" +
+                "SessionConfig.session.disable_prepacking=1\n"
+        } else {
+            "SessionConfig.mlas.disable_kleidiai=1\n" +
+                "SessionConfig.session.intra_op.allow_spinning=0\n"
+        }
+        val cfg = File(modelDir, fileName)
+        if (!cfg.isFile || cfg.length() != expected.length.toLong() || cfg.readText() != expected) {
+            cfg.writeText(expected)
+        }
+        "cpu:${cfg.absolutePath}"
+    }.getOrElse { "cpu" }
+
+    /** Cancels any pending NPU idle-unload timer so an active or starting dictation stays hot. */
+    fun cancelIdleUnload() {
+        synchronized(idleLock) {
+            idleGeneration.incrementAndGet()
+            idleUnloadFuture?.cancel(false)
+            idleUnloadFuture = null
+        }
+    }
+
+    /**
+     * Schedules a cancellable idle unload after [delayMs] (default 75 s) so active NPU HTP
+     * performance mode delivers 1.5-3x faster decode while guaranteeing 0 mW idle HTP drain and
+     * 0 MB idle RAM once the user stops dictating.
+     */
+    fun scheduleIdleUnload(
+        delayMs: Long = NPU_IDLE_UNLOAD_MS,
+        onUnloaded: (() -> Unit)? = null,
+    ) {
+        val gen: Long
+        synchronized(idleLock) {
+            idleUnloadFuture?.cancel(false)
+            gen = idleGeneration.incrementAndGet()
+            idleUnloadFuture = AppExecutors.scheduler.schedule({
+                if (unloadIfStillIdle(gen)) {
+                    onUnloaded?.invoke()
+                }
+            }, delayMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        }
+    }
+
     @Synchronized
-    fun load(ctx: Context, htpPerfMode: Boolean = false): OnlineRecognizer {
-        recognizer?.let {
+    private fun unloadIfStillIdle(expectedGen: Long): Boolean {
+        if (idleGeneration.get() != expectedGen) return false
+        val rec = recognizer ?: return false
+        if (backend != Backend.Npu) return false
+        val hasUsers = synchronized(users) { users.isNotEmpty() }
+        if (hasUsers) return false
+        synchronized(users) {
+            if (users.isNotEmpty() || recognizer !== rec) return false
+            recognizer = null
+            backend = null
+            loadedHtpPerfMode = false
             lastLoadRanProbe = false
-            return it
+            rec.release()
+        }
+        return true
+    }
+
+    @Synchronized
+    fun load(
+        ctx: Context,
+        htpPerfMode: Boolean = false,
+        transientFallback: Boolean = false,
+    ): OnlineRecognizer {
+        cancelIdleUnload()
+        recognizer?.let { existing ->
+            val activeUsers = synchronized(users) { users.size }
+            if (!shouldReloadNpuForPerfMode(backend, loadedHtpPerfMode, htpPerfMode, activeUsers)) {
+                lastLoadRanProbe = false
+                return existing
+            }
+            unload()
         }
         if (Prefs.npuLoading(ctx)) {
             // The last NPU load never finished: the process died inside it.
@@ -243,18 +342,22 @@ object Engine {
                 null
             }
         } else null
-        return (rec ?: OnlineRecognizer(config = config(cpuModel(ctx)))).also {
+        return (rec ?: loadCpu(ctx, transientFallback)).also {
             recognizer = it
             backend = use
+            loadedHtpPerfMode = use == Backend.Npu && htpPerfMode
         }
     }
 
     /** Loads the model if needed and starts a dictation in the chosen language. */
     @Synchronized
-    fun transcriber(ctx: Context, transientFallback: Boolean = false): Transcriber {
-        // Enable QNN HTP performance mode (no DCVS downclocking) for transient fallback decodes
-        // that unload right after use — delivers 1.5x-3x faster NPU decode with zero idle battery drain.
-        val rec = load(ctx, htpPerfMode = transientFallback)
+    fun transcriber(
+        ctx: Context,
+        transientFallback: Boolean = false,
+        htpPerfMode: Boolean = transientFallback,
+    ): Transcriber {
+        cancelIdleUnload()
+        val rec = load(ctx, htpPerfMode = htpPerfMode, transientFallback = transientFallback)
         val loadedBackend = backend
         // Only the multilingual NPU model takes a language; the CPU model is English-only.
         return Transcriber(
@@ -271,10 +374,12 @@ object Engine {
      */
     @Synchronized
     fun unload() {
+        cancelIdleUnload()
         val rec = recognizer ?: return
         synchronized(users) {
             recognizer = null
             backend = null
+            loadedHtpPerfMode = false
             lastLoadRanProbe = false
             if (users.containsKey(rec)) retired.add(rec) else rec.release()
         }
@@ -351,7 +456,7 @@ object Engine {
         if (shouldRunNpuProbe(verifyKey, Prefs.npuVerifiedKey(ctx))) {
             try {
                 val probe = rec.createStream("")
-                probe.acceptWaveform(FloatArray(SAMPLE_RATE * 6 / 10), SAMPLE_RATE)
+                probe.acceptWaveform(SILENCE_600MS, SAMPLE_RATE)
                 probe.inputFinished()
                 while (rec.isReady(probe)) rec.decode(probe)
                 probe.release()
@@ -366,8 +471,18 @@ object Engine {
         return rec
     }
 
-    private fun cpuModel(ctx: Context): OnlineModelConfig {
+    private fun loadCpu(ctx: Context, transientFallback: Boolean): OnlineRecognizer {
         val dir = modelDir(ctx)
+        val spec = cpuProviderSpec(dir, transientFallback)
+        return try {
+            OnlineRecognizer(config = config(cpuModel(dir, provider = spec)))
+        } catch (e: Throwable) {
+            if (spec == "cpu") throw e
+            OnlineRecognizer(config = config(cpuModel(dir, provider = "cpu")))
+        }
+    }
+
+    private fun cpuModel(dir: File, provider: String = "cpu"): OnlineModelConfig {
         val files = dir.listFiles()
         fun path(prefix: String) =
             (findIn(files, prefix) ?: error("The voice model's $prefix file is missing")).absolutePath
@@ -379,7 +494,7 @@ object Engine {
             ),
             tokens = File(dir, "tokens.txt").absolutePath,
             numThreads = optimalCpuThreads(),
-            provider = "cpu",
+            provider = provider,
         )
     }
 

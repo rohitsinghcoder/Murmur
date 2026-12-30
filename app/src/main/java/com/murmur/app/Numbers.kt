@@ -220,6 +220,34 @@ object Numbers {
     private fun hyphenWordAt(text: String, i: Int) = text.getOrNull(i) == '-' && text.getOrNull(i + 1)?.isLetter() == true
 
     /**
+     * Words that can trigger digit formatting for an isolated 0..9 word (percent, currency,
+     * AM/PM meridiem, or keepsDigits like o'clock/lakhs/crores).
+     */
+    private fun isIsolatedDigitSuffixWord(s: String, start: Int, end: Int): Boolean {
+        val len = end - start
+        if (len !in 1..7) return false
+        return when (s[start].code or 0x20) {
+            'a'.code -> len == 1 || (len == 2 && (s[start + 1].code or 0x20) == 'm'.code)
+            'p'.code -> len == 1 ||
+                (len == 2 && (s[start + 1].code or 0x20) == 'm'.code) ||
+                (len == 3 && s.regionMatches(start, "per", 0, 3, true)) ||
+                (len == 7 && s.regionMatches(start, "percent", 0, 7, true))
+            'd'.code -> (len == 6 && s.regionMatches(start, "dollar", 0, 6, true)) ||
+                (len == 7 && s.regionMatches(start, "dollars", 0, 7, true))
+            'r'.code -> (len == 5 && s.regionMatches(start, "rupee", 0, 5, true)) ||
+                (len == 6 && s.regionMatches(start, "rupees", 0, 6, true))
+            'e'.code -> (len == 4 && s.regionMatches(start, "euro", 0, 4, true)) ||
+                (len == 5 && s.regionMatches(start, "euros", 0, 5, true))
+            'l'.code -> (len == 4 && s.regionMatches(start, "lakh", 0, 4, true)) ||
+                (len == 5 && s.regionMatches(start, "lakhs", 0, 5, true))
+            'c'.code -> (len == 5 && s.regionMatches(start, "crore", 0, 5, true)) ||
+                (len == 6 && s.regionMatches(start, "crores", 0, 6, true))
+            'o'.code -> len == 7 && s.regionMatches(start, "o'clock", 0, 7, true)
+            else -> false
+        }
+    }
+
+    /**
      * [live] text is still being spoken: a number at its very end may still grow ("one
      * hundred" → "one hundred twenty five"), so it stays words until something follows it.
      * Otherwise the live text would flick through 100, 120, 125 on the way.
@@ -246,7 +274,29 @@ object Numbers {
             while (scan < len && isWordChar(text[scan])) scan++
             val wEnd = scan
 
-            if (wStart < pos || smallValue(text, wStart, wEnd) < 0) continue
+            if (wStart < pos) continue
+            val firstVal = smallValue(text, wStart, wEnd)
+            if (firstVal < 0) continue
+
+            // Fast-skip isolated 0..9 words ("one thing", "two of them", "around five.") with
+            // zero allocations when not followed by another number word or unit/time suffix.
+            if (firstVal < 10) {
+                if (wEnd >= len) continue
+                val nextCh = text[wEnd]
+                if (nextCh != ' ' && nextCh != '\t' && nextCh != '-') continue
+                var k = wEnd
+                while (k < len && !isWordChar(text[k])) k++
+                if (k >= len || !isJoinerSpan(text, wEnd, k)) continue
+                val nwStart = k
+                k++
+                while (k < len && isWordChar(text[k])) k++
+                val nwEnd = k
+                if (!isNumberWordSpan(text, nwStart, nwEnd) &&
+                    !isIsolatedDigitSuffixWord(text, nwStart, nwEnd)
+                ) {
+                    continue
+                }
+            }
 
             // Lazily allocate scratch arrays on the first spoken number word.
             var starts = runStarts ?: IntArray(16).also { runStarts = it }

@@ -51,7 +51,7 @@ class BenchmarkReceiver : BroadcastReceiver() {
         Prefs.setUseNpu(ctx, backend == Backend.Npu)
         Engine.unload()
         val t0 = SystemClock.elapsedRealtime()
-        Engine.load(ctx)
+        Engine.load(ctx, htpPerfMode = backend == Backend.Npu)
         val loadMs = SystemClock.elapsedRealtime() - t0
         if (Engine.backend != backend) {
             Log.i(TAG, "$backend: not available (loaded ${Engine.backend})")

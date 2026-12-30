@@ -62,6 +62,7 @@ object Cleanup {
 
     internal fun isMissingInputReply(text: String): Boolean {
         if (text.length !in 20..256) return false
+        if (text.indexOf("text", ignoreCase = true) < 0) return false
         val normalized = text.trim { it.isWhitespace() || it in "\"“”" }
             .lowercase().replace('’', '\'').replace(replySeparator, " ").trim()
         return missingInputReply.matches(normalized)

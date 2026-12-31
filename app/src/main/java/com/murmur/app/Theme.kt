@@ -211,6 +211,48 @@ object Prefs {
     fun setCleanupStyle(ctx: Context, style: CleanupStyle) =
         prefs(ctx).edit { putString("cleanup_style", style.name) }
 
+    fun burstNpu(ctx: Context) = prefs(ctx).getBoolean("burst_npu", false)
+
+    fun setBurstNpu(ctx: Context, on: Boolean) =
+        prefs(ctx).edit { putBoolean("burst_npu", on) }
+
+    fun saveKeyboard(ctx: Context) = prefs(ctx).getBoolean("keyboard_save", true)
+
+    fun setSaveKeyboard(ctx: Context, enabled: Boolean) =
+        prefs(ctx).edit { putBoolean("keyboard_save", enabled) }
+
+    fun stayOpen(ctx: Context) = prefs(ctx).getBoolean("keyboard_stay", false)
+
+    fun setStayOpen(ctx: Context, enabled: Boolean) =
+        prefs(ctx).edit { putBoolean("keyboard_stay", enabled) }
+
+    internal fun appStyle(ctx: Context, pkg: String?): AppStyle {
+        val stored = pkg?.let { prefs(ctx).getString("style.$it", null) }
+        return AppStyle.entries.find { it.name == stored } ?: AppStyle.Default
+    }
+
+    internal fun appLanguage(ctx: Context, pkg: String?): Language? {
+        val code = pkg?.let { prefs(ctx).getString("lang.$it", null) }
+        return Language.entries.find { it.code == code }
+    }
+
+    internal fun setAppStyle(ctx: Context, pkg: String, style: AppStyle) =
+        prefs(ctx).edit { putString("style.$pkg", style.name.takeUnless { style == AppStyle.Default }) }
+
+    internal fun setAppLanguage(ctx: Context, pkg: String, lang: Language?) =
+        prefs(ctx).edit { putString("lang.$pkg", lang?.code) }
+
+    internal fun profile(ctx: Context, pkg: String?): WritingProfile {
+        val style = appStyle(ctx, pkg)
+        return WritingProfile(appLanguage(ctx, pkg) ?: language(ctx), style, style.cleanup(cleanupStyle(ctx)))
+    }
+
+    fun clearProfiles(ctx: Context) {
+        val store = prefs(ctx)
+        val keys = store.all.keys.filter { it.startsWith("style.") || it.startsWith("lang.") }
+        store.edit { keys.forEach { remove(it) } }
+    }
+
     fun cloudModel(ctx: Context): CloudModel =
         prefs(ctx).getString("cloud_model", null)
             ?.let { name -> CloudModel.entries.firstOrNull { it.name == name } }

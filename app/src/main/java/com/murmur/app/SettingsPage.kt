@@ -58,6 +58,9 @@ internal fun SettingsPage(
     var model by remember { mutableStateOf(Prefs.cloudModel(ctx)) }
     var adapt by remember { mutableStateOf(Prefs.autoAdaptTone(ctx)) }
     var npu by remember { mutableStateOf(Prefs.useNpu(ctx)) }
+    var saveKeyboard by remember { mutableStateOf(Prefs.saveKeyboard(ctx)) }
+    var stayOpen by remember { mutableStateOf(Prefs.stayOpen(ctx)) }
+    var burstNpu by remember { mutableStateOf(Prefs.burstNpu(ctx)) }
     var micHaptics by remember { mutableStateOf(Prefs.micHaptics(ctx)) }
     var keyDialog by remember { mutableStateOf(false) }
     val keyRev by Prefs.keyRevision.collectAsState()
@@ -134,6 +137,12 @@ internal fun SettingsPage(
                     }
                     Text("Spoken language", fontWeight = FontWeight.SemiBold)
                     Choices(Language.entries, language, { it.label }) { language = it; Prefs.setLanguage(ctx, it) }
+                    if (language == Language.Hinglish) {
+                        Caption("Hinglish uses Hindi recognition and writes Hindi in Roman letters. Check names and spellings.")
+                    }
+                    if (language.requiresMultilingual && (!npuInstalled || (!npu && cpuInstalled))) {
+                        Caption("The English CPU model can’t recognize ${language.label}. Offline recordings are kept for retry when possible.")
+                    }
                 }
             }
             item {
@@ -189,7 +198,24 @@ internal fun SettingsPage(
                         }) { Text("Add Quick Dictate tile") }
                     } else Caption("Add Quick Dictate from Quick Settings → Edit.")
                     HorizontalDivider()
-                    Caption("For direct insertion, enable Murmur Voice and choose it when a keyboard is visible. Murmur returns to your previous keyboard when you finish.")
+                    Text("Murmur Voice", fontWeight = FontWeight.SemiBold)
+                    Caption("Tap Dictate or hold until the mic starts and release to finish. Slide left off the button to cancel a hold.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Keep voice keyboard open", Modifier.weight(1f))
+                        Switch(stayOpen, { stayOpen = it; Prefs.setStayOpen(ctx, it) })
+                    }
+                    Caption(if (stayOpen) "Dictate again, undo, or tap Select last and then Edit to revise by voice."
+                        else "Return to your previous keyboard after each dictation.")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Save keyboard history and retries", Modifier.weight(1f))
+                        Switch(saveKeyboard, { saveKeyboard = it; Prefs.setSaveKeyboard(ctx, it) })
+                    }
+                    if (!saveKeyboard) Caption("Keyboard results and failed recordings won’t be saved. Cloud processing, Quick Dictate and existing history are unchanged.")
+                    Caption("Tap language or style on the keyboard to cycle settings for that app. ↳ follows the main language. Chat drops the final period in short messages.")
+                    TextButton(onClick = {
+                        Prefs.clearProfiles(ctx)
+                        Toast.makeText(ctx, "Per-app settings reset", Toast.LENGTH_SHORT).show()
+                    }) { Text("Reset per-app settings") }
                     TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }) {
                         Text(if (keyboard) "Manage keyboards" else "Enable Murmur Voice")
                     }
@@ -214,6 +240,18 @@ internal fun SettingsPage(
             }
             item {
                 Panel {
+                    if (npuInstalled) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("NPU performance mode", Modifier.weight(1f))
+                            Switch(burstNpu, {
+                                burstNpu = it
+                                Prefs.setBurstNpu(ctx, it)
+                                DictationService.instance?.reloadModel()
+                            })
+                        }
+                        Caption("May use more battery. Murmur releases the model after 90 seconds of inactivity.")
+                        HorizontalDivider()
+                    }
                     Text("Local data & permissions", fontWeight = FontWeight.SemiBold)
                     Caption("History is stored locally. Cloud providers receive dictionary hints. Up to five failed recordings are cached for manual retry. New clips are encrypted. The oldest is replaced when full.")
                     Caption("Snap Key timings and outcomes stay on this device for 90 days. These diagnostics contain no audio or text.")

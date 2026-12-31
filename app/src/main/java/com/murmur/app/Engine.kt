@@ -25,7 +25,12 @@ enum class Backend(val label: String) {
 enum class Language(val code: String, val label: String) {
     English("en", "English"),
     Hindi("hi", "Hindi"),
-    Auto("auto", "Auto-detect"),
+    Hinglish("hinglish", "Hinglish"),
+    Auto("auto", "Auto-detect");
+
+    val requiresMultilingual get() = this == Hindi || this == Hinglish
+    val recognitionCode get() = if (this == Hinglish) "hi" else code
+    fun supports(backend: Backend?) = backend == Backend.Npu || (backend == Backend.Cpu && !requiresMultilingual)
 }
 
 /**
@@ -182,6 +187,9 @@ object Engine {
         else -> null
     }
 
+    fun supports(ctx: Context, language: Language) =
+        language.supports(backend ?: preferredBackend(ctx))
+
     /** The backend [load] will use. */
     fun preferredBackend(ctx: Context): Backend? =
         preferredBackend(
@@ -251,15 +259,17 @@ object Engine {
 
     /** Loads the model if needed and starts a dictation in the chosen language. */
     @Synchronized
-    fun transcriber(ctx: Context, transientFallback: Boolean = false): Transcriber {
+    fun transcriber(
+        ctx: Context, transientFallback: Boolean = false, language: Language = Prefs.language(ctx),
+    ): Transcriber {
         // Enable QNN HTP performance mode (no DCVS downclocking) for transient fallback decodes
         // that unload right after use — delivers 1.5x-3x faster NPU decode with zero idle battery drain.
-        val rec = load(ctx, htpPerfMode = transientFallback)
+        val rec = load(ctx, htpPerfMode = transientFallback || Prefs.burstNpu(ctx))
         val loadedBackend = backend
         // Only the multilingual NPU model takes a language; the CPU model is English-only.
         return Transcriber(
             rec = rec,
-            language = Prefs.language(ctx).code.takeIf { loadedBackend == Backend.Npu },
+            language = language.recognitionCode.takeIf { loadedBackend == Backend.Npu },
             backend = loadedBackend,
         )
     }

@@ -440,7 +440,7 @@ object GroqClient {
             .addFormDataPart("response_format", "json")
             .addFormDataPart("temperature", "0")
             .apply {
-                if (language != Language.Auto) addFormDataPart("language", language.code)
+                if (language != Language.Auto) addFormDataPart("language", language.recognitionCode)
                 if (prompt.isNotBlank()) addFormDataPart("prompt", prompt)
             }
             .build()
@@ -756,7 +756,9 @@ object GroqClient {
             )
             CleanupStyle.Exact -> Unit
         }
-        if (language == Language.Hindi) {
+        if (language == Language.Hinglish) {
+            sb.append("- Write mixed Hindi and English in everyday Roman Hinglish. Preserve code-switching and names. Do not translate.\n")
+        } else if (language == Language.Hindi) {
             sb.append("- Keep Hindi/Hinglish in the same script spoken; do not translate.\n")
         } else if (language == Language.Auto) {
             sb.append("- Keep the speaker's language(s); do not translate.\n")
@@ -826,7 +828,9 @@ object GroqClient {
                 "explanations, preambles, or surrounding quotes.\n" +
                 "If the instruction is just replacement dictation rather than an edit command, output the cleaned dictation.\n"
         )
-        if (language == Language.Hindi) {
+        if (language == Language.Hinglish) {
+            sb.append("Preserve mixed Roman Hindi and English unless instructed otherwise.\n")
+        } else if (language == Language.Hindi) {
             sb.append("Keep Hindi/Hinglish unless the instruction explicitly asks to translate.\n")
         }
         if (!appName.isNullOrBlank()) sb.append("Active app: $appName\n")

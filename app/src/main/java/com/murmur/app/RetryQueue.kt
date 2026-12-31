@@ -41,11 +41,12 @@ internal object RetryQueue {
     @Synchronized
     fun save(
         cache: File, prepared: AudioEncoder.PreparedAudio, ms: Long, pkg: String?, language: Language,
+        cancelled: () -> Boolean = { false },
         wrap: (SecretKey) -> String = { key ->
             checkNotNull(SecurePrefs.encrypt(Base64.getEncoder().encodeToString(key.encoded)))
         },
     ): Boolean {
-        if (ms < 500 || prepared.samples.size < SAMPLE_RATE / 2) return false
+        if (cancelled() || ms < 500 || prepared.samples.size < SAMPLE_RATE / 2) return false
         val dir = folder(cache)
         val name = "${System.currentTimeMillis()}-$ms-${language.code}-${UUID.randomUUID()}.clip"
         val temp = File(dir, "$name.tmp")
@@ -62,11 +63,13 @@ internal object RetryQueue {
                 out.write(cipher.iv)
                 val app = pkg.orEmpty().toByteArray()
                 out.writeInt(app.size)
-                cipher.update(app)?.let(out::write)
+                cipher.updateAAD(app.size.toString().toByteArray())
+                if (app.isNotEmpty()) cipher.update(app)?.let(out::write)
                 out.write(cipher.doFinal(AudioEncoder.encodeWav(prepared.samples)))
                 out.flush()
                 file.fd.sync()
             }
+            check(!cancelled())
             Files.move(temp.toPath(), File(dir, name).toPath(), StandardCopyOption.ATOMIC_MOVE)
             // Never evict a previous recording until its successor is durable.
             list(cache).filter { it.id != name }.drop(LIMIT - 1).forEach { remove(cache, it) }
@@ -94,6 +97,7 @@ internal object RetryQueue {
             cipher.updateAAD(clip.id.toByteArray())
             val size = input.readInt()
             require(size in 0..4096)
+            cipher.updateAAD(size.toString().toByteArray())
             val bytes = cipher.doFinal(input.readBytes())
             require(bytes.size > size + 44 && String(bytes, size, 4, Charsets.US_ASCII) == "RIFF")
             RetryAudio(bytes.copyOfRange(size, bytes.size), String(bytes, 0, size, Charsets.UTF_8).ifBlank { null })

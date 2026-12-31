@@ -505,6 +505,15 @@ object PersonalMemory {
         return learned
     }
 
+    /** Undo just this learning operation. Later dictionary edits always win. */
+    @Synchronized
+    internal fun undoLearning(ctx: Context, before: MemorySnapshot, learned: MemorySnapshot): Boolean {
+        if (_snapshot.value !== learned) return false
+        _snapshot.value = before
+        save(ctx)
+        return true
+    }
+
     private data class MutateResult(val mutated: Boolean, val changed: Boolean)
 
     private fun mutateVocabList(
@@ -518,6 +527,7 @@ object PersonalMemory {
         val existingIdx = updated.indexOfFirst { it.word.equals(word, ignoreCase = true) }
         return if (existingIdx >= 0) {
             val prev = updated[existingIdx]
+            if (autoLearned && !prev.autoLearned && word != prev.word) return false
             updated[existingIdx] = prev.copy(
                 word = word,
                 autoLearned = prev.autoLearned && autoLearned,
@@ -547,6 +557,9 @@ object PersonalMemory {
         val existingIdx = updatedCorr.indexOfFirst { it.wrong.equals(wrong, ignoreCase = true) }
         val changed = if (existingIdx >= 0) {
             val prev = updatedCorr[existingIdx]
+            if (autoLearned && !prev.autoLearned && prev.right != right) {
+                return MutateResult(mutated = false, changed = false)
+            }
             updatedCorr[existingIdx] = prev.copy(
                 wrong = wrong,
                 right = right,

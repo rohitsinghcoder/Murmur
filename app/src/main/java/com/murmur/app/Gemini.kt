@@ -204,7 +204,7 @@ internal object Gemini {
     fun options(language: Language, smart: Boolean, terms: List<String>, selection: String? = null) =
         JSONObject().apply {
             put("mode", if (smart) "SMART" else "VERBATIM")
-            if (language != Language.Auto) put("languageCodes", JSONArray(listOf(language.code + "-IN")))
+            if (language != Language.Auto) put("languageCodes", JSONArray(listOf(language.recognitionCode + "-IN")))
             if (terms.isNotEmpty()) put("customVocabulary", JSONArray(terms.take(1000)))
             if (smart && !selection.isNullOrBlank()) {
                 check(!isOversizedSourceText(selection)) {

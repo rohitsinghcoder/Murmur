@@ -11,6 +11,8 @@ import android.inputmethodservice.InputMethodService
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.MotionEvent
+import android.view.inputmethod.InputConnection
 import android.view.WindowInsets
 import android.os.Build
 import android.provider.Settings
@@ -105,12 +107,22 @@ internal class KeyboardSessionGuard {
     }
 }
 
+internal data class LastInsertion(val start: Int, val text: String) {
+    val end get() = start + text.length
+    fun atCursor(left: Int, right: Int) = start >= 0 && left == end && right == end
+    fun matches(left: Int, right: Int, preceding: CharSequence?) =
+        atCursor(left, right) && text.isNotEmpty() && preceding?.toString() == text
+}
+
 internal class KeyboardViews(
     val root: LinearLayout,
     val status: TextView,
     val meter: VoiceWaveView,
     val mic: Button,
     val secondary: Button,
+    val language: Button,
+    val style: Button,
+    val undo: Button,
 )
 
 internal fun buildKeyboardPanel(
@@ -189,7 +201,19 @@ internal fun buildKeyboardPanel(
     panel.addView(actions, LinearLayout.LayoutParams(-1, dp(52)).apply {
         topMargin = dp(if (landscape) 4 else 10)
     })
-    return KeyboardViews(panel, status, meter, mic, secondary)
+    val language = button("Language") {}
+    val style = button("Style") {}
+    val undo = button("Undo") {}
+    val tools = LinearLayout(ctx).apply {
+        gravity = Gravity.CENTER
+        for (key in listOf(language, style, undo)) {
+            key.setTextColor(accent)
+            key.maxLines = 1
+            addView(key, LinearLayout.LayoutParams(0, -1, 1f))
+        }
+    }
+    panel.addView(tools, LinearLayout.LayoutParams(-1, dp(48)))
+    return KeyboardViews(panel, status, meter, mic, secondary, language, style, undo)
 }
 
 class MurmurKeyboard : InputMethodService() {
@@ -205,6 +229,73 @@ class MurmurKeyboard : InputMethodService() {
     private lateinit var secondary: Button
     private lateinit var meter: VoiceWaveView
     private var returning = false
+    private lateinit var tools: KeyboardViews
+    private var last: LastInsertion? = null
+    private var lastConnection: InputConnection? = null
+    private var lastPackage: String? = null
+    private var stay = false
+    private var holding = false
+    private var releasePending = false
+
+    private fun forgetLast() {
+        last = null
+        lastConnection = null
+        lastPackage = null
+    }
+
+    private fun useLast(select: Boolean) {
+        val insertion = last ?: return
+        val connection = currentInputConnection ?: return
+        if (blocked() || connection !== lastConnection || currentInputEditorInfo?.packageName != lastPackage ||
+            Murmur.state.value.phase.isActive || pending?.isActive == true) return
+        val before = runCatching { connection.getTextBeforeCursor(insertion.text.length, 0) }.getOrNull()
+        forgetLast()
+        val ok = insertion.matches(guard.selStart, guard.selEnd, before) && runCatching {
+            if (select) connection.setSelection(insertion.start, insertion.end)
+            else connection.deleteSurroundingText(insertion.text.length, 0)
+        }.getOrDefault(false)
+        if (!ok) Toast.makeText(this, "Text changed or unavailable", Toast.LENGTH_SHORT).show()
+        render(Murmur.state.value)
+    }
+
+    private fun changeProfile(language: Boolean) {
+        val pkg = currentInputEditorInfo?.packageName ?: return
+        if (blocked() || pending?.isActive == true || Murmur.state.value.phase.isActive) return
+        if (language) {
+            val values = listOf(null) + Language.entries
+            val index = values.indexOf(Prefs.appLanguage(this, pkg))
+            Prefs.setAppLanguage(this, pkg, values[(index + 1) % values.size])
+        } else {
+            val styles = AppStyle.entries
+            val index = Prefs.appStyle(this, pkg).ordinal
+            Prefs.setAppStyle(this, pkg, styles[(index + 1) % styles.size])
+        }
+        render(Murmur.state.value)
+        Toast.makeText(this, "Saved for this app", Toast.LENGTH_SHORT).show()
+    }
+
+    // Long press starts capture. A quick tap remains a normal accessible click.
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun installHoldGesture() {
+        mic.setOnLongClickListener {
+            if (owner || blocked() || Murmur.state.value.phase.isActive) return@setOnLongClickListener false
+            holding = true
+            tap()
+            true
+        }
+        mic.setOnTouchListener { _, event ->
+            if (holding) when (event.actionMasked) {
+                MotionEvent.ACTION_UP -> {
+                    holding = false
+                    if (owner) DictationService.instance?.finish()
+                    else if (pending?.isActive == true) releasePending = true
+                }
+                MotionEvent.ACTION_CANCEL -> abandon()
+                MotionEvent.ACTION_MOVE -> if (event.x < -32 * resources.displayMetrics.density) abandon()
+            }
+            false
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -238,16 +329,22 @@ class MurmurKeyboard : InputMethodService() {
                 if (owner || pending?.isActive == true) {
                     abandon()
                     previous()
-                } else if (!blocked() && guard.selStart != guard.selEnd && Prefs.useCloud(this)) tap(true)
+                } else if (last != null && guard.selStart == guard.selEnd) useLast(select = true)
+                else if (!blocked() && guard.selStart != guard.selEnd && Prefs.useCloud(this)) tap(true)
                 else Toast.makeText(this, "Select text and enable a cloud provider to edit", Toast.LENGTH_SHORT).show()
             },
             onKeyboard = { abandon(); previous() },
             onApp = { openApp() },
         )
+        tools = views
+        views.language.setOnClickListener { changeProfile(true) }
+        views.style.setOnClickListener { changeProfile(false) }
+        views.undo.setOnClickListener { useLast(select = false) }
         status = views.status
         meter = views.meter
         mic = views.mic
         secondary = views.secondary
+        installHoldGesture()
         return views.root
     }
 
@@ -268,6 +365,7 @@ class MurmurKeyboard : InputMethodService() {
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         returning = false
+        stay = Prefs.stayOpen(this)
         providerLabel = Prefs.provider(this).label
         abandon()
         guard.startField(info.initialSelStart, info.initialSelEnd)
@@ -294,9 +392,26 @@ class MurmurKeyboard : InputMethodService() {
         if (!state.phase.isActive) owner = false
         val busy = state.phase.isActive || pending?.isActive == true
         val protected = blocked()
-        mic.isEnabled = !protected && (!busy || (owner && state.phase == Phase.Listening))
+        mic.isEnabled = !protected && (!busy || holding || (owner && state.phase == Phase.Listening))
         val cancellable = owner || pending?.isActive == true
-        val actionLabel = if (cancellable) "Cancel" else "Edit"
+        val pkg = currentInputEditorInfo?.packageName
+        val canUndo = !protected && !busy && last?.atCursor(guard.selStart, guard.selEnd) == true
+        val actionLabel = when {
+            cancellable -> "Cancel"
+            canUndo -> "Select last"
+            else -> "Edit"
+        }
+        tools.undo.isEnabled = canUndo
+        tools.undo.alpha = if (canUndo) 1f else .38f
+        for (key in listOf(tools.language, tools.style)) {
+            key.isEnabled = !protected && !busy
+            key.alpha = if (key.isEnabled) 1f else .5f
+        }
+        val lang = if (protected) "Language" else Prefs.appLanguage(this, pkg)?.label
+            ?: "↳ " + Prefs.language(this).label
+        val style = if (protected) "Style" else Prefs.appStyle(this, pkg).label
+        if (tools.language.text != lang) tools.language.text = lang
+        if (tools.style.text != style) tools.style.text = style
         if (secondary.text != actionLabel) secondary.text = actionLabel
         meter.update(owner && state.phase == Phase.Listening, Murmur.audioLevel.value)
         mic.alpha = if (mic.isEnabled) 1f else .58f
@@ -314,7 +429,8 @@ class MurmurKeyboard : InputMethodService() {
             owner && state.phase == Phase.Listening -> "Listening…"
             state.error != null -> state.error
             busy -> "Preparing your dictation…"
-            else -> "Murmur Voice  ·  " + providerLabel.ifEmpty { Prefs.provider(this).label }
+            else -> "Murmur Voice  ·  " + providerLabel.ifEmpty { Prefs.provider(this).label } +
+                if (Prefs.saveKeyboard(this)) "" else "  ·  History off"
         }
         if (status.text != hint) status.text = hint
     }
@@ -336,6 +452,11 @@ class MurmurKeyboard : InputMethodService() {
                     .phase == Phase.Ready
             }
             if (ready != true) { openApp(); return@launch }
+            if (releasePending) {
+                releasePending = false
+                Toast.makeText(this@MurmurKeyboard, "Hold until the microphone is ready", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             val startProtected = blocked()
             val startSameConn = currentInputConnection === connection
             val startPkg = currentInputEditorInfo?.packageName
@@ -352,6 +473,7 @@ class MurmurKeyboard : InputMethodService() {
             )
             if (edit && selected == null) return@launch
             if (edit && !isEditableSelectionAllowed(Prefs.provider(this@MurmurKeyboard), selected)) return@launch
+            forgetLast()
             owner = true
             if (DictationService.instance?.listen(appPackage = pkg, selectedText = selected) { text ->
                     if (!guard.canCommit(
@@ -366,11 +488,21 @@ class MurmurKeyboard : InputMethodService() {
                         )
                     ) return@listen
                     val insertion = if (edit) text else fitAtCursor(connection, text)
+                    val start = guard.selStart
+                    val collapsed = start >= 0 && start == guard.selEnd
                     owner = false
-                    if (!connection.commitText(insertion, 1)) {
-                        Toast.makeText(this@MurmurKeyboard, "Saved in Murmur History", Toast.LENGTH_SHORT).show()
+                    val committed = runCatching { connection.commitText(insertion, 1) }.getOrDefault(false)
+                    if (!committed) {
+                        val message = if (Prefs.saveKeyboard(this@MurmurKeyboard)) "Check Murmur History"
+                            else "Couldn’t insert. Keyboard history is off."
+                        Toast.makeText(this@MurmurKeyboard, message, Toast.LENGTH_SHORT).show()
+                    } else if (stay && !edit && collapsed && insertion.length in 1..2048 &&
+                        currentInputConnection === connection && !blocked() && guard.generation == token) {
+                        last = LastInsertion(start, insertion)
+                        lastConnection = connection
+                        lastPackage = pkg
                     }
-                    previous()
+                    if (!stay) previous()
                 } != true) owner = false
         }
         pending?.invokeOnCompletion { if (token == guard.generation) render(Murmur.state.value) }
@@ -399,11 +531,16 @@ class MurmurKeyboard : InputMethodService() {
                                    candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         if (guard.updateSelection(newSelStart, newSelEnd)) {
-            abandon()
+            val keep = last?.atCursor(newSelStart, newSelEnd) == true && !blocked() &&
+                currentInputConnection === lastConnection && currentInputEditorInfo?.packageName == lastPackage
+            abandon(keepInsertion = keep)
         }
     }
 
-    private fun abandon() {
+    private fun abandon(keepInsertion: Boolean = false) {
+        if (!keepInsertion) forgetLast()
+        holding = false
+        releasePending = false
         guard.invalidate()
         pending?.cancel()
         pending = null

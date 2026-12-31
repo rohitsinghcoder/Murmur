@@ -2,7 +2,7 @@
 
 Fast AI dictation for Android with **Gboard kept as default**, **zero Accessibility service**, **no root**, and **no permanent debugging** (compatible with banking/payment apps like Google Pay, Axis Bank, and IRCTC).
 
-- **Main app (`com.murmur.app.beta`, `3.0-beta.32`):** Gemini Transcribe 1 (Smart / Live) primary, Groq Whisper secondary, optional offline Snapdragon SM8850 NPU / CPU Nemotron fallback (`sherpa-onnx 2.0.2`), Quick Dictate native Live Alerts + optional Murmur pill, Quick Settings tile, optional start/stop haptics, and Murmur Voice keyboard. Never requests `READ_LOGS`, `SYSTEM_ALERT_WINDOW`, or Accessibility.
+- **Main app (`com.murmur.app.beta`, `3.0-beta.33`):** Gemini Transcribe 1 (Smart / Live) primary, Groq Whisper secondary, optional offline Snapdragon SM8850 NPU / CPU Nemotron fallback (`sherpa-onnx 2.0.2`), Quick Dictate native Live Alerts + optional Murmur pill, Quick Settings tile, optional start/stop haptics, and Murmur Voice keyboard. Never requests `READ_LOGS`, `SYSTEM_ALERT_WINDOW`, or Accessibility.
 - **Optional companion (`com.murmur.snap`, "Murmur Key" `1.4-beta`):** Offline OnePlus 15 Plus Key / Snap Key detector (`KEYCODE_ACTION_BUTTON_CLICK`, `scanCode=735`). Has **no** `INTERNET` or `RECORD_AUDIO` permission. Paired via signature-level permission `com.murmur.app.beta.permission.SNAP`.
 
 ## Build & Sign (Windows PowerShell)

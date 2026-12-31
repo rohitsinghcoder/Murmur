@@ -101,8 +101,18 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
     fun copy(d: Dictation) { copyText(ctx, d.text) }
     fun edit(d: Dictation, text: String) {
         History.updateText(ctx, d.id, text)
+        if (autoLearn) PersonalMemory.load(ctx)
+        val before = PersonalMemory.snapshot.value
         val learned = if (autoLearn) PersonalMemory.learnFromEdit(ctx, d.text, text) else emptyList()
-        notify(if (learned.isEmpty()) "Saved" else "Learned " + learned.joinToString { it.display })
+        if (learned.isEmpty()) return notify("Saved")
+        val after = PersonalMemory.snapshot.value
+        scope.launch {
+            val message = "Learned " + learned.joinToString(limit = 2) { it.display }
+            if (snackbar.showSnackbar(message, "Undo learning", duration = SnackbarDuration.Long) ==
+                SnackbarResult.ActionPerformed && !PersonalMemory.undoLearning(ctx, before, after)) {
+                notify("Dictionary has changed. Review it in Dictionary.")
+            }
+        }
     }
     fun delete(d: Dictation) {
         History.delete(ctx, d.id)

@@ -1,12 +1,22 @@
 # Murmur Beta for Android
 
-[Download Murmur Beta 32 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.32) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
+[Download Murmur Beta 33 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.33) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
 
-Dictate into a text field with the voice keyboard or use Quick Dictate to copy a transcript. The signed APK supports arm64 Android 10+, English offline recognition on the CPU, Gemini and Groq. It uses the separate package `com.murmur.app.beta`. The optional Snapdragon QNN runtime and Murmur Key companion are separate developer builds.
+Dictate into a text field with the voice keyboard or use Quick Dictate to copy a transcript. The signed APK supports arm64 Android 10+, English offline recognition on the CPU, Gemini and Groq. It uses the separate package `com.murmur.app.beta`. GitHub release builds include the Snapdragon QNN runtime. The Murmur Key companion is separate.
 
 > Looking for the older floating-bubble release (Murmur 2.1)? See the [`main`](https://github.com/rohitsinghcoder/Murmur/tree/main) branch. For Windows (x64 & ARM64), see [Murmur Desktop](https://github.com/rohitsinghcoder/murmur-desktop).
 
 The beta installs alongside the original app under `com.murmur.app.beta`. Keys, history and models are separate. Disable the original Murmur bubble in Android Accessibility settings if you used it. The beta has no Accessibility service.
+
+## New in Beta 33
+
+- **Murmur Voice** supports tap-to-toggle or long press to record. Wait for the mic to start, then speak. Release to finish or slide left past the button to cancel a hold.
+- In **Settings → Dictate in other apps**, enable **Keep voice keyboard open** for consecutive turns. After a plain insertion at a collapsed cursor, tap **Undo** or **Select last** then **Edit**. These actions require the same field, cursor and exact text, with a limit of 2,048 UTF-16 units. Some editors limit how much preceding text the keyboard can verify.
+- Tap the keyboard language or style to cycle per-app overrides. **↳** follows the global language. **Default** follows the global writing style. **Chat** uses Smart cleanup and removes a final period on short, single-sentence replies. Reset overrides in Settings. You can also turn off history and failed-clip storage for keyboard sessions. That switch leaves cloud processing and Quick Dictate unchanged.
+- **Hinglish** uses Hindi recognition and converts Devanagari to Roman text locally on final dictations. Spelling is approximate. Voice edits can preserve the original script. Explicit Hindi and Hinglish skip the English CPU model. Auto-detect still runs in English on CPU.
+- **History** offers Undo learning after an edit. This keeps your edited transcript and restores the previous dictionary if no newer changes have been made.
+- **Recovery** keeps up to five failed clips in the app cache. Tap Retry to use the current provider and the captured language, or Discard to remove a clip. A successful retry is saved to History. Android can reclaim cached files. The oldest entry is replaced when full.
+- **Offline** releases the loaded model after 90 seconds idle. The next local turn may take longer to start processing. On supported Snapdragon devices the optional NPU performance switch trades battery life for faster inference.
 
 ## Getting started
 
@@ -37,7 +47,7 @@ Gemini sends the full clip after recording stops. Live streams during recording,
 
 ### Measuring Snap Key latency
 
-In **Settings → Local data & permissions → View timing report**, choose 7, 30 or 90 days. The report shows medians and sample counts for first audio, copy, recordings of 30 seconds or more, and stops without words. Long-press the text to select it. Recording with the Snap Key starts a sample. No debugging connection is required to view the report.
+In **Settings → Local data & permissions → View timing report**, choose 7, 30 or 90 days. The report shows medians and sample counts for first audio, copy, recordings of 30 seconds or more, and stops without words. Beta 33 also shows the 95th percentile for startup and copy, plus stop-to-copy breakdowns by version, provider, recording length and retry status. Long-press the text to select it. Recording with the Snap Key starts a sample. No debugging connection is required to view the report.
 
 Since Beta 29, Murmur keeps numeric samples in private daily files for the current UTC day and the previous 89 days. It prunes expired files on startup, write and read. Diagnostics exclude audio, words, app names, identifiers and exact times. Older versions kept 48 undated samples biased toward slow sessions. Those remain available in the default ADB dump for up to 90 days after upgrading and are excluded from dated reports.
 
@@ -48,7 +58,7 @@ For more detail, run `python3 scripts/measure-snap.py --days 90` with ADB connec
 - Beta 32 records the network type at startup (`network` is 0 for unknown or disconnected, 1 for Wi-Fi, 2 for cellular, 3 for VPN and 4 for other). It records no network name or address. `liveDroppedAt` is the audio duration when a stream failed during recording. `batchDone` includes failed responses.
 - `speculative` marks a request to prepare a retry early. `encodeStart` and `encodeDone` measure preparation from stop. `encodeCpu` measures milliseconds on the encoding thread, excluding work in system codec processes. It cannot measure battery drain. A cancelled preparation may finish after the timing sample closes.
 - `outcome` is 1 for copied, 2 for no words, 3 for failure, 4 for cancelled, 5 for text delivered without a confirmed copy and 0 for unknown. `noise` is 0 for unclassified or skipped, 1 for steady noise, 2 for low contrast and 3 for a sustained rise over the background.
-- Quick Dictate checks both volume and high-frequency changes. With no preview, steady hiss or low rumble can finish locally. For loud, low-contrast audio, Live gets 1.1 seconds from the end signal to return text before Murmur skips another upload (`liveErr=25`). Interim or committed words keep the full revision window. A nearby speaker can still sound like dictation. The normal short-clip retry (`liveErr=24`) and network error recovery remain available.
+- Quick Dictate checks both volume and high-frequency changes. With no preview, steady hiss or low rumble can finish locally. For loud, low-contrast audio, Live gets 1.1 seconds from the end signal to return text before Murmur skips another upload (`liveErr=25`). Interim or committed words keep the full revision window. A nearby speaker can still sound like dictation. Without a preview, the normal retry deadline (`liveErr=24`) is 1.5 seconds under four seconds of audio, 2.3 seconds for 4–30 seconds and 3.5 seconds for 30 seconds or more. Live gets its full revision budget if words arrive during that wait.
 - Manual stops credit silence already recorded. At 160 ms of quiet no extra audio is requested. Speech at the button press still gets up to 120 ms. Gemini batch refreshes the connection while longer recordings are underway. Live only copies a final result.
 
 System mode always requests a native Live Alert, even from inside Murmur. If the phone cannot promote the recording or setup needs attention, the bottom recorder keeps the controls accessible. Only choosing **Murmur pill** enables the custom top pill.
@@ -78,7 +88,7 @@ The foreground-only test cannot launch Murmur from other apps. Use the Quick Dic
 
 - Gemini Transcribe 1 with Smart formatting is the default. Live streams audio and can retry the full recording through Gemini. Exact uses verbatim mode with local dictionary corrections. Select text and tap **Edit** on the keyboard to send it for voice editing.
 - Cloud providers receive audio and vocabulary. Groq can receive the app name for tone matching. Review [Google’s unpaid service terms](https://ai.google.dev/gemini-api/terms#unpaid-services) before using a free key.
-- API keys are encrypted with Android Keystore. History and corrections stay in app-private files. Auto-learn uses edits in History. A failed recording can remain in the private cache for retry. Discard it on the home screen.
+- API keys are encrypted with Android Keystore. History and corrections stay in app-private files. Auto-learn uses edits in History. New retry clips encrypt audio and the originating package using a random key protected by Android Keystore. Duration, language and time are in the file name. An existing Beta 32 clip remains in its original format until retried, discarded or evicted. Voice edits are excluded from retry storage.
 - The keyboard blocks password, numeric password and no-personalized-learning fields flagged by the host app. It cancels if the input view closes or the cursor moves. Recordings have a five-minute limit.
 - Offline uses Nemotron. The English CPU download is about 464 MB. The Snapdragon SM8850 download is about 443 MB and requires a QNN build. Downloads are checked against SHA-256 hashes before extraction. Keep the app open until installation completes.
 

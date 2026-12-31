@@ -118,7 +118,7 @@ internal class SnapTrace(
         "create=$create ready=$ready worker=$worker allocStart=$allocStart allocated=$allocated startCall=$startCall mic=$mic " +
         "setupDone=$setupDone tailMs=$tailMs localSilence=${if (localSilence) 1 else 0} " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=32 provider=$provider fallback=$fallback " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=33 provider=$provider fallback=$fallback " +
         "livePartial=$livePartial liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
         "network=$network liveDroppedAt=$liveDroppedAt batchDone=$batchDone speculative=${if (speculative) 1 else 0} " +
         "encodeStart=$encodeStart encodeDone=$encodeDone encodeCpu=$encodeCpu " +

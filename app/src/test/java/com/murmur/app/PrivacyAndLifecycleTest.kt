@@ -593,7 +593,7 @@ class PrivacyAndLifecycleTest {
         val keys = mutableListOf<javax.crypto.SecretKey>()
         val wrap: (javax.crypto.SecretKey) -> String = { keys.add(it); keys.lastIndex.toString() }
         val unwrap: (String) -> javax.crypto.SecretKey = { keys[it.toInt()] }
-        assertTrue(RetryQueue.save(dir, prep, 1200, "com.example.notes", Language.Hindi, wrap))
+        assertTrue(RetryQueue.save(dir, prep, 1200, "com.example.notes", Language.Hindi, wrap = wrap))
         val clip = RetryQueue.list(dir).single()
         assertEquals(Language.Hindi, clip.language)
         val payload = RetryQueue.read(dir, clip, unwrap)
@@ -601,10 +601,15 @@ class PrivacyAndLifecycleTest {
         assertArrayEquals(AudioEncoder.encodeWav(prep.samples), payload.wav)
         val file = dir.resolve("retries").resolve(clip.id)
         assertFalse(file.readBytes().toString(Charsets.ISO_8859_1).contains("com.example.notes"))
-        assertFalse(RetryQueue.save(dir, prep, 200, null, Language.English, wrap))
+        assertFalse(RetryQueue.save(dir, prep, 200, null, Language.English, wrap = wrap))
         assertFalse(RetryQueue.save(dir, AudioEncoder.trimAndNormalize(FloatArray(SAMPLE_RATE)),
-            1000, null, Language.English, wrap))
+            1000, null, Language.English, wrap = wrap))
         assertFalse(RetryQueue.save(dir, prep, 1200, null, Language.Hindi) { error("No key") })
+        var cancelled = false
+        assertFalse(RetryQueue.save(dir, prep, 1200, null, Language.Hindi, { cancelled }) {
+            cancelled = true
+            "test"
+        })
         assertEquals(listOf(clip), RetryQueue.list(dir))
         file.appendBytes(byteArrayOf(1))
         assertTrue(runCatching { RetryQueue.read(dir, clip, unwrap) }.isFailure)

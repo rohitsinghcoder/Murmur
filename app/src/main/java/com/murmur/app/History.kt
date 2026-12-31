@@ -166,19 +166,25 @@ object History {
     fun saveRetry(ctx: Context, text: String, audioMs: Long, appPackage: String?, source: String) {
         val label = resolveAppLabel(ctx, appPackage)
         load(ctx)
-        val persisted = synchronized(this) {
+        val (entry, persisted) = synchronized(this) {
             val now = System.currentTimeMillis()
             val entry = Dictation(maxOf(now, (_items.value.firstOrNull()?.id ?: 0) + 1),
                 text, now, audioMs, label, source)
             _items.update { listOf(entry) + it }
-            io.submit {
+            entry to io.submit {
                 FileOutputStream(file(ctx), true).use {
                     it.write((toJson(entry) + "\n").toByteArray())
                     it.fd.sync()
                 }
             }
         }
-        persisted.get()
+        try {
+            persisted.get()
+        } catch (e: java.util.concurrent.ExecutionException) {
+            // A failed append must not leave a ghost result alongside the retry.
+            _items.update { entries -> entries.filterNot { it === entry } }
+            throw e
+        }
     }
 
     @Synchronized

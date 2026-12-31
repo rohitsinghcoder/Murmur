@@ -93,6 +93,14 @@ class AudioEncoderTest {
         }
     }
 
+    @Test fun quietVoicingUnderLoudHissReachesTheRecognizer() {
+        val random = kotlin.random.Random(29)
+        val hiss = FloatArray(SAMPLE_RATE) { (random.nextFloat() - 0.5f) * 0.14f }
+        val word = sineWave(0.25f, 0.035f, 220f)
+        word.indices.forEach { hiss[it + SAMPLE_RATE / 2] += word[it] }
+        assertEquals(AudioEncoder.NoiseProfile.LowContrast, noiseProfile(hiss))
+    }
+
     @Test fun aQuietWordAboveRoadNoiseOrAVoicedToneIsProtected() {
         val road = sineWave(2f, 0.1f, 95f)
         val word = sineWave(0.2f, 0.04f, 650f)

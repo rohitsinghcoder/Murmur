@@ -167,18 +167,21 @@ object AudioEncoder {
             val base = floor(rms)
             if (base < FLOOR_MAX) return NoiseProfile.Unknown
             val highBase = floor(high).coerceAtLeast(0.0001f)
+            val brightness = highBase / base
             var rise = 0
             var strong = 0
             var steady = true
             for (i in 0 until count) {
                 val ratio = maxOf(rms[i] / base, high[i] / highBase)
-                rise = if (ratio >= 1.35f) rise + 1 else 0
+                // A soft voiced syllable under loud hiss can change the spectral balance
+                // even if the total level barely moves. Defer to the recognizer in doubt.
+                val darker = brightness >= 0.85f && high[i] < rms[i] * brightness * 0.94f
+                rise = if (ratio >= 1.12f || darker) rise + 1 else 0
                 strong = if (ratio >= 2f) strong + 1 else 0
                 if (strong >= MIN_CONTIGUOUS_FRAMES) return NoiseProfile.Foreground
                 if (rise >= MIN_CONTIGUOUS_FRAMES) steady = false
             }
             // Mid-band tones can be sustained vowels. Give Live a chance to recognize them.
-            val brightness = highBase / base
             return if (steady && (brightness >= 0.85f || brightness <= 0.065f)) NoiseProfile.Steady
                 else NoiseProfile.LowContrast
         }

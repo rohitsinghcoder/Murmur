@@ -182,16 +182,16 @@ private fun Dashboard(resume: Int, theme: ThemeMode, onTheme: (ThemeMode) -> Uni
                 onTapRecorder = {
                     if (state.phase == Phase.Listening) DictationService.instance?.finish() else activate(true)
                 },
-                onRetryPending = {
+                onRetryPending = { clip ->
                     retrying = true
-                    DictationService.retryPending(ctx) { result ->
+                    DictationService.retryPending(ctx, clip) { result ->
                         retrying = false
                         result.onSuccess {
                             Murmur.update { s -> s.copy(error = null) }
                         }.onFailure { notify("Couldn’t transcribe. The clip is still saved.") }
                     }
                 },
-                onDiscardPending = { DictationService.dismissPendingRetry(ctx) },
+                onDiscardPending = { DictationService.dismissPendingRetry(ctx, it) },
                 onPrimaryKeyboard = {
                     when {
                         !configured -> page = Page.Settings
@@ -228,8 +228,8 @@ internal fun HomeContent(
     timeFormat: java.text.DateFormat,
     onSettings: () -> Unit = {},
     onTapRecorder: () -> Unit = {},
-    onRetryPending: () -> Unit = {},
-    onDiscardPending: () -> Unit = {},
+    onRetryPending: (PendingClip) -> Unit = {},
+    onDiscardPending: (PendingClip) -> Unit = {},
     onPrimaryKeyboard: () -> Unit = {},
     onToggleMic: () -> Unit = {},
     onDictionary: () -> Unit = {},
@@ -265,15 +265,20 @@ internal fun HomeContent(
             )
         }
         if (state.error != null) item(key = "error") { Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error) }
-        if (state.pendingRetryAudioMs != null && !state.phase.isActive) item(key = "retry") {
+        if (!state.phase.isActive && state.pendingClips.isNotEmpty()) item(key = "retry") {
             Panel {
-                Text("A recording is saved for retry", fontWeight = FontWeight.SemiBold)
-                Row {
-                    TextButton(enabled = !retrying, onClick = onRetryPending) {
-                        Text(if (retrying) "Retrying…" else "Retry")
+                Text("Saved for retry · ${state.pendingClips.size}", fontWeight = FontWeight.SemiBold)
+                Caption("Newest first. Retry uses your current provider and saves to History.")
+                for (clip in state.pendingClips) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        val seconds = (clip.audioMs + 500) / 1000
+                        Text("${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')} · " +
+                            (clip.language?.label ?: "Previous"), Modifier.weight(1f))
+                        TextButton(enabled = !retrying, onClick = { onRetryPending(clip) }) { Text("Retry") }
+                        TextButton(enabled = !retrying, onClick = { onDiscardPending(clip) }) { Text("Discard") }
                     }
-                    TextButton(enabled = !retrying, onClick = onDiscardPending) { Text("Discard") }
                 }
+                if (retrying) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         }
         if (!state.phase.isActive) item(key = "keyboard") {

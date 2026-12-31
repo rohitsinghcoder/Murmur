@@ -87,6 +87,20 @@ object History {
     /** Queues a disk write; a failed one (disk full) is skipped rather than crashing the app. */
     private fun write(block: () -> Unit) = io.execute { runCatching(block) }
 
+    // Clearing history also invalidates completed results waiting for an app label.
+    private val clearGeneration = java.util.concurrent.atomic.AtomicLong()
+
+    fun addAsync(ctx: Context, text: String, audioMs: Long, appPackage: String?, source: String?) {
+        val generation = clearGeneration.get()
+        val app = ctx.applicationContext
+        io.execute {
+            val label = runCatching { resolveAppLabel(app, appPackage) }.getOrNull()
+            synchronized(this) {
+                if (generation == clearGeneration.get()) addResolved(app, text, audioMs, label, source)
+            }
+        }
+    }
+
     fun loadAsync(ctx: Context) {
         if (_loaded.value) return
         val appCtx = ctx.applicationContext ?: ctx
@@ -148,6 +162,25 @@ object History {
         addResolved(appCtx, text, audioMs, appPackage?.let { appLabel(appCtx, it) }, source)
     }
 
+    /** Called only on a retry worker. Leave the source clip intact on disk failure. */
+    fun saveRetry(ctx: Context, text: String, audioMs: Long, appPackage: String?, source: String) {
+        val label = resolveAppLabel(ctx, appPackage)
+        load(ctx)
+        val persisted = synchronized(this) {
+            val now = System.currentTimeMillis()
+            val entry = Dictation(maxOf(now, (_items.value.firstOrNull()?.id ?: 0) + 1),
+                text, now, audioMs, label, source)
+            _items.update { listOf(entry) + it }
+            io.submit {
+                FileOutputStream(file(ctx), true).use {
+                    it.write((toJson(entry) + "\n").toByteArray())
+                    it.fd.sync()
+                }
+            }
+        }
+        persisted.get()
+    }
+
     @Synchronized
     internal fun addResolved(appCtx: Context, text: String, audioMs: Long, appLabel: String?, source: String?) {
         load(appCtx)
@@ -195,6 +228,7 @@ object History {
 
     @Synchronized
     fun clear(ctx: Context) {
+        clearGeneration.incrementAndGet()
         val appCtx = ctx.applicationContext ?: ctx
         _items.value = emptyList()
         // A later load() must not read back the file before it is deleted.

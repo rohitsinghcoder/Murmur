@@ -30,8 +30,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileDescriptor
 import java.io.PrintWriter
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
@@ -218,30 +216,6 @@ internal object FailedClipStore {
         }.getOrNull()
     }
 
-    fun save(cacheDir: File, samples: FloatArray, audioMs: Long, appPackage: String?): Boolean {
-        if (samples.isEmpty() || audioMs < 500L) return false
-        return savePrepared(cacheDir, AudioEncoder.trimAndNormalize(samples), audioMs, appPackage)
-    }
-
-    fun savePrepared(
-        cacheDir: File,
-        prepared: AudioEncoder.PreparedAudio,
-        audioMs: Long,
-        appPackage: String?,
-    ): Boolean {
-        if (audioMs < 500L || prepared.samples.size < SAMPLE_RATE / 2) return false
-        return runCatching {
-            cacheDir.mkdirs()
-            wavFile(cacheDir).writeBytes(AudioEncoder.encodeWav(prepared.samples))
-            val meta = JSONObject()
-                .put("audioMs", audioMs)
-                .put("appPkg", appPackage ?: "")
-                .toString()
-            metaFile(cacheDir).writeText(meta)
-            true
-        }.getOrDefault(false)
-    }
-
     fun clear(cacheDir: File) {
         runCatching { wavFile(cacheDir).delete() }
         runCatching { metaFile(cacheDir).delete() }
@@ -321,7 +295,7 @@ class DictationService : Service() {
             }, "murmur-mic").apply { isDaemon = true }
         }
 
-        private val netPool = Executors.newFixedThreadPool(4) { r ->
+        internal val netPool = Executors.newFixedThreadPool(4) { r ->
             Thread(r, "murmur-net").apply { isDaemon = true }
         }
 
@@ -358,35 +332,38 @@ class DictationService : Service() {
         fun stop(ctx: Context) =
             ctx.startService(Intent(ctx, DictationService::class.java).setAction(ACTION_STOP))
 
-        private fun failedWav(ctx: Context) = FailedClipStore.wavFile(ctx.cacheDir)
-        private fun failedMeta(ctx: Context) = FailedClipStore.metaFile(ctx.cacheDir)
-
-        /** Restores pending-retry indicator on app start if a failed recording is cached. */
-        fun refreshPendingRetry(ctx: Context) {
-            val ms = FailedClipStore.pendingAudioMs(ctx.cacheDir)
-            Murmur.update { it.copy(pendingRetryAudioMs = ms) }
+        fun refreshPendingRetry(ctx: Context) = synchronized(RetryQueue) {
+            val clips = RetryQueue.list(ctx.cacheDir)
+            Murmur.update { it.copy(pendingClips = clips) }
         }
 
-        fun dismissPendingRetry(ctx: Context) {
-            FailedClipStore.clear(ctx.cacheDir)
-            Murmur.update { it.copy(pendingRetryAudioMs = null) }
+        fun dismissPendingRetry(ctx: Context, clip: PendingClip) {
+            val app = ctx.applicationContext
+            diskPool.execute {
+                RetryQueue.remove(app.cacheDir, clip)
+                refreshPendingRetry(app)
+            }
         }
+
+        private val retrying = java.util.concurrent.atomic.AtomicBoolean()
 
         /** Retries the saved failed recording via Cloud (or Offline fallback) and returns the text. */
-        fun retryPending(ctx: Context, onResult: (Result<String>) -> Unit) {
+        fun retryPending(ctx: Context, clip: PendingClip, onResult: (Result<String>) -> Unit) {
             val appCtx = ctx.applicationContext
             val main = Handler(Looper.getMainLooper())
+            if (!retrying.compareAndSet(false, true)) {
+                onResult(Result.failure(IllegalStateException("Already retrying")))
+                return
+            }
             netPool.execute {
                 val res = runCatching {
-                    val wavFile = failedWav(appCtx)
-                    if (!wavFile.exists()) error("No failed recording found")
-                    val meta = runCatching { JSONObject(failedMeta(appCtx).readText()) }.getOrNull()
-                    val appPkg = meta?.optString("appPkg")?.ifBlank { null }
-                    val audioMs = meta?.optLong("audioMs", 0L) ?: 0L
-                    val wavBytes = wavFile.readBytes()
+                    val recording = RetryQueue.read(appCtx.cacheDir, clip)
+                    val appPkg = recording.appPackage
+                    val audioMs = clip.audioMs
+                    val wavBytes = recording.wav
 
                     PersonalMemory.load(appCtx)
-                    val language = Prefs.language(appCtx)
+                    val language = clip.language ?: Prefs.language(appCtx)
                     val style = Prefs.cleanupStyle(appCtx)
                     val provider = Prefs.provider(appCtx)
                     val key = Prefs.apiKey(appCtx, provider)
@@ -484,10 +461,12 @@ class DictationService : Service() {
                     }
 
                     if (finalText.isBlank()) error("No speech found in saved recording")
-                    dismissPendingRetry(appCtx)
-                    History.add(appCtx, finalText, audioMs, appPkg, source)
+                    History.saveRetry(appCtx, finalText, audioMs, appPkg, source)
+                    RetryQueue.remove(appCtx.cacheDir, clip)
+                    refreshPendingRetry(appCtx)
                     finalText
                 }
+                retrying.set(false)
                 main.post { onResult(res) }
             }
         }
@@ -561,10 +540,11 @@ class DictationService : Service() {
             return START_NOT_STICKY
         }
 
+        History.loadAsync(applicationContext)
         diskPool.execute {
-            History.load(applicationContext)
             PersonalMemory.load(applicationContext)
             refreshPendingRetry(applicationContext)
+            RetryQueue.cleanTemporary(applicationContext.cacheDir)
             FailedClipStore.sweepOrphanedTempFiles(applicationContext.cacheDir)
         }
         netPool.execute {
@@ -574,7 +554,9 @@ class DictationService : Service() {
             val hasActiveKey = active != Provider.Offline && Prefs.apiKey(applicationContext, active).isNotBlank()
             if (active.google) {
                 Gemini.warmUp()
-                if (hasActiveKey) Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
+                if (hasActiveKey && (active != Provider.Live || !Murmur.state.value.phase.isActive)) {
+                    Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
+                }
             }
             if (hasActiveKey && active == Provider.Groq) {
                 GroqClient.warmUp()
@@ -868,7 +850,7 @@ class DictationService : Service() {
         }
 
         // Only the audio thread touches AudioRecord, from construction through release.
-        // A plain Quick Dictate press captures even when offline, so the network lookup
+        // Plain dictation captures even when offline, so the network lookup
         // can run in parallel. Edits and key errors still require a route decision first.
         prevReleaseDone?.let { latch ->
             if (!latch.await(2_000L, TimeUnit.MILLISECONDS)) {
@@ -889,12 +871,12 @@ class DictationService : Service() {
             }
         }
 
-        val earlyMic = s.quick && selectedText == null && !keyFailed
+        val earlyMic = selectedText == null && !keyFailed
         try {
             if (earlyMic) startMic(emitInputEnded = true)
             val route = chooseSessionRoute(
                 useCloud = hasCloudKey,
-                networkAvailable = isNetworkAvailable(s.trace),
+                networkAvailable = hasCloudKey && isNetworkAvailable(s.trace),
                 isGoogle = activeProvider.google,
                 isVoiceEdit = selectedText != null,
                 modelInstalled = { Engine.isModelInstalled(this) },
@@ -1110,6 +1092,13 @@ class DictationService : Service() {
                     onLiveDone = { ok ->
                         if (ok) {
                             encode.cancel(false)
+                            // An upgraded WebSocket consumes its HTTP/1.1 connection.
+                            // Refill once during a burst, never on a recurring timer.
+                            if (Gemini.shouldRefreshLive()) netPool.execute {
+                                if (!destroyed && !s.cancelled && Prefs.provider(applicationContext) == Provider.Live) {
+                                    Gemini.warmUpNetwork(cooldownMs = 8_000L, forLiveWebSocket = true)
+                                }
+                            }
                             s.trace?.let { it.recognized = it.sinceStop() }
                         } else {
                             s.trace?.liveErr = activeStream?.failCode?.takeIf { it != 0 }
@@ -1214,15 +1203,13 @@ class DictationService : Service() {
             stream?.close()
         }
         val duration = count * 1000 / SAMPLE_RATE
-        val latency = SystemClock.elapsedRealtime() - stopped
-        if (finalText.isNotBlank()) History.load(applicationContext)
-        val resolvedAppLabel = if (finalText.isNotBlank()) History.resolveAppLabel(applicationContext, appPackage) else null
+        val latency = SystemClock.elapsedRealtime() - (s.finishAt.takeIf { it >= 0L } ?: stopped)
         main.post {
             if (s.cancelled) return@post resetToIdle()
             if (finalText.isNotBlank()) {
                 s.trace?.let { it.delivering = it.sinceStop() }
                 onText(finalText)
-                History.addResolved(applicationContext, finalText, duration, resolvedAppLabel, source)
+                History.addAsync(applicationContext, finalText, duration, appPackage, source)
             } else if (error == null) error = NO_WORDS
             report {
                 it.copy(phase = idle, partial = "", statusHint = "", levels = emptyList(),
@@ -1321,7 +1308,6 @@ class DictationService : Service() {
         val preferFast = cloudModel == CloudModel.Fast
         val appLabel = History.resolveAppLabel(this, appPackage)
         val isVoiceEdit = !selectedText.isNullOrBlank()
-        History.load(applicationContext)
         val groqCancel = s.cancelHandle
         PersonalMemory.load(this)
 
@@ -1611,7 +1597,7 @@ class DictationService : Service() {
             }
         }
 
-        val latency = SystemClock.elapsedRealtime() - t0
+        val latency = SystemClock.elapsedRealtime() - (s.finishAt.takeIf { it >= 0L } ?: t0)
         val problem = when {
             finalText.isNotBlank() -> null
             cloudFailure != null -> cloudFailure
@@ -1623,7 +1609,7 @@ class DictationService : Service() {
             if (finalText.isNotBlank() && !s.cancelled) {
                 s.trace?.let { it.delivering = it.sinceStop() }
                 onText(finalText)
-                History.addResolved(applicationContext, finalText, audioMs, appLabel, shortSource)
+                History.addAsync(applicationContext, finalText, audioMs, appPackage, shortSource)
             }
             report {
                 it.copy(
@@ -1651,13 +1637,9 @@ class DictationService : Service() {
         prepared: AudioEncoder.PreparedAudio? = null,
     ) {
         if (chunks.isEmpty() && prepared == null) return
-        val ok = if (prepared != null) {
-            FailedClipStore.savePrepared(cacheDir, prepared, audioMs, appPackage)
-        } else {
-            FailedClipStore.savePrepared(cacheDir, AudioEncoder.prepareBlocks(chunks), audioMs, appPackage)
-        }
-        if (ok) {
-            report { it.copy(pendingRetryAudioMs = audioMs) }
+        val audio = prepared ?: AudioEncoder.prepareBlocks(chunks)
+        if (RetryQueue.save(cacheDir, audio, audioMs, appPackage, Prefs.language(this))) {
+            refreshPendingRetry(this)
         }
     }
 
@@ -1799,17 +1781,15 @@ class DictationService : Service() {
             }
             s.trace?.let { it.recognized = it.sinceStop() }
             val text = PersonalMemory.applyDeterministic(this, Cleanup.tidy(raw, english))
-            val latency = SystemClock.elapsedRealtime() - t0
+            val latency = SystemClock.elapsedRealtime() - (s.finishAt.takeIf { it >= 0L } ?: t0)
             val problem = if (text.isBlank()) s.micError ?: NO_WORDS else null
             val srcLabel = "Offline · ${loadedBackend?.label ?: "Local"}"
 
-            History.load(applicationContext)
-            val resolvedAppLabel = if (text.isNotBlank()) History.resolveAppLabel(applicationContext, appPackage) else null
             main.post {
                 if (text.isNotBlank() && !s.cancelled) {
                     s.trace?.let { it.delivering = it.sinceStop() }
                     onText(text)
-                    History.addResolved(applicationContext, text, audioMs, resolvedAppLabel, "Offline")
+                    History.addAsync(applicationContext, text, audioMs, appPackage, "Offline")
                 }
                 report {
                     it.copy(
@@ -1909,9 +1889,9 @@ class DictationService : Service() {
                 if (!s.recording && stopAt == Long.MAX_VALUE) {
                     // Count from the press, not from the end of the next blocking read.
                     val finishAt = s.finishAt
-                    val explicit = s.quick && finishAt >= 0L
+                    val explicit = finishAt >= 0L
                     val origin = if (explicit) finishAt else SystemClock.elapsedRealtime()
-                    val tail = StopTail.duration(explicit, quietMs)
+                    val tail = StopTail.duration(s.quick, quietMs, explicit)
                     s.trace?.tailMs = tail
                     stopAt = origin + tail
                 }
@@ -1929,8 +1909,11 @@ class DictationService : Service() {
                     first = false
                     s.trace?.let { it.firstAudio = it.elapsed() }
                 }
-                val chunkRms = rms(chunk)
                 vadTracker.add(chunk)
+                // A normal read completes exactly one 20 ms frame. Partial reads
+                // may straddle frame boundaries and need their own level.
+                val chunkRms = if (take == vadTracker.frameSize && remaining % vadTracker.frameSize == 0)
+                    vadTracker.lastFrameRms else rms(chunk)
                 val adaptiveSil = maxOf(SILENCE_RMS, vadTracker.adaptiveThreshold())
                 if (chunkRms >= adaptiveSil) {
                     quietMs = 0L

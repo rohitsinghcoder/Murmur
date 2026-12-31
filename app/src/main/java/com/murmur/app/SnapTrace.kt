@@ -185,9 +185,12 @@ internal object StopTail {
         val ms = (deadline - now).coerceAtLeast(0)
         return minOf(capacity.toLong(), ms * SAMPLE_RATE / 1000).toInt()
     }
-    fun duration(quick: Boolean, quietMs: Long): Long =
+    fun duration(quick: Boolean, quietMs: Long, explicit: Boolean = quick): Long =
         when {
-            !quick -> FULL_MS
+            !explicit -> FULL_MS
+            // On keyboard and Home retain the entire margin during a word. Credit
+            // only a sustained pause, leaving at least 220 ms of trailing silence.
+            !quick -> if (quietMs < 100L) FULL_MS else (FULL_MS - quietMs).coerceAtLeast(0L)
             // Credit quiet audio already captured in 20 ms reads. Keep at least 160 ms
             // around uncertain endings, with the original 120 ms cap for active speech.
             else -> (160L - quietMs).coerceIn(0L, 120L)

@@ -71,18 +71,111 @@ object PersonalMemory {
 
     // ---- Cached Trie + Prompt Index (rebuilt once per MemorySnapshot mutation) ----
 
-    private class TrieNode<T> {
-        var ascii: Array<TrieNode<T>?>? = null
-        var extra: HashMap<Char, TrieNode<T>>? = null
+    /**
+     * Compact character Trie node: child nodes store 0 children with zero arrays, 1 child inline
+     * in [singleChar]+[singleChild], and upgrade at >=2 children to compact sorted
+     * parallel arrays ([keys] + [children]). Only the root needs a 128-slot ASCII lookup table.
+     */
+    private open class TrieNode<T> {
         var value: T? = null
+        private var singleChar: Char = '\u0000'
+        private var singleChild: TrieNode<T>? = null
+        private var keys: CharArray? = null
+        private var children: Array<TrieNode<T>?>? = null
 
-        fun child(c: Char): TrieNode<T>? {
+        open fun child(c: Char): TrieNode<T>? {
+            val lc = lowerFast(c)
+            val sc = singleChild
+            if (sc != null) return if (lc == singleChar) sc else null
+            val ks = keys ?: return null
+            val cs = children ?: return null
+            val n = ks.size
+            if (n <= 8) {
+                for (i in 0 until n) {
+                    val k = ks[i]
+                    if (k == lc) return cs[i]
+                    if (k > lc) return null
+                }
+                return null
+            }
+            var lo = 0
+            var hi = n - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val k = ks[mid]
+                when {
+                    k < lc -> lo = mid + 1
+                    k > lc -> hi = mid - 1
+                    else -> return cs[mid]
+                }
+            }
+            return null
+        }
+
+        open fun getOrCreate(c: Char): TrieNode<T> {
+            val lc = lowerFast(c)
+            val ks = keys
+            if (ks == null) {
+                val sc = singleChild
+                if (sc == null) {
+                    val created = TrieNode<T>()
+                    singleChar = lc
+                    singleChild = created
+                    return created
+                }
+                if (singleChar == lc) return sc
+                val created = TrieNode<T>()
+                if (lc < singleChar) {
+                    keys = charArrayOf(lc, singleChar)
+                    children = arrayOf(created, sc)
+                } else {
+                    keys = charArrayOf(singleChar, lc)
+                    children = arrayOf(sc, created)
+                }
+                singleChild = null
+                singleChar = '\u0000'
+                return created
+            }
+            val cs = children!!
+            val n = ks.size
+            var lo = 0
+            var hi = n - 1
+            while (lo <= hi) {
+                val mid = (lo + hi) ushr 1
+                val k = ks[mid]
+                when {
+                    k < lc -> lo = mid + 1
+                    k > lc -> hi = mid - 1
+                    else -> return cs[mid]!!
+                }
+            }
+            val newKeys = CharArray(n + 1)
+            ks.copyInto(newKeys, 0, 0, lo)
+            newKeys[lo] = lc
+            ks.copyInto(newKeys, lo + 1, lo, n)
+            val newChildren = arrayOfNulls<TrieNode<T>>(n + 1)
+            System.arraycopy(cs, 0, newChildren, 0, lo)
+            val created = TrieNode<T>()
+            newChildren[lo] = created
+            System.arraycopy(cs, lo, newChildren, lo + 1, n - lo)
+            keys = newKeys
+            children = newChildren
+            return created
+        }
+    }
+
+    /** Root-only O(1) 128-slot ASCII lookup table (plus HashMap fallback for non-ASCII scripts). */
+    private class RootTrieNode<T> : TrieNode<T>() {
+        private var ascii: Array<TrieNode<T>?>? = null
+        private var extra: HashMap<Char, TrieNode<T>>? = null
+
+        override fun child(c: Char): TrieNode<T>? {
             val lc = lowerFast(c)
             val code = lc.code
             return if (code < 128) ascii?.get(code) else extra?.get(lc)
         }
 
-        fun getOrCreate(c: Char): TrieNode<T> {
+        override fun getOrCreate(c: Char): TrieNode<T> {
             val lc = lowerFast(c)
             val code = lc.code
             if (code < 128) {
@@ -120,11 +213,11 @@ object PersonalMemory {
     private fun buildIndex(snap: MemorySnapshot): CompiledMemoryIndex {
         var corrRoot: TrieNode<CompiledRule>? = null
         if (snap.corrections.isNotEmpty()) {
-            val root = TrieNode<CompiledRule>()
+            val root = RootTrieNode<CompiledRule>()
             // Insert longest-first (tie-break: keep earlier rule if duplicate key)
             for (rule in snap.corrections) {
                 if (rule.wrong.isEmpty()) continue
-                var node = root
+                var node: TrieNode<CompiledRule> = root
                 for (k in 0 until rule.wrong.length) {
                     node = node.getOrCreate(rule.wrong[k])
                 }
@@ -140,12 +233,12 @@ object PersonalMemory {
 
         var vocabRoot: TrieNode<String>? = null
         if (snap.vocab.isNotEmpty()) {
-            var root: TrieNode<String>? = null
+            var root: RootTrieNode<String>? = null
             for (entry in snap.vocab) {
                 val w = entry.word
                 if (w.isEmpty() || !hasSpecialCasing(w)) continue
-                val r = root ?: TrieNode<String>().also { root = it }
-                var node = r
+                val r = root ?: RootTrieNode<String>().also { root = it }
+                var node: TrieNode<String> = r
                 for (k in 0 until w.length) {
                     node = node.getOrCreate(w[k])
                 }

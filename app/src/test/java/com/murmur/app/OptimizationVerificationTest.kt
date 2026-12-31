@@ -243,8 +243,13 @@ class OptimizationVerificationTest {
         val dir = tmp.newFolder("clip-cache")
         val speech = sineSpeech(1000, amp = 0.25f)
         val prep = AudioEncoder.trimAndNormalize(speech)
-        assertTrue(FailedClipStore.savePrepared(dir, prep, 1000L, "com.example.chat"))
-        val decoded = FailedClipStore.wavBytesToFloats(FailedClipStore.wavFile(dir).readBytes())
+        lateinit var secret: javax.crypto.SecretKey
+        assertTrue(RetryQueue.save(dir, prep, 1000L, "com.example.chat", Language.English) {
+            secret = it
+            "test"
+        })
+        val clip = RetryQueue.list(dir).single()
+        val decoded = FailedClipStore.wavBytesToFloats(RetryQueue.read(dir, clip) { secret }.wav)
         assertEquals(prep.samples.size, decoded.size)
         assertTrue(abs(prep.samples[100] - decoded[100]) < 0.001f)
 
@@ -258,6 +263,6 @@ class OptimizationVerificationTest {
         FailedClipStore.sweepOrphanedTempFiles(dir)
         assertFalse(stale.exists())
         assertTrue(fresh.exists())
-        assertTrue(FailedClipStore.wavFile(dir).exists())
+        assertEquals(clip, RetryQueue.list(dir).single())
     }
 }

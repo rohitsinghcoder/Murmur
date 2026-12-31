@@ -16,6 +16,7 @@ import okio.ByteString
 import okio.Timeout
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -586,34 +587,48 @@ class PrivacyAndLifecycleTest {
     }
 
     @Test
-    fun failedClipStoreSavesMetadataWithoutTranscriptAndCleansUpOnDismiss() {
-        val cacheDir = tmp.newFolder("cache")
-        val speech = syntheticSpeech(1200)
+    fun retryQueueProtectsContentsAndDoesNotOverwriteOnSilenceOrKeyFailure() {
+        val dir = tmp.newFolder("cache")
+        val prep = AudioEncoder.trimAndNormalize(syntheticSpeech(1200))
+        val keys = mutableListOf<javax.crypto.SecretKey>()
+        val wrap: (javax.crypto.SecretKey) -> String = { keys.add(it); keys.lastIndex.toString() }
+        val unwrap: (String) -> javax.crypto.SecretKey = { keys[it.toInt()] }
+        assertTrue(RetryQueue.save(dir, prep, 1200, "com.example.notes", Language.Hindi, wrap))
+        val clip = RetryQueue.list(dir).single()
+        assertEquals(Language.Hindi, clip.language)
+        val payload = RetryQueue.read(dir, clip, unwrap)
+        assertEquals("com.example.notes", payload.appPackage)
+        assertArrayEquals(AudioEncoder.encodeWav(prep.samples), payload.wav)
+        val file = dir.resolve("retries").resolve(clip.id)
+        assertFalse(file.readBytes().toString(Charsets.ISO_8859_1).contains("com.example.notes"))
+        assertFalse(RetryQueue.save(dir, prep, 200, null, Language.English, wrap))
+        assertFalse(RetryQueue.save(dir, AudioEncoder.trimAndNormalize(FloatArray(SAMPLE_RATE)),
+            1000, null, Language.English, wrap))
+        assertFalse(RetryQueue.save(dir, prep, 1200, null, Language.Hindi) { error("No key") })
+        assertEquals(listOf(clip), RetryQueue.list(dir))
+        file.appendBytes(byteArrayOf(1))
+        assertTrue(runCatching { RetryQueue.read(dir, clip, unwrap) }.isFailure)
+        assertEquals(listOf(clip), RetryQueue.list(dir))
+        RetryQueue.remove(dir, clip)
+        assertTrue(RetryQueue.list(dir).isEmpty())
+    }
 
-        assertNull(FailedClipStore.pendingAudioMs(cacheDir))
-        assertTrue(FailedClipStore.save(cacheDir, speech, audioMs = 1200L, appPackage = "com.example.notes"))
-        assertEquals(1200L, FailedClipStore.pendingAudioMs(cacheDir))
-
-        val metaJson = JSONObject(FailedClipStore.metaFile(cacheDir).readText())
-        assertEquals(1200L, metaJson.getLong("audioMs"))
-        assertEquals("com.example.notes", metaJson.getString("appPkg"))
-        assertEquals(2, metaJson.length())
-
-        // Round-trip WAV bytes back to PCM for offline retry.
-        val wavBytes = FailedClipStore.wavFile(cacheDir).readBytes()
-        val decoded = FailedClipStore.wavBytesToFloats(wavBytes)
-        assertTrue(decoded.size >= SAMPLE_RATE / 2)
-
-        // Very short or silent failure must not overwrite a valid pending retry clip.
-        assertFalse(FailedClipStore.save(cacheDir, FloatArray(SAMPLE_RATE) { 0f }, audioMs = 1000L, appPackage = null))
-        assertFalse(FailedClipStore.save(cacheDir, speech, audioMs = 200L, appPackage = null))
-        assertEquals(1200L, FailedClipStore.pendingAudioMs(cacheDir))
-
-        // Dismissing deletes both audio and metadata files.
-        FailedClipStore.clear(cacheDir)
-        assertNull(FailedClipStore.pendingAudioMs(cacheDir))
-        assertFalse(FailedClipStore.wavFile(cacheDir).exists())
-        assertFalse(FailedClipStore.metaFile(cacheDir).exists())
-        assertNotNull(wavBytes)
+    @Test fun retriesSurviveUpgradesAndRemovingOneLeavesItsNeighbors() {
+        val dir = tmp.newFolder("legacy")
+        val prep = AudioEncoder.trimAndNormalize(syntheticSpeech(1000))
+        FailedClipStore.wavFile(dir).writeBytes(AudioEncoder.encodeWav(prep.samples))
+        FailedClipStore.metaFile(dir).writeText("""{"audioMs":1000,"appPkg":"notes"}""")
+        val legacy = RetryQueue.list(dir).single()
+        assertEquals("notes", RetryQueue.read(dir, legacy).appPackage)
+        assertTrue(RetryQueue.save(dir, prep, 1000, null, Language.English) { "wrapped" })
+        RetryQueue.remove(dir, legacy)
+        assertFalse(FailedClipStore.wavFile(dir).exists())
+        assertEquals(1, RetryQueue.list(dir).size)
+        repeat(6) { assertTrue(RetryQueue.save(dir, prep, 2000L + it, null, Language.Auto) { "wrapped" }) }
+        val clips = RetryQueue.list(dir)
+        assertEquals(RetryQueue.LIMIT, clips.size)
+        assertTrue(clips.any { it.audioMs == 2005L })
+        RetryQueue.remove(dir, clips[2])
+        assertEquals(clips - clips[2], RetryQueue.list(dir))
     }
 }

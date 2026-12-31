@@ -6,6 +6,20 @@ import org.junit.Rule
 import org.junit.rules.TemporaryFolder
 
 class SnapTraceTest {
+    @Test fun keyboardCreditsOnlyConfirmedSilenceOnManualFinish() {
+        assertEquals(220L, StopTail.duration(false, 80, true))
+        assertEquals(120L, StopTail.duration(false, 100, true))
+        assertEquals(0L, StopTail.duration(false, 220, true))
+        assertEquals(220L, StopTail.duration(true, 500, false))
+    }
+
+    @Test fun noPreviewStallsHaveBoundedWaits() {
+        assertNull(Gemini.emptyTurnRetryMs(0))
+        for (ms in listOf(1L, 3999L, 4000L, 29999L, 30000L, 300000L)) {
+            assertTrue(Gemini.emptyTurnRetryMs(ms)!! < Gemini.liveFinishTimeoutMs(ms))
+        }
+    }
+
     @Test fun lastMicReadStopsAtTheTailDeadline() {
         assertEquals(800, StopTail.samplesToRead(800, Long.MAX_VALUE, 1000L))
         assertEquals(800, StopTail.samplesToRead(800, 1100L, 1000L))
@@ -116,6 +130,15 @@ class SnapTraceTest {
         assertTrue("Gemini retry request   890 ms (1)" in report)
         assertTrue("30s+ copy, Live   700 ms (2)" in report)
         assertTrue("30s+ copy, recovered   1750 ms (2)" in report)
+    }
+
+    @Test fun reportSeparatesBuildsAndRecoveryPaths() {
+        val archive = SnapArchive(temp.newFolder())
+        for (i in 1..20) archive.append("provider=2 build=33 audioMs=2000 copied=$i", 1)
+        archive.append("provider=2 build=32 audioMs=2000 copied=42 batchStart=3", 1)
+        val report = archive.report(7, 1)
+        assertTrue("β33 Live <4s direct\n10 / 19 ms (20)" in report)
+        assertTrue("β32 Live <4s retry\n42 / 42 ms (1)" in report)
     }
 
     @Test fun archiveRefusesTextAndSkipsInvalidRows() {

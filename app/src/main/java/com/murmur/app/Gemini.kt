@@ -68,7 +68,15 @@ internal object Gemini {
     private const val AUDIO_FRAME_SUFFIX = """"}}}"""
     private val JSON_MEDIA_TYPE = "application/json".toMediaType()
 
-    private val lastWarmupNs = AtomicLong(0L)
+    private val previousLiveNs = AtomicLong(0L)
+
+    internal fun shouldRefreshLive(now: Long = System.nanoTime()): Boolean {
+        val previous = previousLiveNs.getAndSet(now)
+        return previous != 0L && now - previous in 1L..30_000_000_000L
+    }
+
+    private val batchWarmupNs = AtomicLong(0L)
+    private val liveWarmupNs = AtomicLong(0L)
     private val warmingInFlight = AtomicBoolean(false)
 
     // Numeric-only failure codes for SnapTrace diagnostics (no PII or raw payloads).
@@ -93,6 +101,15 @@ internal object Gemini {
     // Only abandon a short, stalled turn early. Preserve the normal budget once text arrives.
     internal fun shortRetryMs(audioMs: Long): Long? =
         if (audioMs in 1L until 4_000L) 1_500L else null
+
+    // Without any text, cap a stalled medium/long Live turn. A preview
+    // arriving during this wait restores the full revision budget in finish().
+    internal fun emptyTurnRetryMs(audioMs: Long): Long? = when {
+        audioMs <= 0L -> null
+        audioMs < 4_000L -> shortRetryMs(audioMs)
+        audioMs < 30_000L -> 2_300L
+        else -> 3_500L
+    }
 
     internal fun batchTimeoutMs(audioMs: Long, fallbackWithGroq: Boolean = false): Long {
         val cap = if (fallbackWithGroq) MAX_FALLBACK_READ_TIMEOUT_MS else MAX_READ_TIMEOUT_MS
@@ -144,6 +161,7 @@ internal object Gemini {
         forLiveWebSocket: Boolean = false,
     ): Boolean {
         val now = nowNs()
+        val lastWarmupNs = if (forLiveWebSocket) liveWarmupNs else batchWarmupNs
         val prev = lastWarmupNs.get()
         if (prev != 0L && (now - prev) / 1_000_000L < cooldownMs) return false
         if (!warmingInFlight.compareAndSet(false, true)) return false
@@ -165,7 +183,8 @@ internal object Gemini {
     }
 
     internal fun resetWarmupForTest() {
-        lastWarmupNs.set(0L)
+        batchWarmupNs.set(0L)
+        liveWarmupNs.set(0L)
         warmingInFlight.set(false)
     }
 
@@ -699,7 +718,7 @@ internal object Gemini {
             val retryMs = when {
                 finishTimeoutMs != null || hasPreview -> null
                 lowContrast -> AMBIENT_WAIT_MS
-                else -> shortRetryMs(audioMs)
+                else -> emptyTurnRetryMs(audioMs)
             }
             try {
                 // Keep the original deadline. Quick replies never start a speculative encode.

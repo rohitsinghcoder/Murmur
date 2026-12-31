@@ -79,6 +79,7 @@ internal class SnapArchive(private val dir: File) {
 
 /** A small, copyable summary on the phone. Only hold the series used for medians. */
 internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): String {
+    val groups = sortedMapOf<String, MutableList<Int>>()
     val first = mutableListOf<Int>()
     val dismiss = mutableListOf<Int>()
     val check = mutableListOf<Int>()
@@ -133,6 +134,25 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
         }
         field("copied").takeIf { it >= 0 }?.let {
             copy.add(it)
+            val build = field("build")
+            val engine = when (field("provider")) {
+                SnapTrace.GEMINI -> "Gemini"
+                SnapTrace.LIVE -> "Live"
+                SnapTrace.GROQ -> "Groq"
+                SnapTrace.OFFLINE -> "Offline"
+                else -> null
+            }
+            if (build > 0 && engine != null && field("audioMs") > 0) {
+                val length = when (field("audioMs")) {
+                    in 1..3999 -> "<4s"
+                    in 4000..29999 -> "4–30s"
+                    else -> "30s+"
+                }
+                val retry = maxOf(field("batchStart").takeIf { engine == "Live" } ?: -1,
+                    field("groqStart"), field("fallback")) >= 0
+                val route = if (retry) "retry" else "direct"
+                groups.getOrPut("β$build $engine $length $route") { mutableListOf() }.add(it)
+            }
             if (field("audioMs") >= 30_000) longCopy.add(it)
         }
         if (field("provider") != SnapTrace.LIVE || field("localSilence") == 1 ||
@@ -179,6 +199,9 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
         median("Stop to copy", copy)
         median("Stop to copy, 30s+", longCopy)
         median("Stop to close, no words", noWords)
+        fun p95(values: List<Int>) = values[values.lastIndex - values.size / 20]
+        if (first.isNotEmpty()) append("\nFirst audio p95   ${p95(first)} ms")
+        if (copy.isNotEmpty()) append("\nStop to copy p95   ${p95(copy)} ms")
         if (opens > 0) append("\nMic opens ≥200 ms   $slowOpens/$opens")
         if (live > 0) {
             append("\n\nGemini Live · $live sessions")
@@ -192,6 +215,14 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
             median("Gemini retry request", batchWait)
             median("30s+ copy, Live", longDirect)
             median("30s+ copy, recovered", longRetry)
+        }
+        if (groups.isNotEmpty()) {
+            append("\n\nStop to copy by build · median / p95 (samples)")
+            for ((name, series) in groups.entries.reversed()) {
+                series.sort()
+                val mid = (series[series.lastIndex / 2] + series[series.size / 2]) / 2
+                append("\n$name\n$mid / ${p95(series)} ms (${series.size})")
+            }
         }
     }
 }

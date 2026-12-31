@@ -10,11 +10,9 @@ class MurmurApp : Application() {
     override fun onCreate() {
         super.onCreate()
         val appCtx = applicationContext
+        DictationService.netPool.execute { runCatching { Prefs.preload(appCtx) } }
         DictationService.diskPool.execute {
-            runCatching {
-                Prefs.preload(appCtx)
-                LiveAlerts.warmBadge(appCtx)
-            }
+            runCatching { LiveAlerts.warmBadge(appCtx) }
             runCatching { SnapArchive.open(appCtx).maintain(appCtx) }
         }
     }

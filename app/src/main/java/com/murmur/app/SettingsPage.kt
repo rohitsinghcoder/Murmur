@@ -215,7 +215,7 @@ internal fun SettingsPage(
             item {
                 Panel {
                     Text("Local data & permissions", fontWeight = FontWeight.SemiBold)
-                    Caption("History and your dictionary stay in the app. A failed clip is kept for retry until you retry, discard it or another clip fails.")
+                    Caption("History is stored locally. Cloud providers receive dictionary hints. Up to five failed recordings are cached for manual retry. New clips are encrypted. The oldest is replaced when full.")
                     Caption("Snap Key timings and outcomes stay on this device for 90 days. These diagnostics contain no audio or text.")
                     TimingReport()
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

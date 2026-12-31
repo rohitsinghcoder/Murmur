@@ -12,6 +12,7 @@ import androidx.core.net.toUri
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.*
@@ -215,6 +216,8 @@ internal fun SettingsPage(
                 Panel {
                     Text("Local data & permissions", fontWeight = FontWeight.SemiBold)
                     Caption("History and your dictionary stay in the app. A failed clip is kept for retry until you retry, discard it or another clip fails.")
+                    Caption("Snap Key timings and outcomes stay on this device for 90 days. These diagnostics contain no audio or text.")
+                    TimingReport()
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilledTonalButton(onClick = openPermissions) { Text("Setup & permissions") }
                         TextButton(onClick = { ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -229,6 +232,25 @@ internal fun SettingsPage(
         keyDialog = false
         DictationService.instance?.syncEngineWithPrefs()
     }
+}
+
+@Composable
+private fun TimingReport() {
+    var expanded by remember { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "Hide timing report" else "View timing report")
+    }
+    if (!expanded) return
+    val app = LocalContext.current.applicationContext
+    var days by remember { mutableIntStateOf(7) }
+    Choices(listOf(7, 30, SnapArchive.DAYS), days, { "$it days" }) { days = it }
+    val report by produceState("Reading timings…", days) {
+        val window = days
+        value = withContext(Dispatchers.IO) {
+            runCatching { SnapArchive.open(app).report(window) }.getOrDefault("Couldn’t read timings.")
+        }
+    }
+    SelectionContainer { Text(report, style = MaterialTheme.typography.bodyMedium) }
 }
 
 internal data class OfflineModelsUiState(

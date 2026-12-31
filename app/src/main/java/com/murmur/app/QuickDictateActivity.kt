@@ -132,6 +132,7 @@ class QuickDictateActivity : ComponentActivity() {
             if (pressSeq > 0L) lastSignalSeq = pressSeq
             if (pressMs > 0L) lastSignalMs = pressMs
             if (initialConfigured) startRecorder(fromCreate = true, hasMicPermission = hasMicPermission)
+            if (exiting) return // Promotion may already have completed synchronously.
         }
 
         if (useSystemAlert && (waiting || promotionPending || pendingStartOnFocus)) {
@@ -244,7 +245,12 @@ class QuickDictateActivity : ComponentActivity() {
                 if (!exiting && recording && !liveState.phase.isActive && !Murmur.state.value.phase.isActive) {
                     recording = false
                     copying = false
-                    problem = liveState.error ?: "Recording stopped"
+                    trace?.ended(liveState.error)
+                    if (liveState.error == NO_WORDS) {
+                        android.widget.Toast.makeText(this@QuickDictateActivity, NO_WORDS,
+                            android.widget.Toast.LENGTH_SHORT).show()
+                        exitRecorder()
+                    } else problem = liveState.error ?: "Recording stopped"
                 }
             }
             MurmurTheme(ThemeMode.Dark, edgeToEdge = false) {
@@ -347,7 +353,14 @@ class QuickDictateActivity : ComponentActivity() {
                 finishRecording()
                 if (copying) "finishing" else "ignored"
             }
-            waiting -> "starting"
+            waiting || pendingStartOnFocus -> {
+                // A second press before mic startup finishes means stop. Don't leave a
+                // deferred recorder that could begin capturing after the user has left.
+                trace?.finish(eventMs, SystemClock.uptimeMillis())
+                trace?.ended(null, cancelled = true)
+                exitRecorder(immediate = true)
+                "finishing"
+            }
             result != null -> {
                 copying = true
                 if (hasWindowFocus()) copyAndReturn(result.orEmpty())
@@ -391,6 +404,7 @@ class QuickDictateActivity : ComponentActivity() {
     internal fun receiveText(text: String) {
         if (!recording || isFinishing || exiting) return
         recording = false
+        trace?.ended(null)
         val locked = getSystemService(KeyguardManager::class.java).isKeyguardLocked
         if (copying && canCopyAttached(exiting, isFinishing, hasWindowFocus(), locked, text)) {
             if (runCatching { copyText(this, text) }.isSuccess) {
@@ -508,6 +522,7 @@ class QuickDictateActivity : ComponentActivity() {
         waiting = false
         pendingStartOnFocus = false
         if (activeInstance === this) activeInstance = null
+        if (recording) trace?.ended(null, cancelled = true)
         if (recording) DictationService.instance?.let { service ->
             service.liveSession?.close()
             service.cancel()
@@ -535,7 +550,7 @@ class QuickDictateActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (activeInstance === this) activeInstance = null
-        trace?.takeIf { it.ready >= 0L }?.persist(applicationContext)
+        trace?.takeIf { it.ready >= 0L || it.outcome == SnapTrace.CANCELLED }?.persist(applicationContext)
         super.onDestroy()
     }
 }

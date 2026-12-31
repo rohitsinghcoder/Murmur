@@ -2,6 +2,8 @@ package com.murmur.app
 
 import org.junit.Assert.*
 import org.junit.Test
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
 
 class SnapTraceTest {
     @Test fun lastMicReadStopsAtTheTailDeadline() {
@@ -26,9 +28,10 @@ class SnapTraceTest {
 
     @Test fun durationKeepsTheLastSyllableAndShortensSilenceOnlyForExplicitQuickStops() {
         assertEquals(120L, StopTail.duration(true, 0L))
-        assertEquals(120L, StopTail.duration(true, 149L))
-        assertEquals(50L, StopTail.duration(true, 150L))
-        assertEquals(50L, StopTail.duration(true, 349L))
+        assertEquals(120L, StopTail.duration(true, 40L))
+        assertEquals(60L, StopTail.duration(true, 100L))
+        assertEquals(10L, StopTail.duration(true, 150L))
+        assertEquals(0L, StopTail.duration(true, 160L))
         assertEquals(0L, StopTail.duration(true, 350L))
         assertEquals(0L, StopTail.duration(true, 1000L))
         assertEquals(220L, StopTail.duration(false, 1000L))
@@ -52,16 +55,64 @@ class SnapTraceTest {
         assertEquals(50L, trace.sinceStop(2050L))
     }
 
-    @Test fun independentWorstCasesAndLatestSurviveBoundedHistory() {
-        val peaks = listOf("mic=1000 handoff=18 copied=100", "mic=10 handoff=800 copied=200",
-            "mic=50 handoff=15 copied=5000")
-        val samples = (1..80).map { "mic=$it handoff=50 copied=300" }
-        val result = (peaks + samples).fold(emptyList<String>()) { rows, sample ->
-            SnapTrace.retain(rows + sample)
-        }
-        assertEquals(SnapTrace.MAX_SAMPLES, result.size)
-        assertEquals(peaks, result.take(3))
-        assertEquals(samples.takeLast(SnapTrace.MAX_SAMPLES - 3), result.drop(3))
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test fun allSamplesSurviveWithinNinetyUtcDaysAndExpireTogether() {
+        val dir = temp.newFolder()
+        val archive = SnapArchive(dir)
+        archive.append("copied=5000", 10)
+        repeat(100) { archive.append("copied=$it", 11) }
+        archive.append("copied=200", 100)
+        val rows = mutableListOf<Pair<Long, String>>()
+        SnapArchive(dir).forEach(90, 100) { age, row -> rows += age to row }
+        assertEquals(101, rows.size)
+        assertEquals(89L to "copied=0", rows.first())
+        assertEquals(0L to "copied=200", rows.last())
+        assertFalse(dir.resolve("10").exists())
+        rows.clear()
+        archive.forEach(1, 100) { age, row -> rows += age to row }
+        assertEquals(listOf(0L to "copied=200"), rows)
+        archive.forEach(90, 190) { _, _ -> fail("Expired row") }
+        assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
+    @Test fun reportSeparatesLongCopiesFromEmptyStopsAndSkipsMissingDurations() {
+        val archive = SnapArchive(temp.newFolder())
+        archive.append("idle=0 outcome=3 copied=-1 firstAudio=800", 40)
+        archive.append("idle=0 outcome=1 copied=200 firstAudio=60 audioMs=1240", 50)
+        archive.append("idle=0 outcome=1 copied=900 firstAudio=100 audioMs=30000", 51)
+        archive.append("idle=1 outcome=2 copied=-1 firstAudio=-1 closed=190", 51)
+        val report = archive.report(7, 51)
+        assertTrue("3 sessions · 2 copies" in report)
+        assertTrue("Press to first audio   80 ms (2)" in report)
+        assertTrue("Stop to copy   550 ms (2)" in report)
+        assertTrue("Stop to copy, 30s+   900 ms (1)" in report)
+        assertTrue("Stop to close, no words   190 ms (1)" in report)
+        assertTrue("1 failed" in archive.report(30, 51))
+    }
+
+    @Test fun archiveRefusesTextAndSkipsInvalidRows() {
+        val dir = temp.newFolder()
+        val archive = SnapArchive(dir)
+        assertTrue(runCatching { archive.append("copied=1 text=hello", 1) }.isFailure)
+        dir.resolve("1").writeText("bad row\n")
+        archive.append("mic=-1", 1)
+        val rows = mutableListOf<String>()
+        archive.forEach(90, 1) { _, row -> rows += row }
+        assertEquals(listOf("mic=-1"), rows)
+    }
+
+    @Test fun outcomesNeverStoreErrorText() {
+        val trace = SnapTrace(1000L, 1L, false, 3, 6, 12, 30)
+        trace.ended("sensitive error details")
+        assertFalse("sensitive" in trace.row())
+        assertTrue("outcome=3 " in trace.row())
+        trace.ended(NO_WORDS)
+        assertTrue("outcome=2 " in trace.row())
+        trace.ended(null, cancelled = true)
+        assertTrue("outcome=4 " in trace.row())
+        trace.copied = 140
+        assertTrue("outcome=1 " in trace.row())
     }
 
     @Test fun traceRowRemainsStrictlyNumericAndIncludesCascadeDiagnostics() {

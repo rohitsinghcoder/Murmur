@@ -1,6 +1,7 @@
 """Read numeric Quick Dictate timings over ADB. Run with python3 in Termux."""
 
 import argparse
+import math
 import re
 import statistics
 import subprocess
@@ -11,6 +12,14 @@ def parse(lines):
     for line in lines:
         if re.fullmatch(r"SnapTiming (?:[a-zA-Z]+=-?\d+ *)+", line.strip()):
             yield {k: int(v) for k, v in re.findall(r"([a-zA-Z]+)=(-?\d+)", line)}
+
+
+def distribution(rows, field):
+    values = sorted(row[field] for row in rows if row.get(field, -1) >= 0)
+    if not values:
+        return "-"
+    return (f"{statistics.median(values):.0f} ms median · "
+            f"{values[math.ceil(.95 * len(values)) - 1]} ms p95 · n={len(values)}")
 
 
 def summary(rows):
@@ -26,29 +35,55 @@ def summary(rows):
         return sum(r.get(field) == value for r in rows)
 
     copied = sum(r.get("copied", -1) >= 0 for r in rows)
-    print(f"Beta {rows[-1].get('build', 18)} · {len(rows)} samples · {copied} copies")
+    provider = {1: "Gemini", 2: "Live", 3: "Groq", 4: "Offline"}.get(rows[-1].get("provider"), "Unknown")
+    print(f"Beta {rows[-1].get('build', 18)} · {provider} · {len(rows)} samples · {copied} copies")
     print(f"Median ms   First audio {duration('firstAudio')}   Stop to copy {duration('copied')}")
     print(f"Key detection {duration('detect')}   Open mic {duration('allocated', 'allocStart')}")
     print(f"Live wait {duration('liveDone', 'liveEnd')}   Copy {duration('copied', 'recognized')}")
+    if any(r.get("batchStart", -1) >= 0 for r in rows):
+        print(f"Stop to batch upload {duration('batchStart')}   Upload to result {duration('recognized', 'batchStart')}")
     print(f"Live timeouts {count('liveErr', 12)}   Early retries {count('liveErr', 24)}")
     if any('tailMs' in r for r in rows):
         print(f"Quiet stops {count('tailMs', 0)}   Local silence {count('localSilence', 1)}")
+
+    if any("outcome" in r for r in rows):
+        empty = [r for r in rows if r.get("outcome") == 2]
+        long_clips = [r for r in rows if r.get("audioMs", -1) >= 30_000]
+        print(f"No words {len(empty)}   Failed {count('outcome', 3)}   Cancelled {count('outcome', 4)}")
+        print(f"Ambient timeouts {count('liveErr', 25)}   Batch retries {count('batchRetry', 1)}")
+        print(f"Press to handoff   {distribution(rows, 'handoff')}")
+        print(f"Stop to processing {distribution(rows, 'processing')}")
+        print(f"Stop to close (no words)   {distribution(empty, 'closed')}")
+        print(f"Stop to copy (30s+)   {distribution(long_clips, 'copied')}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", help="ADB device serial")
-    parser.add_argument("--last", type=int, choices=range(1, 49), metavar="1-48", default=48)
+    parser.add_argument("--days", type=int, choices=range(1, 91), metavar="1-90",
+                        help="Read all sessions within this many UTC days (Beta 29+)")
+    parser.add_argument("--last", type=int, help="Keep only the last N results (default dump has 48)")
     args = parser.parse_args()
+    if args.last is not None and args.last < 1:
+        parser.error("--last must be positive")
     adb = ["adb"] + (["-s", args.serial] if args.serial else [])
     service = "com.murmur.app.beta/com.murmur.app.DictationService"
+    if args.days:
+        service += f" --snap-days={args.days}"
     result = subprocess.run(adb + ["shell", f"dumpsys activity service {service} | grep 'SnapTiming '"],
                             stdout=subprocess.PIPE, text=True)
-    rows = list(parse(result.stdout.splitlines()))[-args.last:]
+    rows = list(parse(result.stdout.splitlines()))
+    if args.days and rows and any("age" not in row for row in rows):
+        sys.exit("No dated archive in this dump. Check that Murmur Beta 29 or later is running.")
+    if args.last:
+        rows = rows[-args.last:]
     if not rows:
         sys.exit("No timings. Check ADB and finish a Quick Dictate session with the system alert.")
-    for build in sorted({r.get("build", 18) for r in rows}):
-        summary([r for r in rows if r.get("build", 18) == build])
+    groups = {}
+    for row in rows:
+        groups.setdefault((row.get("build", 18), row.get("provider", 0)), []).append(row)
+    for key in sorted(groups):
+        summary(groups[key])
 
 
 if __name__ == "__main__":

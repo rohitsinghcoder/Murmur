@@ -87,6 +87,8 @@ internal object Gemini {
     const val ERR_BATCH_EMPTY = 22
     const val ERR_LIVE_NO_SPEECH = 23
     const val ERR_LIVE_SHORT_TIMEOUT = 24
+    const val ERR_LIVE_AMBIENT_TIMEOUT = 25
+    const val AMBIENT_WAIT_MS = 1_100L
 
     // Only abandon a short, stalled turn early. Preserve the normal budget once text arrives.
     internal fun shortRetryMs(audioMs: Long): Long? =
@@ -408,6 +410,7 @@ internal object Gemini {
             private set
         @Volatile var hasInterim = false
             private set
+        val hasPreview get() = hasPartial || hasInterim
         @Volatile var failCode: Int = 0
             private set
 
@@ -547,7 +550,7 @@ internal object Gemini {
                             hasPartial = preview.isNotBlank()
                             emitPartial = preview
                         }
-                    } else if (!ended && content.has("interimInputTranscription")) {
+                    } else if (content.has("interimInputTranscription")) {
                         // Surface ~237 ms interim previews to UI without polluting finalized LiveText.
                         val interim = content.optJSONObject("interimInputTranscription")
                             ?.optStringOrNull("text")?.trim().orEmpty()
@@ -556,7 +559,7 @@ internal object Gemini {
                             val candidate = if (base.isEmpty()) interim else "$base $interim"
                             if (!Cleanup.isMissingInputReply(candidate)) {
                                 hasInterim = true
-                                emitPartial = candidate
+                                if (!ended) emitPartial = candidate
                             }
                         }
                     }
@@ -666,7 +669,7 @@ internal object Gemini {
             }
         }
 
-        fun finish(audioMs: Long = 0L): String {
+        fun finish(audioMs: Long = 0L, lowContrast: Boolean = false): String {
             if (!endInput() && !result.isDone) return ""
             // If endInput deferred waiting for an almost-ready setupComplete, wait briefly for ready.
             val waitDeferred = synchronized(stateLock) { !socketReady && endRequested && !result.isDone }
@@ -689,7 +692,11 @@ internal object Gemini {
             }
             val startedNs = nowNs()
             val recordedEndNs = synchronized(stateLock) { endInputNs }
-            val retryMs = if (finishTimeoutMs == null && !hasPartial) shortRetryMs(audioMs) else null
+            val retryMs = when {
+                finishTimeoutMs != null || hasPreview -> null
+                lowContrast -> AMBIENT_WAIT_MS
+                else -> shortRetryMs(audioMs)
+            }
             try {
                 if (retryMs != null) {
                     val retryOrigin = if (recordedEndNs != 0L) recordedEndNs else startedNs
@@ -699,6 +706,8 @@ internal object Gemini {
                         if (result.isDone) return result.getNow("")
                         val text = transcript.text()
                         when {
+                            hasPreview -> Unit // An interim arrived during the wait.
+                            text.isBlank() && lowContrast -> closeLocked(ERR_LIVE_AMBIENT_TIMEOUT)
                             text.isBlank() -> closeLocked(ERR_LIVE_SHORT_TIMEOUT)
                             Cleanup.isMissingInputReply(text) -> closeLocked(ERR_LIVE_NO_SPEECH)
                             else -> Unit // Let the recognizer finish its revision.

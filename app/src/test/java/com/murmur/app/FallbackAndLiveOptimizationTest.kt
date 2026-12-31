@@ -444,6 +444,56 @@ class FallbackAndLiveOptimizationTest {
     }
 
     @Test
+    fun ambientTurnsSkipRetriesOnlyOnNoTextOrAnEmptyCompletedTurn() {
+        for (empty in listOf(true, false)) {
+            val clock = AtomicLong(1_000_000_000L)
+            val factory = FakeSocketFactory()
+            val stream = Gemini.Session("test", Gemini.options(Language.Auto, true, emptyList()),
+                socketFactory = factory).stream(nowNs = clock::get) {}
+            factory.open()
+            factory.receive("""{"setupComplete":{}}""")
+            assertTrue(stream.endInput())
+            if (empty) factory.receive("""{"serverContent":{"turnComplete":true}}""")
+            clock.addAndGet(Gemini.AMBIENT_WAIT_MS * 1_000_000)
+            val out = TranscriptionCascade.run(
+                hasLive = true, hasGroq = true, canOffline = { error("Unexpected disk access") },
+                isCancelled = { false }, liveFailureCode = { stream.failCode },
+                ambientEmptyTurn = { !stream.hasPreview },
+                tryLive = { stream.finish(60_000, lowContrast = true).let { it to it } },
+                tryGeminiBatch = { error("Unexpected retry") },
+                tryGroq = { error("Unexpected retry") }, tryOffline = { error("Unexpected retry") },
+                onBatchFailure = { fail("Unexpected retry") },
+            )
+            assertEquals(CascadeOutcome(), out)
+            assertEquals(if (empty) Gemini.ERR_LIVE_EMPTY_RESULT else Gemini.ERR_LIVE_AMBIENT_TIMEOUT,
+                stream.failCode)
+        }
+    }
+
+    @Test
+    fun ambientDeadlineProtectsInterimAndLateWordsWithoutCopyingAPreview() {
+        for (field in listOf("interimInputTranscription", "inputTranscription")) {
+            val clock = AtomicLong(1_000_000_000L)
+            val factory = FakeSocketFactory()
+            val stream = Gemini.Session("test", Gemini.options(Language.Auto, true, emptyList()),
+                socketFactory = factory).stream(nowNs = clock::get) {}
+            factory.open()
+            factory.receive("""{"setupComplete":{}}""")
+            stream.endInput()
+            factory.receive("""{"serverContent":{"$field":{"text":"Keep"}}}""")
+            clock.addAndGet(1_600_000_000L)
+            val final = java.util.concurrent.CompletableFuture.supplyAsync { stream.finish(30_000, true) }
+            try {
+                final.get(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+                fail("Should wait for the final revision")
+            } catch (_: java.util.concurrent.TimeoutException) {
+                factory.receive("""{"serverContent":{"inputTranscription":{"text":"Keep this."},"turnComplete":true}}""")
+            }
+            assertEquals("Keep this.", final.get(1, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
+    @Test
     fun shortStallRetriesOnceFromActivityEndAndIgnoresLateLiveResult() {
         val clock = AtomicLong(1_000_000_000L)
         val factory = FakeSocketFactory()

@@ -3,7 +3,8 @@ package com.murmur.app
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import androidx.core.content.edit
+
+internal const val NO_WORDS = "Didn't catch any words"
 
 /** Durations only. No wall times, IDs, audio, transcript, app names or raw key events. */
 internal class SnapTrace(
@@ -33,11 +34,28 @@ internal class SnapTrace(
     @Volatile var released = -1L
     @Volatile var audioMs = -1L
     @Volatile var provider = 0
+    @Volatile var noise = 0
+    @Volatile var liveInterim = -1
     @Volatile var livePartial = -1
+    @Volatile var processing = -1L
+    @Volatile var closed = -1L
+    @Volatile var outcome = 0
+
+    fun ended(error: String?, cancelled: Boolean = false) {
+        outcome = when {
+            cancelled -> CANCELLED
+            error == NO_WORDS -> NO_SPEECH
+            error != null -> FAILED
+            delivering >= 0 || audioMs >= 0 -> DELIVERED
+            else -> 0
+        }
+    }
+
     @Volatile var liveEnd = -1L
     @Volatile var liveDone = -1L
     @Volatile var liveErr = 0
     @Volatile var batchRetry = false
+    @Volatile var batchStart = -1L
     @Volatile var batchErr = 0
     @Volatile var groqRetry = false
     @Volatile var groqStart = -1L
@@ -91,10 +109,11 @@ internal class SnapTrace(
         "create=$create ready=$ready worker=$worker allocStart=$allocStart allocated=$allocated startCall=$startCall mic=$mic " +
         "setupDone=$setupDone tailMs=$tailMs localSilence=${if (localSilence) 1 else 0} " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=28 provider=$provider fallback=$fallback " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=29 provider=$provider fallback=$fallback " +
         "livePartial=$livePartial liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
-        "batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
-        "offlineMode=$offlineMode audioMs=$audioMs " +
+        "batchStart=$batchStart batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
+        "offlineMode=$offlineMode audioMs=$audioMs noise=$noise liveInterim=$liveInterim " +
+        "processing=$processing closed=$closed outcome=${if (copied >= 0) COPIED else outcome} " +
         "prepared=$prepared recognized=$recognized delivering=$delivering"
 
     /**
@@ -103,9 +122,10 @@ internal class SnapTrace(
      * defers snapshotting [row] until [markReleased] so `released` is recorded accurately.
      */
     fun persist(app: Context) {
+        closed = sinceStop()
         val appCtx = app.applicationContext ?: app
         persistWith { sample ->
-            DictationService.diskPool.execute { runCatching { save(appCtx, sample) } }
+            DictationService.diskPool.execute { runCatching { SnapArchive.open(appCtx).append(sample) } }
         }
     }
 
@@ -130,32 +150,16 @@ internal class SnapTrace(
         const val OFFLINE = 4
         const val OFFLINE_NPU = 1
         const val OFFLINE_CPU = 2
-        const val MAX_SAMPLES = 48
-        private const val FILE = "snap_timings"
-        private const val KEY = "beta18"
+        const val COPIED = 1
+        const val NO_SPEECH = 2
+        const val FAILED = 3
+        const val CANCELLED = 4
+        const val DELIVERED = 5
         fun from(intent: Intent, press: Long, created: Long, cold: Boolean): SnapTrace? {
             if (press <= 0 || created - press !in 0L..60000L) return null
             fun timing(name: String) = intent.getLongExtra(name, -1L).coerceIn(-1L, 60000L)
             return SnapTrace(press, timing("idle").coerceAtMost(1L), cold, timing("detect_ms"),
                 timing("checked_ms"), timing("launch_ms"), created - press)
-        }
-
-        // Preserve separate peaks, even when a quick second press follows a slow first one.
-        fun retain(rows: List<String>): List<String> {
-            if (rows.size <= MAX_SAMPLES) return rows
-            val peaks = listOf("mic", "handoff", "copied").map { field ->
-                rows.indices.maxBy { i -> rows[i].substringAfter("$field=", "-1").substringBefore(' ').toLongOrNull() ?: -1L }
-            }.distinct()
-            val recent = rows.indices.reversed().asSequence().filter { it !in peaks }.take(MAX_SAMPLES - peaks.size)
-            return (peaks + recent).sorted().map { rows[it] }
-        }
-
-        fun read(ctx: Context) = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            .getString(KEY, null)?.lines().orEmpty().filter { it.isNotBlank() }
-
-        @Synchronized fun save(ctx: Context, row: String) {
-            val history = retain(read(ctx) + row)
-            ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit { putString(KEY, history.joinToString("\n")) }
         }
     }
 }
@@ -164,7 +168,7 @@ internal class SnapTrace(
 internal object StopTail {
     const val FULL_MS = 220L
 
-    // Read only the remaining tail on the final blocking read, not another full 50 ms.
+    // Read only the remaining tail on the final blocking read, not another full 20 ms.
     fun samplesToRead(capacity: Int, deadline: Long, now: Long): Int {
         if (deadline == Long.MAX_VALUE) return capacity
         val ms = (deadline - now).coerceAtLeast(0)
@@ -173,9 +177,8 @@ internal object StopTail {
     fun duration(quick: Boolean, quietMs: Long): Long =
         when {
             !quick -> FULL_MS
-            // Seven quiet 50 ms blocks already cover the end of the last syllable.
-            quietMs >= 350 -> 0L
-            quietMs >= 150 -> 50L
-            else -> 120L
+            // Credit quiet audio already captured in 20 ms reads. Keep at least 160 ms
+            // around uncertain endings, with the original 120 ms cap for active speech.
+            else -> (160L - quietMs).coerceIn(0L, 120L)
         }
 }

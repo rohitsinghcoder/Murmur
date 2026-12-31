@@ -57,6 +57,10 @@ object AudioEncoder {
         val peakRms: Float,
     )
 
+    internal enum class NoiseProfile(val code: Int) {
+        Unknown(0), Steady(1), LowContrast(2), Foreground(3)
+    }
+
     internal data class SpeechBounds(
         val firstFrame: Int,
         val lastFrame: Int,
@@ -68,7 +72,14 @@ object AudioEncoder {
      * Incremental 20 ms frame RMS tracker for O(1) live VAD and zero-rescan stop decisions.
      * Avoids rescanning all recorded PCM samples when the user stops speaking.
      */
-    internal class IncrementalSpeechTracker(private val sampleRate: Int = SAMPLE_RATE) {
+    internal class IncrementalSpeechTracker(
+        private val sampleRate: Int = SAMPLE_RATE,
+        trackNoise: Boolean = false,
+    ) {
+        // Only Quick Dictate's worker needs the high-frequency envelope. Keep it off the mic thread.
+        private var changes = if (trackNoise) FloatArray(128) else null
+        private var previous = 0f
+        private var changeEnergy = 0.0
         val frameSize = (sampleRate * FRAME_MS / 1000).coerceAtLeast(1)
         private var rms = FloatArray(128)
         private val hist = IntArray(HIST_BINS)
@@ -86,6 +97,17 @@ object AudioEncoder {
                 val take = min(frameSize - inFrame, n - i)
                 var sq = sumSq
                 val end = i + take
+                if (changes != null) {
+                    var prev = previous
+                    var energy = changeEnergy
+                    for (j in i until end) {
+                        val change = chunk[j] - prev
+                        energy += change * change
+                        prev = chunk[j]
+                    }
+                    changeEnergy = energy
+                    previous = prev
+                }
                 while (i < end) {
                     val s = chunk[i]
                     sq += s * s
@@ -103,6 +125,11 @@ object AudioEncoder {
 
         private fun pushFrame(r: Float) {
             if (count == rms.size) rms = rms.copyOf(rms.size * 2)
+            changes?.let {
+                val levels = if (count == it.size) it.copyOf(rms.size).also { grown -> changes = grown } else it
+                levels[count] = sqrt(changeEnergy / frameSize).toFloat()
+                changeEnergy = 0.0
+            }
             rms[count++] = r
             lastFrameRms = r
             if (r > maxRms) maxRms = r
@@ -125,6 +152,35 @@ object AudioEncoder {
                 }
             }
             return MAX_ADAPTIVE_THRESHOLD
+        }
+
+        /**
+         * The trim threshold tops out at .020 RMS to protect continuous speech. A loud fan
+         * can therefore pass every frame. Compare against the *uncapped* 20th percentile
+         * in two bands. First differences preserve a soft word over low-frequency road noise.
+         * Require a sustained rise so an isolated button click cannot qualify as a word.
+         */
+        fun noiseProfile(): NoiseProfile {
+            val high = changes ?: return NoiseProfile.Unknown
+            if (count < 20) return NoiseProfile.Unknown
+            fun floor(values: FloatArray) = values.copyOf(count).apply { sort() }[count / 5]
+            val base = floor(rms)
+            if (base < FLOOR_MAX) return NoiseProfile.Unknown
+            val highBase = floor(high).coerceAtLeast(0.0001f)
+            var rise = 0
+            var strong = 0
+            var steady = true
+            for (i in 0 until count) {
+                val ratio = maxOf(rms[i] / base, high[i] / highBase)
+                rise = if (ratio >= 1.35f) rise + 1 else 0
+                strong = if (ratio >= 2f) strong + 1 else 0
+                if (strong >= MIN_CONTIGUOUS_FRAMES) return NoiseProfile.Foreground
+                if (rise >= MIN_CONTIGUOUS_FRAMES) steady = false
+            }
+            // Mid-band tones can be sustained vowels. Give Live a chance to recognize them.
+            val brightness = highBase / base
+            return if (steady && (brightness >= 0.85f || brightness <= 0.065f)) NoiseProfile.Steady
+                else NoiseProfile.LowContrast
         }
 
         fun bounds(): SpeechBounds {

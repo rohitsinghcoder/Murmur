@@ -141,12 +141,11 @@ internal class QuickLiveSession(
                 posted = true
                 SnapMetrics.markPosted(SystemClock.uptimeMillis())
                 trace?.let { it.posted = it.elapsed() }
-                // Fine-grained exponential promotion checks across the same 600 ms total budget:
-                // catches ColorOS FLAG_PROMOTED_ONGOING as soon as it lands (~4-12 ms) while
-                // keeping full fallback reliability. Never close the activity on eligibility alone.
+                // Check immediately, then back off. Only this session's confirmed promotion
+                // may release the activity, even when a previous checkmark is still visible.
                 val promoted = PROMOTION_POLL_MS.any { pause ->
                     delay(pause)
-                    LiveAlerts.promoted(service, LiveAlerts.RECORDING)
+                    LiveAlerts.promoted(service, LiveAlerts.RECORDING, cancelIntent)
                 }
                 if (!promoted || actions.cancelled || actions.copyRequested ||
                     Murmur.state.value.recordingStartedAt != started ||
@@ -163,8 +162,9 @@ internal class QuickLiveSession(
                     showProcessing()
                     end = awaitEnd(started)
                 }
+                trace?.ended(end.error, actions.cancelled)
                 if (!actions.cancelled && end.error != null) {
-                    toast(if (end.error == "Didn't catch any words") "Didn't catch any words"
+                    toast(if (end.error == NO_WORDS) NO_WORDS
                         else "Dictation failed. Open Murmur for details.")
                 }
                 confirmCopy = actions.copied && end.phase == Phase.Ready && end.error == null
@@ -249,6 +249,7 @@ internal class QuickLiveSession(
     private fun showProcessing() {
         if (detached && posted && !processing && !actions.cancelled) {
             processing = post(AlertStage.Transcribing)
+            if (processing) trace?.let { it.processing = it.sinceStop() }
         }
     }
 
@@ -311,7 +312,6 @@ internal class QuickLiveSession(
     }.getOrDefault(false)
 
     companion object {
-        // Total budget = 600 ms, identical ceiling to the legacy schedule with 4 ms early detection.
-        private val PROMOTION_POLL_MS = longArrayOf(4L, 4L, 8L, 8L, 12L, 16L, 24L, 34L, 50L, 70L, 110L, 130L, 130L)
+        private val PROMOTION_POLL_MS = longArrayOf(0L, 4L, 4L, 8L, 8L, 12L, 16L, 24L, 34L, 50L, 70L, 110L, 130L, 130L)
     }
 }

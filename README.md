@@ -1,6 +1,6 @@
 # Murmur Beta for Android
 
-[Download Murmur Beta 28 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.28) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
+[Download Murmur Beta 29 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.29) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
 
 Dictate into a text field with the voice keyboard or use Quick Dictate to copy a transcript. The signed APK supports arm64 Android 10+, English offline recognition on the CPU, Gemini and Groq. It uses the separate package `com.murmur.app.beta`. The optional Snapdragon QNN runtime and Murmur Key companion are separate developer builds.
 
@@ -37,15 +37,17 @@ Gemini sends the full clip after recording stops. Live streams during recording,
 
 ### Measuring Snap Key latency
 
-Use Beta 28 and Murmur Key 1.4 with the system Live Alert. After installing Key, restart listening and allow the one-time prompt. Use the physical button to record and finish a short phrase. Repeat twice, then compare with a real start after 30+ minutes of inactivity. To avoid keeping either process awake, run the harness after the test.
+In **Settings → Local data & permissions → View timing report**, choose 7, 30 or 90 days. The report shows medians and sample counts for first audio, copy, recordings of 30 seconds or more, and stops without words. Long-press the text to select it. Recording with the Snap Key starts a sample. No debugging connection is required to view the report.
 
-- In Termux, run `python3 scripts/measure-snap.py --last 10` to compare recent sessions by build. Use `--serial localhost:5555` if that is the target in `adb devices`. Missing timings appear as dashes.
-- Run `./scripts/measure-snap.ps1 -SelfTest` for synthetic checks or `./scripts/measure-snap.ps1 -Last 3` to read the latest three samples. Pass `-Serial <device>` with multiple USB or wireless targets.
-- The app keeps up to 48 numeric samples locally for Snap Key sessions, including peaks for mic start, handoff and copy. Use recent samples for representative medians because the retained history favors peaks. No audio, transcript, package names or timestamps go into the samples.
-- Cold means the recorder service was absent. Idle 1 means Key went at least 30 minutes without a press. Idle -1 means the interval is unknown. The first nine stage columns after Idle are individual durations. Mic, FirstAudio, Posted and Handoff are totals from key down. Handoff ends when Murmur requests activity closure. Actual ColorOS animation time is outside the measurement.
-- StopKey, LastRead and Clipboard are totals from the finish press. Release and AfterRelease are individual durations. AfterRelease includes transcription and clipboard delivery. The harness separates preparation, recognition, local retry, final processing, and the clipboard write when available. Beta 20 also identifies the provider and any fallback. LiveEnd measures when the Gemini Live finish signal was queued relative to the stop press. Signal delivery can overlap mic release. Older samples have an unknown provider. An in-alert finish uses the local action time and leaves StopKey blank.
-- In raw Beta 28 `SnapTiming` rows, subtract `allocStart` from `allocated` for microphone allocation. Gemini preparation runs concurrently and finishes at `setupDone`, measured from key down. The `tailMs` field records the extra audio requested when stopping. A clear pause of at least 350 ms needs no extra audio. The `localSilence` flag indicates that Murmur found no speech locally. `livePartial=1` means Live had preview text at the end of capture. A value of 0 means the preview was empty and -1 means no measurement.
-- For clips under four seconds, `liveErr=24` means Live still had no text 1.5 seconds after the app sent the end signal and Murmur switched to batch. Longer clips and turns with text keep the original deadline. `liveErr=12` is a regular timeout and `liveErr=23` marks a missing-input reply.
+Beta 29 keeps numeric samples in private daily files for the current UTC day and the previous 89 days. It prunes expired files on startup, write and read. Diagnostics exclude audio, words, app names, identifiers and exact times. Older versions kept 48 undated samples biased toward slow sessions. Those remain available in the default ADB dump for up to 90 days after upgrading and are excluded from dated reports.
+
+For more detail, run `python3 scripts/measure-snap.py --days 90` with ADB connected and the Murmur service running. Use `--last 10` to limit results and `--serial` to choose a device. The default dump still returns up to 48 recent rows for compatibility with `scripts/measure-snap.ps1`. The Python report groups samples by build and provider.
+
+- `firstAudio` and `handoff` start at the physical press. Handoff ends when Murmur releases its activity after confirming that Android promoted the recording. ColorOS controls the visible animation.
+- `processing`, `lastBuffer`, `liveEnd`, `batchStart`, `copied` and `closed` start at the stop press. They measure the processing notification, final microphone read, Live end signal, start of batch transcription, clipboard write and recorder closure respectively. Missing durations are -1. Closure excludes any time the system keeps the checkmark visible.
+- `outcome` is 1 for copied, 2 for no words, 3 for failure, 4 for cancelled, 5 for text delivered without a confirmed copy and 0 for unknown. `noise` is 0 for unclassified or skipped, 1 for steady noise, 2 for low contrast and 3 for a sustained rise over the background.
+- Quick Dictate checks both volume and high-frequency changes. With no preview, steady hiss or low rumble can finish locally. For loud, low-contrast audio, Live gets 1.1 seconds from the end signal to return text before Murmur skips another upload (`liveErr=25`). Interim or committed words keep the full revision window. A nearby speaker can still sound like dictation. The normal short-clip retry (`liveErr=24`) and network error recovery remain available.
+- Manual stops credit silence already recorded. At 160 ms of quiet no extra audio is requested. Speech at the button press still gets up to 120 ms. Gemini batch refreshes the connection while longer recordings are underway. Live only copies a final result.
 
 System mode always requests a native Live Alert, even from inside Murmur. If the phone cannot promote the recording or setup needs attention, the bottom recorder keeps the controls accessible. Only choosing **Murmur pill** enables the custom top pill.
 

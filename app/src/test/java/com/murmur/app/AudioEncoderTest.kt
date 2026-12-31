@@ -76,6 +76,33 @@ class AudioEncoderTest {
         assertTrue(AudioEncoder.trimAndNormalize(continuous).samples.isNotEmpty())
     }
 
+    private fun noiseProfile(samples: FloatArray): AudioEncoder.NoiseProfile {
+        val tracker = AudioEncoder.IncrementalSpeechTracker(trackNoise = true)
+        // Deliberately split both frames and words across read boundaries.
+        for (i in samples.indices step 517) tracker.add(samples.copyOfRange(i, minOf(i + 517, samples.size)))
+        return tracker.noiseProfile()
+    }
+
+    @Test fun loudSteadyNoiseAndClicksPassTheOldGateButAreNowIdentified() {
+        val random = kotlin.random.Random(29)
+        val hiss = FloatArray(6 * SAMPLE_RATE) { (random.nextFloat() - 0.5f) * 0.14f }
+        val rumble = sineWave(3f, 0.12f, 95f)
+        for (clip in listOf(hiss, rumble, sineWave(0.04f) + hiss + sineWave(0.04f))) {
+            assertTrue(AudioEncoder.hasSpeech(listOf(clip)))
+            assertEquals(AudioEncoder.NoiseProfile.Steady, noiseProfile(clip))
+        }
+    }
+
+    @Test fun aQuietWordAboveRoadNoiseOrAVoicedToneIsProtected() {
+        val road = sineWave(2f, 0.1f, 95f)
+        val word = sineWave(0.2f, 0.04f, 650f)
+        word.indices.forEach { road[it + SAMPLE_RATE] += word[it] }
+        assertEquals(AudioEncoder.NoiseProfile.Foreground, noiseProfile(road))
+        assertEquals(AudioEncoder.NoiseProfile.LowContrast, noiseProfile(sineWave(1f)))
+        assertEquals(AudioEncoder.NoiseProfile.Unknown, noiseProfile(sineWave(0.25f)))
+        assertEquals(AudioEncoder.NoiseProfile.Unknown, noiseProfile(FloatArray(SAMPLE_RATE) + word))
+    }
+
     @Test
     fun wavHeaderAndPcmSamplesAreValid() {
         val samples = floatArrayOf(0f, 0.5f, -0.5f, 1.0f, -1.0f)

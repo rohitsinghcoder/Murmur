@@ -60,10 +60,11 @@ internal object LiveAlerts {
     fun access(ctx: Context): Access {
         if (Build.VERSION.SDK_INT < 36) return Access.Unsupported
         val nm = ctx.getSystemService(NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled()) return Access.NotificationsOff
+        val channel = nm.getNotificationChannel(CHANNEL)
+        channelCreated = channel != null
         return when {
-            !nm.areNotificationsEnabled() -> Access.NotificationsOff
-            (nm.getNotificationChannel(CHANNEL)?.importance ?: NotificationManager.IMPORTANCE_DEFAULT)
-                <= NotificationManager.IMPORTANCE_MIN -> Access.ChannelOff
+            channel != null && channel.importance <= NotificationManager.IMPORTANCE_MIN -> Access.ChannelOff
             !runCatching { nm.canPostPromotedNotifications() }.getOrDefault(false) -> Access.PromotionOff
             else -> Access.Ready
         }
@@ -76,7 +77,12 @@ internal object LiveAlerts {
 
     fun warmBadge(ctx: Context) {
         if (Build.VERSION.SDK_INT >= 36 && roundBadge == null) {
-            runCatching { expandedBadge(ctx.applicationContext ?: ctx) }
+            runCatching {
+                val app = ctx.applicationContext ?: ctx
+                mainIntent(app)
+                launcherSmallIcon(app)
+                expandedBadge(app)
+            }
         }
     }
 
@@ -167,9 +173,10 @@ internal object LiveAlerts {
     }
 
     @RequiresApi(36)
-    fun promoted(ctx: Context, id: Int): Boolean = runCatching {
+    fun promoted(ctx: Context, id: Int, cancel: PendingIntent? = null): Boolean = runCatching {
         ctx.getSystemService(NotificationManager::class.java).activeNotifications.any {
             it.id == id && it.notification.channelId == CHANNEL &&
+                (cancel == null || it.notification.deleteIntent == cancel) &&
                 it.notification.flags and Notification.FLAG_PROMOTED_ONGOING != 0
         }
     }.getOrDefault(false)

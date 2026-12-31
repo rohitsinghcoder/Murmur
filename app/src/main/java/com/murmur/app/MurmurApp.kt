@@ -15,6 +15,7 @@ class MurmurApp : Application() {
                 Prefs.preload(appCtx)
                 LiveAlerts.warmBadge(appCtx)
             }
+            runCatching { SnapArchive.open(appCtx).maintain(appCtx) }
         }
     }
 }

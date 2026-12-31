@@ -13,9 +13,41 @@ class LiveAlertControlsTest {
         assertTrue(LiveAlerts.RECORDING_TIMEOUT_MS > 5 * 60_000L)
     }
 
-    @Test fun completionIsASingleUnboxedCheckWithAShortHold() {
-        assertEquals("✔\uFE0E", LiveAlerts.CHECK)
-        assertTrue(LiveAlerts.CONFIRMATION_MS in 650L..900L)
+    @Test fun stopDismissesTheTimerOnceBeforeMovingCancelIntoTheShade() {
+        val events = mutableListOf<String>()
+        val display = LiveAlertDisplay(
+            { events += "dismiss" },
+            { events += if (it) "shade busy" else "shade ready" },
+        )
+        controls.requestFinish(Phase.Listening)
+        display.finish() // Snap Key
+        display.finish() // Phase.Finishing observer
+        assertEquals(listOf("dismiss", "shade busy"), events)
+        assertTrue(controls.copyIfRequested(locked = false) { events += "copy" })
+        display.close()
+        display.close()
+        display.finish() // late Binder callback
+        assertEquals(listOf("dismiss", "shade busy", "copy", "shade ready"), events)
+    }
+
+    @Test fun cancellationOrFailedPromotionDismissesWithoutShowingProcessing() {
+        val events = mutableListOf<String>()
+        val display = LiveAlertDisplay({ events += "dismiss" }, { fail("Unexpected status") })
+        display.close()
+        display.finish()
+        display.close()
+        assertEquals(listOf("dismiss"), events)
+    }
+
+    @Test fun cancellationInTheShadeRestoresReadyAndBlocksLateCopy() {
+        val events = mutableListOf<String>()
+        val display = LiveAlertDisplay({ events += "dismiss" }, { events += "busy=$it" })
+        controls.requestFinish(Phase.Listening)
+        display.finish()
+        controls.cancel()
+        display.close()
+        assertFalse(controls.copyIfRequested(locked = false) { fail("Cancelled") })
+        assertEquals(listOf("dismiss", "busy=true", "busy=false"), events)
     }
 
     @Test fun onlyCurrentNotificationCanControlRecorder() {

@@ -67,12 +67,35 @@ internal enum class RecorderMode {
     }
 }
 
-internal fun frozenTimer(ms: Long): String {
-    val seconds = ms.coerceAtLeast(0L) / 1000
-    return (seconds / 60).toString().padStart(2, '0') + ":" + (seconds % 60).toString().padStart(2, '0')
-}
+/**
+ * Main thread only. The promoted notification has exactly one layout, the running
+ * chronometer. Stop removes it without ever replacing it with text or a smaller icon.
+ * Only the existing silent service notification carries the processing controls.
+ */
+internal class LiveAlertDisplay(
+    private val dismissTimer: () -> Unit,
+    private val setProcessing: (Boolean) -> Unit,
+) {
+    private enum class Stage { Listening, Processing, Closed }
+    private var stage = Stage.Listening
 
-private enum class AlertStage { Listening, Transcribing }
+    fun finish() {
+        if (stage != Stage.Listening) return
+        stage = Stage.Processing
+        dismissTimer()
+        setProcessing(true)
+    }
+
+    fun close() {
+        val previous = stage
+        stage = Stage.Closed
+        when (previous) {
+            Stage.Listening -> dismissTimer()
+            Stage.Processing -> setProcessing(false)
+            Stage.Closed -> Unit
+        }
+    }
+}
 
 /** Main-thread ownership of one Quick Dictate recording. No user text is stored in the alert. */
 internal class QuickLiveSession(
@@ -90,12 +113,7 @@ internal class QuickLiveSession(
     private var boundSessionId = 0L
     private var job: Job? = null
     private var registered = false
-    private var posted = false
-    private var processing = false
-    private var confirmCopy = false
-    private var timerOrigin = 0L
-    @Volatile private var startElapsed = 0L
-    @Volatile private var stoppedDuration: Long? = null
+    private var display: LiveAlertDisplay? = null
     private val actions = LiveAlertControls(token)
     val detached get() = synchronized(stateLock) { !closed && recorder == null }
 
@@ -123,7 +141,6 @@ internal class QuickLiveSession(
     @RequiresApi(36)
     fun begin() {
         val started = Murmur.state.value.recordingStartedAt ?: return close()
-        startElapsed = started
         // Main.immediate posts the Live Alert synchronously during onCreate instead of waiting
         // behind ActivityThread's onCreate -> onStart -> onResume -> addView pipeline.
         job = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
@@ -136,15 +153,25 @@ internal class QuickLiveSession(
                     addAction(Intent.ACTION_SCREEN_OFF)
                 }, Context.RECEIVER_NOT_EXPORTED)
                 registered = true
-                timerOrigin = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - started)
-                if (!post(AlertStage.Listening)) return@launch
-                posted = true
+                val timerOrigin = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - started)
+                if (!postTimer(timerOrigin)) return@launch
+                display = LiveAlertDisplay(
+                    dismissTimer = {
+                        manager.cancel(LiveAlerts.RECORDING)
+                        trace?.let { it.pillOff = it.sinceStop() }
+                    },
+                    setProcessing = { busy ->
+                        service.updateQuickStatus(if (busy) cancelIntent else null)
+                        if (busy) trace?.let { it.processing = it.sinceStop() }
+                    },
+                )
                 SnapMetrics.markPosted(SystemClock.uptimeMillis())
                 trace?.let { it.posted = it.elapsed() }
                 // Check immediately, then back off. Only this session's confirmed promotion
-                // may release the activity, even when a previous checkmark is still visible.
+                // may release the activity, even after two quick presses.
                 val promoted = PROMOTION_POLL_MS.any { pause ->
                     delay(pause)
+                    if (actions.copyRequested || actions.cancelled) return@launch
                     LiveAlerts.promoted(service, LiveAlerts.RECORDING, cancelIntent)
                 }
                 if (!promoted || actions.cancelled || actions.copyRequested ||
@@ -167,7 +194,6 @@ internal class QuickLiveSession(
                     toast(if (end.error == NO_WORDS) NO_WORDS
                         else "Dictation failed. Open Murmur for details.")
                 }
-                confirmCopy = actions.copied && end.phase == Phase.Ready && end.error == null
             } catch (e: SecurityException) {
                 if (detached) cancel()
             } finally {
@@ -190,7 +216,7 @@ internal class QuickLiveSession(
         if (service.liveSession === this) service.liveSession = null
         job?.cancel()
         if (registered) service.unregisterReceiver(controls)
-        if (posted) service.finishLiveAlert(confirmCopy)
+        display?.close()
         if (wasDetached) trace?.persist(service.applicationContext)
         activity?.showRecorderControls()
     }
@@ -236,21 +262,16 @@ internal class QuickLiveSession(
             actions.requestFinish(Murmur.state.value.phase)
         }
         trace?.finish(-1L, SystemClock.uptimeMillis())
-        if (stoppedDuration == null && startElapsed > 0L) {
-            stoppedDuration = SystemClock.elapsedRealtime() - startElapsed
-        }
-        // Let the signed IPC call return before updating System UI.
+        // The signed companion can finish from a Binder thread. Keep all notification
+        // changes on the main thread and discard a queued stop from a retired session.
         service.mainExecutor.execute {
-            if (service.liveSession === this && android.os.Build.VERSION.SDK_INT >= 36) showProcessing()
+            if (service.liveSession === this) showProcessing()
         }
     }
 
-    @RequiresApi(36)
     private fun showProcessing() {
-        if (detached && posted && !processing && !actions.cancelled) {
-            processing = post(AlertStage.Transcribing)
-            if (processing) trace?.let { it.processing = it.sinceStop() }
-        }
+        if (actions.cancelled) return
+        if (detached) display?.finish() else display?.close()
     }
 
     private fun cancel() {
@@ -261,6 +282,7 @@ internal class QuickLiveSession(
             targetSessionId = boundSessionId
             activity = recorder
         }
+        display?.close()
         if (activity != null) activity.exitRecorder()
         else if (targetSessionId != 0L) service.cancelSession(targetSessionId)
     }
@@ -287,20 +309,14 @@ internal class QuickLiveSession(
         Murmur.state.first { it.recordingStartedAt != started || !it.phase.isActive }
 
     @RequiresApi(36)
-    private fun post(stage: AlertStage): Boolean = runCatching {
+    private fun postTimer(timerOrigin: Long): Boolean = runCatching {
         if (service.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             return false
-        val builder = when (stage) {
-            AlertStage.Listening -> LiveAlerts.builder(service, "Listening", "Press Snap Key again or tap Finish & copy.")
-                .setWhen(timerOrigin)
-                .setUsesChronometer(true)
-                .addAction(Notification.Action.Builder(null, "Finish & copy", action(finishAction)).build())
-            AlertStage.Transcribing -> LiveAlerts.builder(service, "Transcribing…", "Quick Dictate")
-                .setShowWhen(false)
-                .setShortCriticalText(frozenTimer(stoppedDuration ?: (SystemClock.elapsedRealtime() - startElapsed)))
-        }
         val cancel = cancelIntent
-        val notification = builder
+        val notification = LiveAlerts.builder(service, "Listening", "Press Snap Key again or tap Finish & copy.")
+            .setWhen(timerOrigin)
+            .setUsesChronometer(true)
+            .addAction(Notification.Action.Builder(null, "Finish & copy", action(finishAction)).build())
             .setTimeoutAfter(LiveAlerts.RECORDING_TIMEOUT_MS)
             .setDeleteIntent(cancel)
             .addAction(Notification.Action.Builder(null, "Cancel", cancel).build())

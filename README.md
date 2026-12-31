@@ -1,6 +1,6 @@
 # Murmur Beta for Android
 
-[Download Murmur Beta 31 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.31) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
+[Download Murmur Beta 32 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.32) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
 
 Dictate into a text field with the voice keyboard or use Quick Dictate to copy a transcript. The signed APK supports arm64 Android 10+, English offline recognition on the CPU, Gemini and Groq. It uses the separate package `com.murmur.app.beta`. The optional Snapdragon QNN runtime and Murmur Key companion are separate developer builds.
 
@@ -33,7 +33,7 @@ For a native Live Alert, Murmur skips building its recorder screen unless startu
 
 ### Choosing a transcription provider
 
-Gemini sends the full clip after recording stops. Live streams during recording, so audio may already have been sent if you cancel. It signals the end of the turn as soon as the last audio block is queued. If Live fails, Murmur can retry the full recording with Gemini. Offline keeps recognition local. See [Google's Live transcription guide](https://aistudio.google.com/docs/live-api/live-transcribe).
+Gemini sends the full clip after recording stops. Live streams during recording, so audio may already have been sent if you cancel. It signals the end of the turn as soon as the last audio block is queued. If Live fails, Murmur retries the full recording with Gemini first, including after a 1011 disconnect. Only a failed Gemini batch request can trigger a configured Groq fallback. A confirmed no-speech response ends the session. For recordings of at least 30 seconds with a Live preview, Murmur starts preparing a local retry after 600 ms of waiting. This can use extra CPU. It keeps waiting for the final answer and sends no duplicate audio while Live is pending. Offline keeps recognition local. See [Google's Live transcription guide](https://aistudio.google.com/docs/live-api/live-transcribe).
 
 ### Measuring Snap Key latency
 
@@ -45,6 +45,8 @@ For more detail, run `python3 scripts/measure-snap.py --days 90` with ADB connec
 
 - `firstAudio` and `handoff` start at the physical press. Handoff ends when Murmur releases its activity after confirming that Android promoted the recording. ColorOS controls the visible animation.
 - `processing`, `lastBuffer`, `liveEnd`, `batchStart`, `copied` and `closed` start at the stop press. They measure the processing notification, final microphone read, Live end signal, start of batch transcription, clipboard write and recorder closure respectively. Missing durations are -1. Beta 31 records `checkPosted` when Murmur posts a successful checkmark. On sessions dismissed directly, `pillOff` measures the removal request. Fast sessions skip the intermediate processing update. ColorOS controls the on-screen animation.
+- Beta 32 records the network type at startup (`network` is 0 for unknown or disconnected, 1 for Wi-Fi, 2 for cellular, 3 for VPN and 4 for other). It records no network name or address. `liveDroppedAt` is the audio duration when a stream failed during recording. `batchDone` includes failed responses.
+- `speculative` marks a request to prepare a retry early. `encodeStart` and `encodeDone` measure preparation from stop. `encodeCpu` measures milliseconds on the encoding thread, excluding work in system codec processes. It cannot measure battery drain. A cancelled preparation may finish after the timing sample closes.
 - `outcome` is 1 for copied, 2 for no words, 3 for failure, 4 for cancelled, 5 for text delivered without a confirmed copy and 0 for unknown. `noise` is 0 for unclassified or skipped, 1 for steady noise, 2 for low contrast and 3 for a sustained rise over the background.
 - Quick Dictate checks both volume and high-frequency changes. With no preview, steady hiss or low rumble can finish locally. For loud, low-contrast audio, Live gets 1.1 seconds from the end signal to return text before Murmur skips another upload (`liveErr=25`). Interim or committed words keep the full revision window. A nearby speaker can still sound like dictation. The normal short-clip retry (`liveErr=24`) and network error recovery remain available.
 - Manual stops credit silence already recorded. At 160 ms of quiet no extra audio is requested. Speech at the button press still gets up to 120 ms. Gemini batch refreshes the connection while longer recordings are underway. Live only copies a final result.

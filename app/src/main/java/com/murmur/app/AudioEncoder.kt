@@ -499,10 +499,19 @@ object AudioEncoder {
         ctx: Context,
         prepared: PreparedAudio,
         sampleRate: Int = SAMPLE_RATE,
-    ): EncodedAudio {
+    ): EncodedAudio = checkNotNull(encodeUnlessCancelled(ctx, prepared, sampleRate) { false })
+
+    internal fun encodeUnlessCancelled(
+        ctx: Context,
+        prepared: PreparedAudio,
+        sampleRate: Int = SAMPLE_RATE,
+        cancelled: () -> Boolean,
+    ): EncodedAudio? {
+        if (cancelled()) return null
         val durationMs = prepared.samples.size * 1000L / sampleRate
         if (prepared.samples.size > sampleRate * M4A_THRESHOLD_SECONDS) {
-            val m4a = runCatching { encodeAacM4a(ctx, prepared.samples, sampleRate) }.getOrNull()
+            val m4a = runCatching { encodeAacM4a(ctx, prepared.samples, sampleRate, cancelled) }.getOrNull()
+            if (cancelled()) return null
             if (m4a != null && m4a.isNotEmpty()) {
                 return EncodedAudio(
                     bytes = m4a,
@@ -575,7 +584,7 @@ object AudioEncoder {
      * 32 KB/sec for WAV). Streams float->PCM16 directly into codec input buffers with non-blocking
      * pipelined input/output drain loops (eliminating full-clip PCM copies and 10 ms poll stalls).
      */
-    private fun encodeAacM4a(ctx: Context, samples: FloatArray, sampleRate: Int): ByteArray? {
+    private fun encodeAacM4a(ctx: Context, samples: FloatArray, sampleRate: Int, cancelled: () -> Boolean): ByteArray? {
         val tmp = File.createTempFile("murmur-aac-", ".m4a", ctx.cacheDir)
         var codec: MediaCodec? = null
         var muxer: MediaMuxer? = null
@@ -604,7 +613,7 @@ object AudioEncoder {
             val deadlineNs = System.nanoTime() + (totalSamples * 1_000_000_000L / rateLong).coerceIn(5_000_000_000L, 15_000_000_000L)
 
             while (!outputDone) {
-                if (System.nanoTime() > deadlineNs) return null
+                if (cancelled() || System.nanoTime() > deadlineNs) return null
                 var progressed = false
                 // Feed all immediately available input buffers without blocking.
                 while (!inputDone) {

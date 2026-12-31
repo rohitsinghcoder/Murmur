@@ -85,12 +85,40 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
     val copy = mutableListOf<Int>()
     val longCopy = mutableListOf<Int>()
     val noWords = mutableListOf<Int>()
+    val liveWait = mutableListOf<Int>()
+    val batchWait = mutableListOf<Int>()
+    val longDirect = mutableListOf<Int>()
+    val longRetry = mutableListOf<Int>()
+    var opens = 0
+    var slowOpens = 0
+    var live = 0
+    var direct = 0
+    var batch = 0
+    var groq = 0
+    var faults = 0
+    var timeouts = 0
     var samples = 0
     var empty = 0
     var failed = 0
     var cancelled = 0
     forEach(days, day) { _, row ->
-        fun field(key: String) = row.substringAfter(" $key=", "").substringBefore(' ').toIntOrNull() ?: -1
+        val fields = " $row"
+        fun field(key: String): Int {
+            val index = fields.indexOf(" $key=")
+            if (index < 0) return -1
+            val start = index + key.length + 2
+            val end = fields.indexOf(' ', start).takeIf { it >= 0 } ?: fields.length
+            return fields.substring(start, end).toIntOrNull() ?: -1
+        }
+        fun interval(start: String, end: String): Int? {
+            val from = field(start)
+            val to = field(end)
+            return if (from >= 0 && to >= from) to - from else null
+        }
+        interval("allocStart", "allocated")?.let {
+            opens++
+            if (it >= 200) slowOpens++
+        }
         samples++
         field("firstAudio").takeIf { it >= 0 }?.let(first::add)
         field("checkPosted").takeIf { it >= 0 }?.let(check::add)
@@ -107,6 +135,32 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
             copy.add(it)
             if (field("audioMs") >= 30_000) longCopy.add(it)
         }
+        if (field("provider") != SnapTrace.LIVE || field("localSilence") == 1 ||
+            field("outcome") == SnapTrace.CANCELLED) return@forEach
+        live++
+        when (field("liveErr")) {
+            1011 -> faults++
+            Gemini.ERR_LIVE_SETUP_TIMEOUT, Gemini.ERR_LIVE_FINISH_TIMEOUT,
+            Gemini.ERR_LIVE_SHORT_TIMEOUT, Gemini.ERR_LIVE_AMBIENT_TIMEOUT -> timeouts++
+        }
+        interval("batchStart", "batchDone")?.let(batchWait::add)
+        val copied = field("copied")
+        if (copied < 0) return@forEach
+        // Earlier builds could try Groq before Gemini. Use the last attempted tier.
+        val googleStart = field("batchStart")
+        val groqStart = field("groqStart")
+        val retried = maxOf(googleStart, groqStart, field("fallback")) >= 0
+        when {
+            field("fallback") >= 0 -> Unit
+            googleStart > groqStart -> batch++
+            groqStart > googleStart -> groq++
+            !retried && field("liveErr") == 0 -> {
+                direct++
+                interval("liveEnd", "liveDone")?.let(liveWait::add)
+                if (field("audioMs") >= 30_000) longDirect.add(copied)
+            }
+        }
+        if (retried && field("audioMs") >= 30_000) longRetry.add(copied)
     }
     if (samples == 0) return "No Snap Key sessions in the last $days days."
     return buildString {
@@ -125,5 +179,19 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
         median("Stop to copy", copy)
         median("Stop to copy, 30s+", longCopy)
         median("Stop to close, no words", noWords)
+        if (opens > 0) append("\nMic opens ≥200 ms   $slowOpens/$opens")
+        if (live > 0) {
+            append("\n\nGemini Live · $live sessions")
+            append("\nError 1011 · $faults   Timeouts · $timeouts")
+            append("\nCopies · $direct Live · $batch Gemini retry · $groq Groq")
+            median("Live wait", liveWait)
+            if (liveWait.isNotEmpty()) {
+                val p95 = liveWait[liveWait.size - 1 - liveWait.size / 20]
+                append("\nLive wait p95   $p95 ms")
+            }
+            median("Gemini retry request", batchWait)
+            median("30s+ copy, Live", longDirect)
+            median("30s+ copy, recovered", longRetry)
+        }
     }
 }

@@ -14,8 +14,13 @@ def parse(lines):
             yield {k: int(v) for k, v in re.findall(r"([a-zA-Z]+)=(-?\d+)", line)}
 
 
-def distribution(rows, field):
-    values = sorted(row[field] for row in rows if row.get(field, -1) >= 0)
+def distribution(rows, field, start=None):
+    values = []
+    for row in rows:
+        origin = row.get(start, -1) if start else 0
+        if row.get(field, -1) >= origin >= 0:
+            values.append(row[field] - origin)
+    values.sort()
     if not values:
         return "-"
     return (f"{statistics.median(values):.0f} ms median · "
@@ -40,8 +45,37 @@ def summary(rows):
     print(f"Median ms   First audio {duration('firstAudio')}   Stop to copy {duration('copied')}")
     print(f"Key detection {duration('detect')}   Open mic {duration('allocated', 'allocStart')}")
     print(f"Live wait {duration('liveDone', 'liveEnd')}   Copy {duration('copied', 'recognized')}")
+    print(f"Mic allocation   {distribution(rows, 'allocated', 'allocStart')}")
+    print(f"Android startRecording   {distribution(rows, 'mic', 'startCall')}")
+    print(f"First read   {distribution(rows, 'firstAudio', 'mic')}")
+    if rows[-1].get("provider") == 2:
+        turns = [r for r in rows if r.get("outcome") != 4 and r.get("localSilence") != 1]
+        direct = [r for r in turns if r.get("copied", -1) >= 0 and r.get("liveErr") == 0
+                  and max(r.get(k, -1) for k in ("batchStart", "groqStart", "fallback")) < 0]
+        retries = [r for r in turns if r.get("batchStart", -1) >= 0]
+        recovered = [r for r in retries if r.get("copied", -1) >= 0 and r.get("fallback", -1) < 0
+                     and r["batchStart"] > r.get("groqStart", -1)]
+        faults = sum(r.get("liveErr") == 1011 for r in turns)
+        print(f"Live turns {len(turns)}   Direct copies {len(direct)}   1011 errors {faults}")
+        if any("liveDroppedAt" in r for r in turns):
+            drops = [r for r in turns if r.get("liveDroppedAt", -1) >= 0]
+            print(f"Mid-recording disconnects {len(drops)}   Audio before drop {distribution(drops, 'liveDroppedAt')}")
+        print(f"Gemini retry copies {len(recovered)}/{len(retries)}   Groq attempts {count('groqRetry', 1)}")
+        print(f"Direct 30s+   {distribution([r for r in direct if r.get('audioMs', 0) >= 30000], 'copied')}")
+        print(f"Gemini recovery   {distribution(recovered, 'copied')}")
+        for code, name in ((1, 'Wi-Fi'), (2, 'Mobile'), (3, 'VPN'), (4, 'Other')):
+            group = [r for r in turns if r.get("network") == code]
+            if group:
+                print(f"{name}   1011 errors {sum(r.get('liveErr') == 1011 for r in group)}/{len(group)}"
+                      f"   Stop to copy {distribution(group, 'copied')}")
+    if any("encodeStart" in r for r in rows):
+        early = [r for r in rows if r.get("speculative") == 1]
+        used = sum(r.get("batchStart", -1) >= 0 for r in early)
+        print(f"Early encodes requested {len(early)}   Used for retry {used}")
+        print(f"Encoding wall time   {distribution(rows, 'encodeDone', 'encodeStart')}")
+        print(f"Encoder thread CPU   {distribution(rows, 'encodeCpu')}")
     if any(r.get("batchStart", -1) >= 0 for r in rows):
-        print(f"Stop to batch upload {duration('batchStart')}   Upload to result {duration('recognized', 'batchStart')}")
+        print(f"Stop to batch upload {duration('batchStart')}   Batch request {distribution(rows, 'batchDone', 'batchStart')}")
     print(f"Live timeouts {count('liveErr', 12)}   Early retries {count('liveErr', 24)}")
     if any('tailMs' in r for r in rows):
         print(f"Quiet stops {count('tailMs', 0)}   Local silence {count('localSilence', 1)}")

@@ -52,37 +52,17 @@ class OptimizationVerificationTest {
     }
 
     @Test
-    fun cascadeUsesGroqFirstWhenLiveDiedMidRecordingWithServerFault() {
+    fun cascadeKeepsGeminiWhenLiveDiedMidRecording() {
         val order = mutableListOf<String>()
         val outcome = TranscriptionCascade.run(
             hasLive = false,
             hasGroq = true,
-            priorLiveFailureCode = 1011,
             canOffline = { false },
             isCancelled = { false },
             tryLive = { fail("Live already died mid-recording"); "" to "" },
             tryGeminiBatch = { order += "gemini"; "g" to "g" },
             tryGroq = { order += "groq"; Triple("hello", "Hello.", "Groq") },
             tryOffline = { order += "offline"; "" to "" },
-        )
-        assertEquals(CascadeTier.Groq, outcome.tier)
-        assertEquals("Hello.", outcome.finalText)
-        assertEquals(listOf("groq"), order)
-    }
-
-    @Test
-    fun cascadeStillTriesGeminiBatchFirstOnNonServerMidRecordingDrop() {
-        val order = mutableListOf<String>()
-        val outcome = TranscriptionCascade.run(
-            hasLive = false,
-            hasGroq = true,
-            priorLiveFailureCode = 1006,
-            canOffline = { false },
-            isCancelled = { false },
-            tryLive = { "" to "" },
-            tryGeminiBatch = { order += "gemini"; "ok" to "Ok." },
-            tryGroq = { order += "groq"; Triple("q", "Q.", "Groq") },
-            tryOffline = { "" to "" },
         )
         assertEquals(CascadeTier.GeminiBatch, outcome.tier)
         assertEquals(listOf("gemini"), order)

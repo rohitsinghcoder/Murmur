@@ -58,6 +58,13 @@ internal class SnapTrace(
     @Volatile var liveErr = 0
     @Volatile var batchRetry = false
     @Volatile var batchStart = -1L
+    @Volatile var liveDroppedAt = -1L
+    @Volatile var network = 0
+    @Volatile var batchDone = -1L
+    @Volatile var encodeStart = -1L
+    @Volatile var encodeDone = -1L
+    @Volatile var encodeCpu = -1L
+    @Volatile var speculative = false
     @Volatile var batchErr = 0
     @Volatile var groqRetry = false
     @Volatile var groqStart = -1L
@@ -111,8 +118,10 @@ internal class SnapTrace(
         "create=$create ready=$ready worker=$worker allocStart=$allocStart allocated=$allocated startCall=$startCall mic=$mic " +
         "setupDone=$setupDone tailMs=$tailMs localSilence=${if (localSilence) 1 else 0} " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=31 provider=$provider fallback=$fallback " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=32 provider=$provider fallback=$fallback " +
         "livePartial=$livePartial liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
+        "network=$network liveDroppedAt=$liveDroppedAt batchDone=$batchDone speculative=${if (speculative) 1 else 0} " +
+        "encodeStart=$encodeStart encodeDone=$encodeDone encodeCpu=$encodeCpu " +
         "batchStart=$batchStart batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
         "offlineMode=$offlineMode audioMs=$audioMs noise=$noise liveInterim=$liveInterim " +
         "checkPosted=$checkPosted pillOff=$pillOff processing=$processing closed=$closed outcome=${if (copied >= 0) COPIED else outcome} " +

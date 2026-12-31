@@ -74,18 +74,8 @@ internal fun classifyGroqError(error: Throwable?): Int = when (error) {
     else -> Gemini.ERR_BATCH_IO
 }
 
-internal fun isLiveServerFault(failCode: Int): Boolean =
-    failCode == Gemini.ERR_LIVE_SERVER_ERROR ||
-        failCode == 429 ||
-        failCode in 500..599 ||
-        failCode in 1011..1013
-
-/**
- * Enforces the deterministic cloud-first fallback order:
- * Gemini Live -> Gemini normal -> Groq -> Local offline (last resort, unloaded in finally).
- * When Gemini Live fails with a server-side fault (1011-1013 / 429 / 5xx) and Groq is configured,
- * Groq is tried before Gemini normal to avoid stalling behind an overloaded Gemini backend.
- */
+/** A failed Live socket says nothing about the separate Gemini batch endpoint.
+ * Always try that endpoint before sending audio to a configured secondary provider. */
 internal object TranscriptionCascade {
     fun run(
         hasLive: Boolean,
@@ -97,14 +87,12 @@ internal object TranscriptionCascade {
         tryGroq: () -> Triple<String, String, String>,
         tryOffline: () -> Pair<String, String>,
         liveFailureCode: () -> Int = { 0 },
-        priorLiveFailureCode: Int = 0,
         ambientEmptyTurn: () -> Boolean = { false },
         onLiveDone: (ok: Boolean) -> Unit = {},
         onBatchFailure: (Throwable?) -> Unit = {},
         onGroqFailure: (Throwable?) -> Unit = {},
         onOfflineFinally: () -> Unit = {},
     ): CascadeOutcome {
-        var groqFirst = !hasLive && hasGroq && isLiveServerFault(priorLiveFailureCode)
         if (hasLive) {
             if (isCancelled()) return CascadeOutcome(cancelled = true)
             val (liveRaw, liveFinal) = tryLive()
@@ -117,7 +105,6 @@ internal object TranscriptionCascade {
             val code = liveFailureCode()
             if (code == Gemini.ERR_LIVE_NO_SPEECH || code == Gemini.ERR_LIVE_AMBIENT_TIMEOUT ||
                 (code == Gemini.ERR_LIVE_EMPTY_RESULT && ambientEmptyTurn())) return CascadeOutcome()
-            groqFirst = hasGroq && isLiveServerFault(code)
         }
 
         var batchFailure: Throwable? = null
@@ -161,13 +148,8 @@ internal object TranscriptionCascade {
             return null
         }
 
-        if (groqFirst) {
-            runGroq()?.let { return it }
-            runBatch()?.let { return it }
-        } else {
-            runBatch()?.let { return it }
-            runGroq()?.let { return it }
-        }
+        runBatch()?.let { return it }
+        runGroq()?.let { return it }
 
         if (isCancelled()) return CascadeOutcome(cancelled = true)
         if (canOffline()) {
@@ -594,7 +576,7 @@ class DictationService : Service() {
                 Gemini.warmUp()
                 if (hasActiveKey) Gemini.warmUpNetwork(forLiveWebSocket = active == Provider.Live)
             }
-            if (hasActiveKey && (active == Provider.Groq || Prefs.groqApiKey(applicationContext).isNotBlank())) {
+            if (hasActiveKey && active == Provider.Groq) {
                 GroqClient.warmUp()
             }
         }
@@ -880,98 +862,65 @@ class DictationService : Service() {
         val hasCloudKey = activeProvider != Provider.Offline && activeKey.isNotBlank()
         val keyFailed = activeProvider != Provider.Offline && Prefs.keyStatus(this, activeProvider) == KeyStatus.Failed
 
-        val route = chooseSessionRoute(
-            useCloud = hasCloudKey,
-            networkAvailable = isNetworkAvailable(),
-            isGoogle = activeProvider.google,
-            isVoiceEdit = selectedText != null,
-            modelInstalled = { Engine.isModelInstalled(this) },
-        )
-        if (route == SessionRoute.RejectOfflineVoiceEdit) {
-            fail(
-                if (keyFailed) "Add a Google AI Studio / Groq API key or download an offline model in Settings."
-                else "Voice editing needs a connection. Selection unchanged.",
-            )
-            return
-        }
-        if (route == SessionRoute.OfflineCaptureForRetry && keyFailed) {
-            fail("Add a Google AI Studio / Groq API key or download an offline model in Settings.")
-            return
-        }
-        if (route == SessionRoute.Gemini && Gemini.isOversizedSourceText(selectedText)) {
-            fail("Selection unchanged.")
-            return
-        }
-
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             fail("Microphone permission is missing.")
             return
         }
-        // Prepare vocabulary, credentials and the socket while Android opens the mic.
-        // The reader can queue early PCM even if setup is still running.
-        val setup = if (route == SessionRoute.Gemini) {
-            FutureTask { prepareGemini(s, selectedText, activeProvider, activeKey) }.also(netPool::execute)
-        } else null
 
-        fun micUnavailable(message: String) {
-            s.cancelled = true
-            setup?.cancel(false)
-            s.google?.cancel()
-            fail(message)
-        }
-
-        // Preserve stop-time HAL release overlap while serializing the NEXT allocation after release.
+        // Only the audio thread touches AudioRecord, from construction through release.
+        // A plain Quick Dictate press captures even when offline, so the network lookup
+        // can run in parallel. Edits and key errors still require a route decision first.
         prevReleaseDone?.let { latch ->
             if (!latch.await(2_000L, TimeUnit.MILLISECONDS)) {
-                return micUnavailable("The microphone is busy or unavailable.")
+                return fail("The microphone is busy or unavailable.")
             }
         }
-        if (s.cancelled) {
-            setup?.cancel(false)
-            s.google?.cancel()
-            return resetToIdle()
-        }
-
-        s.trace?.let { it.allocStart = it.elapsed() }
-        val audio = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_FLOAT,
-                inputBufferBytes,
-            )
-        } catch (e: SecurityException) {
-            return micUnavailable("Microphone permission is missing.")
-        } catch (e: IllegalArgumentException) {
-            return micUnavailable("The microphone is busy or unavailable.")
-        }
-        if (audio.state != AudioRecord.STATE_INITIALIZED) {
-            audio.release()
-            return micUnavailable("The microphone is busy or unavailable.")
-        }
-
-        s.trace?.let { it.allocated = it.elapsed() }
+        if (s.cancelled) return resetToIdle()
         val queue = LinkedBlockingQueue<FloatArray>()
-        val emitInputEnded = route == SessionRoute.OfflineTranscribe
-        prevReleaseDone = s.releaseDone
-        s.trace?.expectRelease()
-        try {
-            micExecutor.execute { record(s, audio, queue, emitInputEnded = emitInputEnded) }
-        } catch (_: Throwable) {
-            runCatching { audio.release() }
-            s.releaseDone.countDown()
-            s.trace?.markReleased()
-            return micUnavailable("The microphone is busy or unavailable.")
+        fun startMic(emitInputEnded: Boolean) {
+            prevReleaseDone = s.releaseDone
+            s.trace?.expectRelease()
+            try {
+                micExecutor.execute { record(s, queue, emitInputEnded) }
+            } catch (e: Throwable) {
+                s.releaseDone.countDown()
+                s.trace?.markReleased()
+                throw e
+            }
         }
 
+        val earlyMic = s.quick && selectedText == null && !keyFailed
         try {
+            if (earlyMic) startMic(emitInputEnded = true)
+            val route = chooseSessionRoute(
+                useCloud = hasCloudKey,
+                networkAvailable = isNetworkAvailable(s.trace),
+                isGoogle = activeProvider.google,
+                isVoiceEdit = selectedText != null,
+                modelInstalled = { Engine.isModelInstalled(this) },
+            )
+            if (route == SessionRoute.RejectOfflineVoiceEdit) {
+                fail(
+                    if (keyFailed) "Add a Google AI Studio / Groq API key or download an offline model in Settings."
+                    else "Voice editing needs a connection. Selection unchanged.",
+                )
+                return
+            }
+            if (route == SessionRoute.OfflineCaptureForRetry && keyFailed) {
+                fail("Add a Google AI Studio / Groq API key or download an offline model in Settings.")
+                return
+            }
+            if (route == SessionRoute.Gemini && Gemini.isOversizedSourceText(selectedText)) {
+                fail("Selection unchanged.")
+                return
+            }
+
+            if (!earlyMic) startMic(emitInputEnded = route == SessionRoute.OfflineTranscribe)
             when (route) {
                 SessionRoute.RejectOfflineVoiceEdit -> Unit
                 SessionRoute.Gemini -> {
-                    // FutureTask runs once. If the pool is busy we can take over a queued task.
-                    checkNotNull(setup).run()
-                    val prepared = setup.get() ?: return resetToIdle()
+                    val prepared = prepareGemini(s, selectedText, activeProvider, activeKey)
+                        ?: return resetToIdle()
                     runGemini(s, queue, appPackage, beforeCursor, selectedText, prepared, onText)
                 }
                 SessionRoute.Groq -> {
@@ -988,7 +937,7 @@ class DictationService : Service() {
             s.recording = false
             s.google?.cancel()
             s.cancelHandle.cancel()
-            runCatching { s.releaseDone.await(500, TimeUnit.MILLISECONDS) }
+            if (prevReleaseDone === s.releaseDone) runCatching { s.releaseDone.await(500, TimeUnit.MILLISECONDS) }
             throw e
         }
     }
@@ -1050,6 +999,7 @@ class DictationService : Service() {
         var cachedBounds: AudioEncoder.SpeechBounds? = null
         var midRecordingLiveErr = 0
         var hadPreview = false
+        var pendingEncode: FutureTask<EncodedAudio?>? = null
         var nextWarmup = 25L * SAMPLE_RATE
         try {
             while (true) {
@@ -1070,11 +1020,14 @@ class DictationService : Service() {
                 if (stream?.send(block) == false) {
                     hadPreview = stream.hasPreview
                     midRecordingLiveErr = stream.failCode
-                    s.trace?.liveErr = midRecordingLiveErr
+                    s.trace?.let {
+                        it.liveErr = midRecordingLiveErr
+                        it.liveDroppedAt = count * 1000 / SAMPLE_RATE
+                    }
                     stream.close()
                     stream = null
-                    // Proactively warm Groq connection while user finishes speaking so fallback is instant.
-                    if (groqKey.isNotBlank()) netPool.execute { GroqClient.warmUp() }
+                    // A failed socket can leave the HTTP path cold. Warm it without sending audio.
+                    netPool.execute { if (!s.cancelled) Gemini.warmUpNetwork(cooldownMs = 5_000L) }
                     report { it.copy(partial = "", statusHint = "Live unavailable · using Gemini") }
                 }
             }
@@ -1108,17 +1061,32 @@ class DictationService : Service() {
                 activeStream?.endInput()
                 s.trace?.let { it.prepared = it.sinceStop() }
                 report { it.copy(phase = Phase.Finishing, statusHint = "Transcribing…") }
-                // Lazily trim/normalize & encode ONLY when a batch/fallback tier actually needs it,
-                // keeping the happy Gemini Live path zero-copy after stop.
-                var preparedAudio: AudioEncoder.PreparedAudio? = null
-                fun getPrepared(): AudioEncoder.PreparedAudio =
-                    preparedAudio ?: AudioEncoder.prepareBlocks(blocks, cachedBounds).also { preparedAudio = it }
-                var encodedAudio: EncodedAudio? = null
+                // Blocks are immutable after END. Share one local preparation across Live
+                // recovery, both HTTP providers, offline fallback and failed-clip storage.
+                val preparedAudio by lazy { AudioEncoder.prepareBlocks(blocks, cachedBounds) }
+                lateinit var encode: FutureTask<EncodedAudio?>
+                encode = FutureTask {
+                    if (s.cancelled || encode.isCancelled) return@FutureTask null
+                    val cpuStart = SystemClock.currentThreadTimeMillis()
+                    s.trace?.let { it.encodeStart = it.sinceStop() }
+                    try {
+                        if (preparedAudio.samples.isEmpty()) null
+                        else AudioEncoder.encodeUnlessCancelled(applicationContext, preparedAudio) {
+                            s.cancelled || encode.isCancelled
+                        }
+                    } finally {
+                        s.trace?.let {
+                            it.encodeCpu = SystemClock.currentThreadTimeMillis() - cpuStart
+                            it.encodeDone = it.sinceStop()
+                        }
+                    }
+                }
+                pendingEncode = encode
                 fun getEncoded(): EncodedAudio? {
-                    encodedAudio?.let { return it }
-                    val prep = getPrepared()
-                    if (prep.samples.isEmpty()) return null
-                    return AudioEncoder.encodeForUpload(this, prep).also { encodedAudio = it }
+                    // Run immediately if no speculation started or the executor is busy.
+                    // FutureTask guarantees that only one caller enters the codec.
+                    encode.run()
+                    return encode.get().takeUnless { s.cancelled }
                 }
 
                 val outcome = TranscriptionCascade.run(
@@ -1127,16 +1095,21 @@ class DictationService : Service() {
                     canOffline = { selection == null && Engine.isModelInstalled(this) },
                     isCancelled = { s.cancelled },
                     liveFailureCode = { activeStream?.failCode ?: 0 },
-                    priorLiveFailureCode = midRecordingLiveErr,
                     ambientEmptyTurn = { lowContrast && activeStream?.hasPreview == false },
                     tryLive = {
-                        val liveRaw = activeStream!!.finish(duration, lowContrast)
+                        val liveRaw = activeStream!!.finish(duration, lowContrast) {
+                            if (!s.cancelled) {
+                                s.trace?.speculative = true
+                                netPool.execute(encode)
+                            }
+                        }
                         s.trace?.let { it.liveDone = it.sinceStop() }
                         if (liveRaw.isBlank()) "" to ""
                         else liveRaw to PersonalMemory.applyDeterministic(this, liveRaw)
                     },
                     onLiveDone = { ok ->
                         if (ok) {
+                            encode.cancel(false)
                             s.trace?.let { it.recognized = it.sinceStop() }
                         } else {
                             s.trace?.liveErr = activeStream?.failCode?.takeIf { it != 0 }
@@ -1157,7 +1130,11 @@ class DictationService : Service() {
                                 fallbackWithGroq = (activeStream != null || midRecordingLiveErr != 0) && groqKey.isNotBlank(),
                             )
                             s.trace?.let { it.batchStart = it.sinceStop() }
-                            val batchRaw = google.transcribe(upload.bytes, upload.mimeType, upload.durationMs, batchTimeout)
+                            val batchRaw = try {
+                                google.transcribe(upload.bytes, upload.mimeType, upload.durationMs, batchTimeout)
+                            } finally {
+                                s.trace?.let { it.batchDone = it.sinceStop() }
+                            }
                             if (batchRaw.isBlank()) "" to ""
                             else {
                                 s.trace?.let { it.recognized = it.sinceStop() }
@@ -1190,7 +1167,7 @@ class DictationService : Service() {
                     },
                     onGroqFailure = { e -> s.trace?.groqErr = classifyGroqError(e) },
                     tryOffline = {
-                        val prep = getPrepared()
+                        val prep = preparedAudio
                         if (prep.samples.isEmpty()) {
                             "" to ""
                         } else {
@@ -1233,6 +1210,7 @@ class DictationService : Service() {
                 }
             }
         } finally {
+            pendingEncode?.cancel(false)
             stream?.close()
         }
         val duration = count * 1000 / SAMPLE_RATE
@@ -1871,7 +1849,6 @@ class DictationService : Service() {
 
     private fun record(
         s: Session,
-        audio: AudioRecord,
         queue: LinkedBlockingQueue<FloatArray>,
         emitInputEnded: Boolean,
     ) {
@@ -1880,11 +1857,29 @@ class DictationService : Service() {
         var quietMs = 0L
         var first = true
         var endSent = false
-        val audioManager = getSystemService(AudioManager::class.java)
+        var audioManager: AudioManager? = null
         var focusRequested = false
-        val appCtx = applicationContext
+        var opened: AudioRecord? = null
+        fun stoppedBeforeCapture() = s.cancelled || (s.quick && !s.recording)
         try {
-            if (s.cancelled) return
+            if (stoppedBeforeCapture()) return
+            s.trace?.let { it.allocStart = it.elapsed() }
+            val audio = AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_FLOAT,
+                inputBufferBytes,
+            )
+            opened = audio
+            s.trace?.let { it.allocated = it.elapsed() }
+            if (audio.state != AudioRecord.STATE_INITIALIZED) {
+                s.micError = "The microphone is busy or unavailable."
+                return
+            }
+            if (stoppedBeforeCapture()) return
+            val appCtx = applicationContext
+            audioManager = getSystemService(AudioManager::class.java)
             // Request audio focus BEFORE opening mic capture so background music pauses before
             // the first PCM frame (zero speaker bleed into live stream).
             if (audioManager != null) {
@@ -1892,6 +1887,7 @@ class DictationService : Service() {
                     audioManager.requestAudioFocus(audioFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
                 }.getOrDefault(false)
             }
+            if (stoppedBeforeCapture()) return
             s.trace?.let { it.startCall = it.elapsed() }
             audio.startRecording()
             if (audio.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -1971,6 +1967,8 @@ class DictationService : Service() {
                     if (session === s && !s.cancelled && !destroyed) MicHaptics.tick(appCtx)
                 }
             }
+        } catch (_: SecurityException) {
+            s.micError = "Microphone permission is missing."
         } catch (e: Exception) {
             s.micError = "The microphone is busy or unavailable."
         } finally {
@@ -1980,8 +1978,8 @@ class DictationService : Service() {
                     queue.offer(END)
                     endSent = true
                 }
-                runCatching { audio.stop() }
-                runCatching { audio.release() }
+                runCatching { opened?.stop() }
+                runCatching { opened?.release() }
                 s.trace?.let { it.released = it.sinceStop() }
                 // Release audio focus immediately on mic close so Spotify/YouTube resume right away.
                 if (focusRequested && audioManager != null) {
@@ -1994,10 +1992,16 @@ class DictationService : Service() {
         }
     }
 
-    private fun isNetworkAvailable(): Boolean {
+    private fun isNetworkAvailable(trace: SnapTrace? = null): Boolean {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return true
         val active = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false
+        trace?.network = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> 3
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+            else -> 4
+        }
         return isUsableNetwork(
             hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
             isCaptivePortal = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL),

@@ -96,6 +96,28 @@ class SnapTraceTest {
         assertTrue("1 failed" in archive.report(30, 51))
     }
 
+    @Test fun liveReportAccountsForOlderRetryOrderAndSkipsUnsentTurns() {
+        val archive = SnapArchive(temp.newFolder())
+        fun add(fields: String) = archive.append("provider=2 audioMs=33000 $fields", 5)
+        add("liveErr=0 copied=800 liveEnd=100 liveDone=750 allocStart=1 allocated=201")
+        add("liveErr=0 copied=600 liveEnd=100 liveDone=550 allocStart=1 allocated=99")
+        add("liveErr=1011 copied=1500 groqStart=500 batchStart=600 batchDone=1490")
+        add("liveErr=12 copied=2000 batchStart=400 groqStart=800")
+        add("liveErr=1011 outcome=4")
+        add("liveErr=1011 localSilence=1")
+        add("liveErr=1011 outcome=3 batchStart=800 batchDone=-1")
+        archive.append("provider=3 copied=500 liveErr=1011", 5)
+        val report = archive.report(7, 5)
+        assertTrue("Mic opens ≥200 ms   1/2" in report)
+        assertTrue("Gemini Live · 5 sessions" in report)
+        assertTrue("Error 1011 · 2   Timeouts · 1" in report)
+        assertTrue("2 Live · 1 Gemini retry · 1 Groq" in report)
+        assertTrue("Live wait p95   650 ms" in report)
+        assertTrue("Gemini retry request   890 ms (1)" in report)
+        assertTrue("30s+ copy, Live   700 ms (2)" in report)
+        assertTrue("30s+ copy, recovered   1750 ms (2)" in report)
+    }
+
     @Test fun archiveRefusesTextAndSkipsInvalidRows() {
         val dir = temp.newFolder()
         val archive = SnapArchive(dir)

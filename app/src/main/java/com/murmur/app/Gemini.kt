@@ -669,7 +669,11 @@ internal object Gemini {
             }
         }
 
-        fun finish(audioMs: Long = 0L, lowContrast: Boolean = false): String {
+        fun finish(
+            audioMs: Long = 0L,
+            lowContrast: Boolean = false,
+            onSlowTurn: (() -> Unit)? = null,
+        ): String {
             if (!endInput() && !result.isDone) return ""
             // If endInput deferred waiting for an almost-ready setupComplete, wait briefly for ready.
             val waitDeferred = synchronized(stateLock) { !socketReady && endRequested && !result.isDone }
@@ -698,6 +702,12 @@ internal object Gemini {
                 else -> shortRetryMs(audioMs)
             }
             try {
+                // Keep the original deadline. Quick replies never start a speculative encode.
+                if (onSlowTurn != null && audioMs >= 30_000L && hasPreview && !lowContrast &&
+                    recordedEndNs != 0L && finishTimeoutMs == null) {
+                    awaitResult(recordedEndNs, 600L)?.let { return it }
+                    if (!result.isDone) onSlowTurn()
+                }
                 if (retryMs != null) {
                     val retryOrigin = if (recordedEndNs != 0L) recordedEndNs else startedNs
                     // Mic release overlaps the Live wait. Count from activityEnd, not finish().

@@ -526,6 +526,7 @@ class DictationService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private val clearConfirmation = Runnable { dismissLiveAlert() }
     private val nextSessionId = AtomicLong(0L)
     @Volatile internal var liveSession: QuickLiveSession? = null
 
@@ -559,8 +560,8 @@ class DictationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (main.hasCallbacks(clearConfirmation)) dismissLiveAlert()
         if (intent?.action == ACTION_STOP) {
-            liveSession?.close()
             cancel()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -717,6 +718,7 @@ class DictationService : Service() {
     override fun onDestroy() {
         destroyed = true
         liveSession?.close()
+        dismissLiveAlert()
         cancel()
         if (instance === this) instance = null
         Murmur.resetAudioLevel()
@@ -779,6 +781,7 @@ class DictationService : Service() {
         onText: (String) -> Unit,
     ): Long {
         if (destroyed || Murmur.state.value.phase != Phase.Ready) return 0L
+        if (main.hasCallbacks(clearConfirmation)) dismissLiveAlert()
         val id = nextSessionId.incrementAndGet()
         val s = Session(id, quick, trace).also { session = it }
         trace?.let { it.ready = it.elapsed() }
@@ -2052,15 +2055,26 @@ class DictationService : Service() {
         return x * sqrt(x)
     }
 
-    // Keep the cancel action reachable in the shade without promoting a second pill.
-    internal fun updateQuickStatus(cancel: PendingIntent?) {
-        if (destroyed || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        runCatching {
-            getSystemService(NotificationManager::class.java).notify(READY_ID, readyNotification(cancel))
+    // Let the next press start immediately. A lingering confirmation never owns the microphone.
+    internal fun finishLiveAlert(copied: Boolean): Boolean {
+        if (destroyed) return false
+        if (copied && android.os.Build.VERSION.SDK_INT >= 36 &&
+            LiveAlerts.showConfirmation(this, LiveAlerts.RECORDING)) {
+            main.postDelayed(clearConfirmation, LiveAlerts.CONFIRMATION_MS)
+            return true
         }
+        dismissLiveAlert()
+        return false
     }
 
-    private fun readyNotification(cancel: PendingIntent? = null): Notification {
+    // The static foreground notification stays in place across recordings. Only the
+    // temporary Live Alert goes away on finish, cancellation, fallback or service shutdown.
+    private fun dismissLiveAlert() {
+        main.removeCallbacks(clearConfirmation)
+        getSystemService(NotificationManager::class.java).cancel(LiveAlerts.RECORDING)
+    }
+
+    private fun readyNotification(): Notification {
         val nm = getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(
@@ -2089,11 +2103,10 @@ class DictationService : Service() {
             .setShowWhen(false)
             .setLocalOnly(true)
             .setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle(if (cancel == null) "Murmur is ready" else "Transcribing…")
-            .setContentText(if (cancel == null) "Open Murmur or choose the Murmur Voice keyboard" else "Quick Dictate")
+            .setContentTitle("Murmur is ready")
+            .setContentText("Open Murmur or choose the Murmur Voice keyboard")
             .setOngoing(true)
             .setContentIntent(open)
-            .apply { if (cancel != null) addAction(0, "Cancel", cancel) }
             .addAction(0, "Turn off", stop)
             .build()
     }

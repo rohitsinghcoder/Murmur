@@ -37,6 +37,7 @@ internal class SnapTrace(
     @Volatile var noise = 0
     @Volatile var liveInterim = -1
     @Volatile var livePartial = -1
+    @Volatile var checkPosted = -1L
     @Volatile var pillOff = -1L
     @Volatile var processing = -1L
     @Volatile var closed = -1L
@@ -110,11 +111,11 @@ internal class SnapTrace(
         "create=$create ready=$ready worker=$worker allocStart=$allocStart allocated=$allocated startCall=$startCall mic=$mic " +
         "setupDone=$setupDone tailMs=$tailMs localSilence=${if (localSilence) 1 else 0} " +
         "firstAudio=$firstAudio posted=$posted handoff=$handoff stopDispatch=$stopDispatch " +
-        "lastBuffer=$lastBuffer released=$released copied=$copied build=30 provider=$provider fallback=$fallback " +
+        "lastBuffer=$lastBuffer released=$released copied=$copied build=31 provider=$provider fallback=$fallback " +
         "livePartial=$livePartial liveEnd=$liveEnd liveDone=$liveDone liveErr=$liveErr batchRetry=${if (batchRetry) 1 else 0} " +
         "batchStart=$batchStart batchErr=$batchErr groqRetry=${if (groqRetry) 1 else 0} groqStart=$groqStart groqErr=$groqErr " +
         "offlineMode=$offlineMode audioMs=$audioMs noise=$noise liveInterim=$liveInterim " +
-        "pillOff=$pillOff processing=$processing closed=$closed outcome=${if (copied >= 0) COPIED else outcome} " +
+        "checkPosted=$checkPosted pillOff=$pillOff processing=$processing closed=$closed outcome=${if (copied >= 0) COPIED else outcome} " +
         "prepared=$prepared recognized=$recognized delivering=$delivering"
 
     /**

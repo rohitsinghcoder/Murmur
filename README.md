@@ -1,6 +1,6 @@
 # Murmur Beta for Android
 
-[Download Murmur Beta 30 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.30) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
+[Download Murmur Beta 31 for Android](https://github.com/rohitsinghcoder/Murmur/releases/tag/v3.0-beta.31) · [Report a problem](https://github.com/rohitsinghcoder/Murmur/issues/new/choose)
 
 Dictate into a text field with the voice keyboard or use Quick Dictate to copy a transcript. The signed APK supports arm64 Android 10+, English offline recognition on the CPU, Gemini and Groq. It uses the separate package `com.murmur.app.beta`. The optional Snapdragon QNN runtime and Murmur Key companion are separate developer builds.
 
@@ -18,16 +18,16 @@ The beta installs alongside the original app under `com.murmur.app.beta`. Keys, 
 
 ## Quick Dictate Live Alerts
 
-**Murmur is ready** stays silent in the notification shade while the service runs. During dictation, the separate **Quick Dictate** Live Alert shows the timer and controls. Finishing or cancelling removes only that temporary alert.
+**Murmur is ready** stays silent in the notification shade while the service runs. During dictation, the separate **Quick Dictate** Live Alert shows the timer and controls. The temporary alert closes after confirmation, cancellation or an unsuccessful recording.
 
 In **Settings → Appearance**, switch on **Quick Dictate Live Alerts** to try a top pill for the Snap Key and Quick Settings tile. Switch it off to restore the original bottom recorder. The keyboard and dashboard recorder keep their existing layouts.
 
 - **System Live Alert** is the default style on Android 16+ unless you previously chose a style. Allow notifications, then on the OnePlus 15 with ColorOS 17 tap **Notification settings** and enable **Show Live Updates on Live Alerts**. **Preview on Home** shows a 12-second countdown without starting the microphone. ColorOS handles the camera area, other alerts, status icons and animation. It may display a static icon, omit the capsule from screenshots or hide it while Murmur is in front.
 - **Murmur pill** opens below the status bar to keep music and system indicators clear. Tap the black pill to expand it. The recorder stays in front like the bottom overlay. **Preview Murmur pill** uses a simulated waveform with the microphone off. The controls support screenshots. If a transcript is available, **View live text** opens it in a separate, screenshot-protected window.
 
-For a system alert, start Quick Dictate over another app. Tap the pill to expand it, then **Finish & copy** or **Cancel**. A second Snap Key press also finishes and copies. The expanded card uses a circular version of the five-bar launcher icon. On stop, the running timer dismisses directly. Transcription and copying continue in the background. The existing silent notification shows **Transcribing…** with **Cancel**, then returns to **Murmur is ready**. **Preview on Home** also closes directly without touching the clipboard.
+For a system alert, start Quick Dictate over another app. Tap the pill to expand it, then **Finish & copy** or **Cancel**. A second Snap Key press also finishes and copies. The expanded card uses a circular version of the five-bar launcher icon. When you stop, the native timer stays in place until the result arrives. It can keep counting while transcription finishes. The expanded alert offers **Cancel** during processing. Once the clipboard write succeeds, the pill contracts to a ✔︎ for 750 ms. **Preview on Home** shows the same transition with the microphone off and leaves the clipboard alone.
 
-**Settings → Snap Key → Quick Dictate haptics** controls a short tap when recording starts and another when audio capture ends on a manual stop. It defaults to on and respects system touch feedback. The stop tap indicates the end of capture. Wait for the new text to reach the clipboard before pasting.
+**Settings → Snap Key → Quick Dictate haptics** controls a short tap when recording starts and another when audio capture ends on a manual stop. It defaults to on and respects system touch feedback. The stop tap indicates the end of capture. Wait for the checkmark before pasting.
 
 For a native Live Alert, Murmur skips building its recorder screen unless startup is slow or the phone needs a fallback. Once Android confirms promotion, you can use the other app during recording. Locking the phone cancels an active system alert. An automatic stop saves successful text to History without replacing your clipboard. Notifications never include speech or transcripts.
 
@@ -44,7 +44,7 @@ Since Beta 29, Murmur keeps numeric samples in private daily files for the curre
 For more detail, run `python3 scripts/measure-snap.py --days 90` with ADB connected and the Murmur service running. Use `--last 10` to limit results and `--serial` to choose a device. The default dump still returns up to 48 recent rows for compatibility with `scripts/measure-snap.ps1`. The Python report groups samples by build and provider.
 
 - `firstAudio` and `handoff` start at the physical press. Handoff ends when Murmur releases its activity after confirming that Android promoted the recording. ColorOS controls the visible animation.
-- `processing`, `lastBuffer`, `liveEnd`, `batchStart`, `copied` and `closed` start at the stop press. They measure the processing notification, final microphone read, Live end signal, start of batch transcription, clipboard write and recorder closure respectively. Missing durations are -1. Since Beta 30, `pillOff` measures the time from the stop press until Murmur requests removal of the timer. The phone controls the actual dismissal animation.
+- `processing`, `lastBuffer`, `liveEnd`, `batchStart`, `copied` and `closed` start at the stop press. They measure the processing notification, final microphone read, Live end signal, start of batch transcription, clipboard write and recorder closure respectively. Missing durations are -1. Beta 31 records `checkPosted` when Murmur posts a successful checkmark. On sessions dismissed directly, `pillOff` measures the removal request. Fast sessions skip the intermediate processing update. ColorOS controls the on-screen animation.
 - `outcome` is 1 for copied, 2 for no words, 3 for failure, 4 for cancelled, 5 for text delivered without a confirmed copy and 0 for unknown. `noise` is 0 for unclassified or skipped, 1 for steady noise, 2 for low contrast and 3 for a sustained rise over the background.
 - Quick Dictate checks both volume and high-frequency changes. With no preview, steady hiss or low rumble can finish locally. For loud, low-contrast audio, Live gets 1.1 seconds from the end signal to return text before Murmur skips another upload (`liveErr=25`). Interim or committed words keep the full revision window. A nearby speaker can still sound like dictation. The normal short-clip retry (`liveErr=24`) and network error recovery remain available.
 - Manual stops credit silence already recorded. At 160 ms of quiet no extra audio is requested. Speech at the button press still gets up to 120 ms. Gemini batch refreshes the connection while longer recordings are underway. Live only copies a final result.

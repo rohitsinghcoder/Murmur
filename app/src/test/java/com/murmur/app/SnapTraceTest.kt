@@ -19,12 +19,13 @@ class SnapTraceTest {
         for (system in listOf(true, false)) assertEquals(RecorderMode.Bottom, RecorderMode.selected(false, system))
     }
 
-    @Test fun pillDismissalAndClipboardCompletionAreMeasuredSeparately() {
+    @Test fun checkmarkAndClipboardCompletionAreMeasuredSeparately() {
         val trace = SnapTrace(1000L, 1L, false, 3, 6, 12, 30)
         trace.finish(4000L, 4005L)
-        trace.pillOff = trace.sinceStop(4015L)
+        trace.checkPosted = trace.sinceStop(4890L)
         trace.copied = trace.sinceStop(4880L)
-        assertTrue("pillOff=15 " in trace.row())
+        assertTrue("pillOff=-1 " in trace.row())
+        assertTrue("checkPosted=890 " in trace.row())
         assertTrue("copied=880 " in trace.row())
     }
 
@@ -82,12 +83,13 @@ class SnapTraceTest {
         val archive = SnapArchive(temp.newFolder())
         archive.append("idle=0 outcome=3 copied=-1 firstAudio=800", 40)
         archive.append("idle=0 outcome=1 copied=200 firstAudio=60 audioMs=1240 pillOff=12", 50)
-        archive.append("idle=0 outcome=1 copied=900 firstAudio=100 audioMs=30000", 51)
+        archive.append("idle=0 outcome=1 copied=900 firstAudio=100 audioMs=30000 checkPosted=904", 51)
         archive.append("idle=1 outcome=2 copied=-1 firstAudio=-1 closed=190", 51)
         val report = archive.report(7, 51)
         assertTrue("3 sessions · 2 copies" in report)
         assertTrue("Press to first audio   80 ms (2)" in report)
         assertTrue("Stop to dismiss request   12 ms (1)" in report)
+        assertTrue("Stop to checkmark   904 ms (1)" in report)
         assertTrue("Stop to copy   550 ms (2)" in report)
         assertTrue("Stop to copy, 30s+   900 ms (1)" in report)
         assertTrue("Stop to close, no words   190 ms (1)" in report)

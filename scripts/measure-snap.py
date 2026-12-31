@@ -52,6 +52,8 @@ def summary(rows):
         print(f"No words {len(empty)}   Failed {count('outcome', 3)}   Cancelled {count('outcome', 4)}")
         print(f"Ambient timeouts {count('liveErr', 25)}   Batch retries {count('batchRetry', 1)}")
         print(f"Press to handoff   {distribution(rows, 'handoff')}")
+        if any("checkPosted" in row for row in rows):
+            print(f"Stop to checkmark {distribution(rows, 'checkPosted')}")
         if any("pillOff" in row for row in rows):
             print(f"Stop to dismiss request {distribution(rows, 'pillOff')}")
         print(f"Stop to processing {distribution(rows, 'processing')}")

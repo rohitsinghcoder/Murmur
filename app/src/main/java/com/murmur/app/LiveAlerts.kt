@@ -18,6 +18,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,6 +43,10 @@ internal object LiveAlerts {
     const val RECORDING = 3
     // Safety net if the process dies during a recording (up to 5 minutes) or transcription.
     const val RECORDING_TIMEOUT_MS = 10 * 60_000L
+    const val CONFIRMATION_MS = 750L
+    // Heavy check with text presentation, so the timer slot doesn't get a boxed emoji.
+    const val CHECK = "\u2714\uFE0E"
+    private const val SUCCESS_COLOR = 0xFF50E58F.toInt()
     private const val PREVIEW_MS = 12_000L
     private val previewHandler by lazy { Handler(Looper.getMainLooper()) }
     @Volatile private var previewActive = false
@@ -166,12 +173,34 @@ internal object LiveAlerts {
     }
 
     @RequiresApi(36)
-    fun promoted(ctx: Context, id: Int, cancel: PendingIntent): Boolean = runCatching {
+    fun promoted(ctx: Context, id: Int, cancel: PendingIntent? = null): Boolean = runCatching {
         ctx.getSystemService(NotificationManager::class.java).activeNotifications.any {
             it.id == id && it.notification.channelId == CHANNEL &&
-                it.notification.deleteIntent == cancel &&
+                (cancel == null || it.notification.deleteIntent == cancel) &&
                 it.notification.flags and Notification.FLAG_PROMOTED_ONGOING != 0
         }
+    }.getOrDefault(false)
+
+    @RequiresApi(36)
+    fun showConfirmation(ctx: Context, id: Int): Boolean = runCatching {
+        if (ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            return false
+        // ColorOS may display either field. Only the expanded title accepts a color span.
+        // Send a single update so the system can resize the pill in one transition.
+        val title = SpannableString(CHECK).apply {
+            setSpan(ForegroundColorSpan(SUCCESS_COLOR), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        val preview = id == PREVIEW
+        val notification = builder(ctx, title, if (preview) "Preview complete · Mic off" else "Ready to paste")
+            .setColor(SUCCESS_COLOR)
+            .setShowWhen(false)
+            .setShortCriticalText(CHECK)
+            .setContentIntent(if (preview) previewIntent(ctx) else mainIntent(ctx))
+            .setTimeoutAfter(CONFIRMATION_MS)
+            .build()
+        if (!notification.hasPromotableCharacteristics()) return false
+        ctx.getSystemService(NotificationManager::class.java).notify(id, notification)
+        true
     }.getOrDefault(false)
 
     fun cancelPreview(ctx: Context) {
@@ -187,15 +216,19 @@ internal object LiveAlerts {
         previewHandler.removeCallbacksAndMessages(null)
         previewActive = true
         val app = ctx.applicationContext
+        val duration = PREVIEW_MS - CONFIRMATION_MS
         val notification = builder(ctx, "Live Alert preview", "Microphone off · Ends in 12 seconds")
-            .setWhen(System.currentTimeMillis() + PREVIEW_MS)
+            .setWhen(System.currentTimeMillis() + duration)
             .setUsesChronometer(true)
             .setChronometerCountDown(true)
             .setTimeoutAfter(PREVIEW_MS)
             .setContentIntent(previewIntent(ctx))
             .build()
         ctx.getSystemService(NotificationManager::class.java).notify(PREVIEW, notification)
-        previewHandler.postDelayed({ cancelPreview(app) }, PREVIEW_MS)
+        previewHandler.postDelayed({
+            previewActive = false
+            if (promoted(app, PREVIEW)) showConfirmation(app, PREVIEW)
+        }, duration)
     }
 }
 

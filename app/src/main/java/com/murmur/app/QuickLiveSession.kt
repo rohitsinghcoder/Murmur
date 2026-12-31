@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.widget.Toast
 import androidx.annotation.RequiresApi
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 
 /** A late action from a previous notification must never affect the next microphone session. */
@@ -68,32 +69,24 @@ internal enum class RecorderMode {
 }
 
 /**
- * Main thread only. The promoted notification has exactly one layout, the running
- * chronometer. Stop removes it without ever replacing it with text or a smaller icon.
- * Only the existing silent service notification carries the processing controls.
+ * Leave the native timer alone for fast copies. Only longer waits need a new
+ * expanded status. The delay races the result and never delays the checkmark.
  */
-internal class LiveAlertDisplay(
-    private val dismissTimer: () -> Unit,
-    private val setProcessing: (Boolean) -> Unit,
-) {
-    private enum class Stage { Listening, Processing, Closed }
-    private var stage = Stage.Listening
-
-    fun finish() {
-        if (stage != Stage.Listening) return
-        stage = Stage.Processing
-        dismissTimer()
-        setProcessing(true)
+internal suspend fun awaitLiveResult(
+    state: StateFlow<DictationState>,
+    started: Long,
+    statusDelayMs: Long = 650L,
+    showProcessing: () -> Unit,
+): DictationState = coroutineScope {
+    fun DictationState.finishing() = recordingStartedAt == started && phase == Phase.Finishing
+    val status = launch {
+        delay(statusDelayMs)
+        if (state.value.finishing()) showProcessing()
     }
-
-    fun close() {
-        val previous = stage
-        stage = Stage.Closed
-        when (previous) {
-            Stage.Listening -> dismissTimer()
-            Stage.Processing -> setProcessing(false)
-            Stage.Closed -> Unit
-        }
+    try {
+        state.first { !it.finishing() }
+    } finally {
+        status.cancel()
     }
 }
 
@@ -113,7 +106,8 @@ internal class QuickLiveSession(
     private var boundSessionId = 0L
     private var job: Job? = null
     private var registered = false
-    private var display: LiveAlertDisplay? = null
+    private var posted = false
+    private var confirmCopy = false
     private val actions = LiveAlertControls(token)
     val detached get() = synchronized(stateLock) { !closed && recorder == null }
 
@@ -155,16 +149,7 @@ internal class QuickLiveSession(
                 registered = true
                 val timerOrigin = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - started)
                 if (!postTimer(timerOrigin)) return@launch
-                display = LiveAlertDisplay(
-                    dismissTimer = {
-                        manager.cancel(LiveAlerts.RECORDING)
-                        trace?.let { it.pillOff = it.sinceStop() }
-                    },
-                    setProcessing = { busy ->
-                        service.updateQuickStatus(if (busy) cancelIntent else null)
-                        if (busy) trace?.let { it.processing = it.sinceStop() }
-                    },
-                )
+                posted = true
                 SnapMetrics.markPosted(SystemClock.uptimeMillis())
                 trace?.let { it.posted = it.elapsed() }
                 // Check immediately, then back off. Only this session's confirmed promotion
@@ -186,9 +171,15 @@ internal class QuickLiveSession(
                 trace?.let { it.handoff = it.elapsed() }
                 var end = Murmur.state.first { it.recordingStartedAt != started || it.phase != Phase.Listening }
                 if (end.recordingStartedAt == started && end.phase == Phase.Finishing) {
-                    showProcessing()
-                    end = awaitEnd(started)
+                    end = awaitLiveResult(Murmur.state, started) {
+                        if (detached && !actions.cancelled && !actions.copied &&
+                            service.liveSession === this@QuickLiveSession &&
+                            postTimer(timerOrigin, processing = true)) {
+                            trace?.let { it.processing = it.sinceStop() }
+                        }
+                    }
                 }
+                confirmCopy = actions.copied && end.phase == Phase.Ready && end.error == null
                 trace?.ended(end.error, actions.cancelled)
                 if (!actions.cancelled && end.error != null) {
                     toast(if (end.error == NO_WORDS) NO_WORDS
@@ -216,7 +207,12 @@ internal class QuickLiveSession(
         if (service.liveSession === this) service.liveSession = null
         job?.cancel()
         if (registered) service.unregisterReceiver(controls)
-        display?.close()
+        if (posted) {
+            val confirmed = service.finishLiveAlert(wasDetached && confirmCopy && !actions.cancelled)
+            trace?.let {
+                if (confirmed) it.checkPosted = it.sinceStop() else it.pillOff = it.sinceStop()
+            }
+        }
         if (wasDetached) trace?.persist(service.applicationContext)
         activity?.showRecorderControls()
     }
@@ -262,16 +258,7 @@ internal class QuickLiveSession(
             actions.requestFinish(Murmur.state.value.phase)
         }
         trace?.finish(-1L, SystemClock.uptimeMillis())
-        // The signed companion can finish from a Binder thread. Keep all notification
-        // changes on the main thread and discard a queued stop from a retired session.
-        service.mainExecutor.execute {
-            if (service.liveSession === this) showProcessing()
-        }
-    }
-
-    private fun showProcessing() {
-        if (actions.cancelled) return
-        if (detached) display?.finish() else display?.close()
+        // The recorder stops immediately. Only the result observer updates the pill.
     }
 
     private fun cancel() {
@@ -282,7 +269,11 @@ internal class QuickLiveSession(
             targetSessionId = boundSessionId
             activity = recorder
         }
-        display?.close()
+        if (posted) {
+            posted = false
+            manager.cancel(LiveAlerts.RECORDING)
+            trace?.let { it.pillOff = it.sinceStop() }
+        }
         if (activity != null) activity.exitRecorder()
         else if (targetSessionId != 0L) service.cancelSession(targetSessionId)
     }
@@ -305,18 +296,22 @@ internal class QuickLiveSession(
     private fun action(name: String) = PendingIntent.getBroadcast(service, 0,
         Intent(name).setPackage(service.packageName).setIdentifier(token), PendingIntent.FLAG_IMMUTABLE)
 
-    private suspend fun awaitEnd(started: Long) =
-        Murmur.state.first { it.recordingStartedAt != started || !it.phase.isActive }
-
     @RequiresApi(36)
-    private fun postTimer(timerOrigin: Long): Boolean = runCatching {
+    private fun postTimer(timerOrigin: Long, processing: Boolean = false): Boolean = runCatching {
         if (service.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             return false
         val cancel = cancelIntent
-        val notification = LiveAlerts.builder(service, "Listening", "Press Snap Key again or tap Finish & copy.")
+        val builder = if (processing) {
+            LiveAlerts.builder(service, "Transcribing…", "Quick Dictate")
+        } else {
+            LiveAlerts.builder(service, "Listening", "Press Snap Key again or tap Finish & copy.")
+                .addAction(Notification.Action.Builder(null, "Finish & copy", action(finishAction)).build())
+        }
+        // Preserve the exact chronometer and origin until a successful copy. A frozen
+        // short-text replacement made ColorOS resize once before the actual tick.
+        val notification = builder
             .setWhen(timerOrigin)
             .setUsesChronometer(true)
-            .addAction(Notification.Action.Builder(null, "Finish & copy", action(finishAction)).build())
             .setTimeoutAfter(LiveAlerts.RECORDING_TIMEOUT_MS)
             .setDeleteIntent(cancel)
             .addAction(Notification.Action.Builder(null, "Cancel", cancel).build())

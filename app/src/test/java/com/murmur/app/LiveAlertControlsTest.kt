@@ -2,6 +2,8 @@ package com.murmur.app
 
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class LiveAlertControlsTest {
     private val controls = LiveAlertControls("current")
@@ -13,41 +15,48 @@ class LiveAlertControlsTest {
         assertTrue(LiveAlerts.RECORDING_TIMEOUT_MS > 5 * 60_000L)
     }
 
-    @Test fun stopDismissesTheTimerOnceBeforeMovingCancelIntoTheShade() {
-        val events = mutableListOf<String>()
-        val display = LiveAlertDisplay(
-            { events += "dismiss" },
-            { events += if (it) "shade busy" else "shade ready" },
-        )
-        controls.requestFinish(Phase.Listening)
-        display.finish() // Snap Key
-        display.finish() // Phase.Finishing observer
-        assertEquals(listOf("dismiss", "shade busy"), events)
-        assertTrue(controls.copyIfRequested(locked = false) { events += "copy" })
-        display.close()
-        display.close()
-        display.finish() // late Binder callback
-        assertEquals(listOf("dismiss", "shade busy", "copy", "shade ready"), events)
+    @Test fun successfulCopyUsesTheOriginalShortCheckmark() {
+        assertEquals("✔\uFE0E", LiveAlerts.CHECK)
+        assertEquals(750L, LiveAlerts.CONFIRMATION_MS)
     }
 
-    @Test fun cancellationOrFailedPromotionDismissesWithoutShowingProcessing() {
-        val events = mutableListOf<String>()
-        val display = LiveAlertDisplay({ events += "dismiss" }, { fail("Unexpected status") })
-        display.close()
-        display.finish()
-        display.close()
-        assertEquals(listOf("dismiss"), events)
+    @Test fun fastResultSkipsIntermediateNotificationAndNeverWaitsForStatus() = runBlocking {
+        val state = MutableStateFlow(DictationState(phase = Phase.Finishing, recordingStartedAt = 12L))
+        val result = async(start = CoroutineStart.UNDISPATCHED) {
+            awaitLiveResult(state, 12L, 60_000L) { fail("Unexpected timer update") }
+        }
+        yield()
+        state.value = DictationState(phase = Phase.Ready)
+        assertEquals(Phase.Ready, withTimeout(2_000L) { result.await() }.phase)
     }
 
-    @Test fun cancellationInTheShadeRestoresReadyAndBlocksLateCopy() {
-        val events = mutableListOf<String>()
-        val display = LiveAlertDisplay({ events += "dismiss" }, { events += "busy=$it" })
-        controls.requestFinish(Phase.Listening)
-        display.finish()
-        controls.cancel()
-        display.close()
-        assertFalse(controls.copyIfRequested(locked = false) { fail("Cancelled") })
-        assertEquals(listOf("dismiss", "busy=true", "busy=false"), events)
+    @Test fun slowerResultUpdatesTheExpandedStatusOnlyOnce() = runBlocking {
+        val state = MutableStateFlow(DictationState(phase = Phase.Finishing, recordingStartedAt = 12L))
+        var updates = 0
+        val result = withTimeout(2_000L) {
+            awaitLiveResult(state, 12L, 0L) {
+                updates++
+                state.value = DictationState(phase = Phase.Ready)
+            }
+        }
+        assertEquals(1, updates)
+        assertEquals(Phase.Ready, result.phase)
+    }
+
+    @Test fun staleStatusCannotReplaceANewTimer() = runBlocking {
+        val next = DictationState(phase = Phase.Listening, recordingStartedAt = 100L)
+        val state = MutableStateFlow(next)
+        assertSame(next, awaitLiveResult(state, 12L, 0L) { fail("Stale update") })
+    }
+
+    @Test fun cancellationRemovesPendingStatusUpdate() = runBlocking {
+        val state = MutableStateFlow(DictationState(phase = Phase.Finishing, recordingStartedAt = 12L))
+        val result = launch(start = CoroutineStart.UNDISPATCHED) {
+            awaitLiveResult(state, 12L) { fail("Cancelled status") }
+        }
+        yield()
+        result.cancelAndJoin()
+        assertTrue(result.isCancelled)
     }
 
     @Test fun onlyCurrentNotificationCanControlRecorder() {

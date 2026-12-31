@@ -81,6 +81,7 @@ internal class SnapArchive(private val dir: File) {
 internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): String {
     val first = mutableListOf<Int>()
     val dismiss = mutableListOf<Int>()
+    val check = mutableListOf<Int>()
     val copy = mutableListOf<Int>()
     val longCopy = mutableListOf<Int>()
     val noWords = mutableListOf<Int>()
@@ -92,6 +93,7 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
         fun field(key: String) = row.substringAfter(" $key=", "").substringBefore(' ').toIntOrNull() ?: -1
         samples++
         field("firstAudio").takeIf { it >= 0 }?.let(first::add)
+        field("checkPosted").takeIf { it >= 0 }?.let(check::add)
         field("pillOff").takeIf { it >= 0 }?.let(dismiss::add)
         when (field("outcome")) {
             SnapTrace.NO_SPEECH -> {
@@ -118,6 +120,7 @@ internal fun SnapArchive.report(days: Int, day: Long = SnapArchive.today()): Str
         }
         append("\n\nMedian time (samples)")
         median("Press to first audio", first)
+        median("Stop to checkmark", check)
         median("Stop to dismiss request", dismiss)
         median("Stop to copy", copy)
         median("Stop to copy, 30s+", longCopy)
